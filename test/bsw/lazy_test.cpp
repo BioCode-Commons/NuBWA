@@ -26,6 +26,7 @@
 uint64_t proc_freq, prof[LIM_R];
 tprof_row tprof[LIM_R];
 extern int bsw_lazy_test_waves;
+extern int bsw_regroup_test;
 extern int bsw_sort_stock_order;
 #include <atomic>
 extern std::atomic<long> bsw_second_try_tasks;
@@ -47,6 +48,7 @@ int main(int argc, char **argv)
     fclose(fr);
     const int64_t l_pac = bns->l_pac;
 
+    bsw_regroup_test = 1;   // opt-in regrouping (BWAOPT_BSW_REGROUP) under test
     static mem_cache mmc;   // zeroed: mmc.bsw[0] == NULL
     mmc.scratch[0] = new mech_scratch;
     int64_t wsize = BATCH_SIZE * SEEDS_PER_READ;

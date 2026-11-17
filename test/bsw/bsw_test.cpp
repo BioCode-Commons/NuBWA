@@ -454,16 +454,24 @@ static int synth(uint64_t seed, long nbatches)
         if (sindep && synth_wrap_free(bits)) {
             bool hok = true;
             for (auto t : v) if (t->h0 < 19 * hdr[8]) hok = false;
+            // BSW_TEST_INDEP=stock: the same check with the reference (stock-z) kernel
+            run_fn ifn = (getenv("BSW_TEST_INDEP") && !strcmp(getenv("BSW_TEST_INDEP"), "stock")) ? stock_run : new_run;
+            if (hok && ifn == stock_run) {   // reference in-batch results of the stock-z kernel
+                int par[8]; params(side, par);
+                Packed pk; pk.build(v);
+                stock_run(par, bits, w, pk.p.data(), pk.n, pk.ref.data(), pk.qer.data());
+                for (int i = 0; i < pk.n; i++) pk.out(i, const_cast<Task *>(v[i])->out);
+            }
             if (hok) {
                 for (auto t : v) {
                     std::vector<const Task *> one(1, t);
-                    nindep += run_check(new_run, "synth-alone", side, bits, w, one, bad_indep, true);
+                    nindep += run_check(ifn, "synth-alone", side, bits, w, one, bad_indep, true);
                 }
                 std::vector<const Task *> sh = v;
                 std::shuffle(sh.begin(), sh.end(), rng);
                 if (rng() & 1) std::stable_sort(sh.begin(), sh.end(), [](const Task *a, const Task *b) {
                     return std::make_pair(a->len2 / 4, a->len1) < std::make_pair(b->len2 / 4, b->len1); });
-                nindep += run_check(new_run, "synth-regrouped", side, bits, w, sh, bad_indep, true);
+                nindep += run_check(ifn, "synth-regrouped", side, bits, w, sh, bad_indep, true);
             }
         }
     }

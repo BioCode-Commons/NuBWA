@@ -2688,6 +2688,28 @@ static inline int b6_sim_waves() { return 0; }
  */
 // Tests (test/bsw/lazy_test) set this >= 0 to override the number of waves.
 int bsw_lazy_test_waves = -1;
+// BWAOPT_BSW_REGROUP=1 enables lazy extension and the (len2/4, len1) task
+// order (AVX-512 builds, parameters permitting).  Off by default: the stock
+// 16-bit kernel's per-lane tail update depends on the group's column range,
+// so a task's gscore/gtle can, rarely, depend on its group even without
+// signed wraps (P5_BSW_REPORT.md).  Tests set bsw_regroup_test >= 0.
+int bsw_regroup_test = -1;
+static bool bsw_regroup_enabled()
+{
+    if (bsw_regroup_test >= 0) return bsw_regroup_test != 0;
+    static bool v = []() {
+        const char *e = getenv("BWAOPT_BSW_REGROUP");
+        bool r = e && atoi(e) > 0;
+#if !__AVX512BW__
+        if (r) fprintf(stderr, "[BSW] BWAOPT_BSW_REGROUP ignored: not an AVX-512 build\n");
+        r = false;
+#endif
+        if (r) fprintf(stderr, "[BSW] regrouped BSW batches (lazy extension, task order)\n");
+        return r;
+    }();
+    return v;
+}
+
 static int bsw_lazy_waves()
 {
     if (bsw_lazy_test_waves >= 0) return bsw_lazy_test_waves;
@@ -3322,8 +3344,8 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
     // Regrouping (lazy waves, task order) only where every task is proven
     // free of signed wraps (bsw_params_batch_independent); otherwise this
     // block runs the stock schedule and order.
-    const bool indep = !bsw_sort_stock_order && bsw_params_batch_independent(opt) &&
-                       seed_len_min >= opt->min_seed_len;
+    const bool indep = bsw_regroup_enabled() && !bsw_sort_stock_order &&
+                       bsw_params_batch_independent(opt) && seed_len_min >= opt->min_seed_len;
     // Left and right extension of the tasks in seqPairArrayLeft128[0, numPairsLeft)
     // and seqPairArrayRight128[0, numPairsRight) (the stock code, unchanged).
 #if !__AVX512BW__
