@@ -52,6 +52,18 @@ def tests():
             run_capped([ROOT/'tmp/p1b-reuse-test'],'158-161',stdout=log,stderr=subprocess.STDOUT,check=True)
     print('PASS harness and source tests',flush=True)
 
+def check_harness():
+    import unittest
+    import test_harness
+    print('Waiting for heavy.lock: final harness check',flush=True)
+    with heavy_lock():
+        scope_probe(BASE/'harness-final-preflight.log')
+        with (BASE/'harness-tests-final.log').open('w') as log:
+            result=unittest.TextTestRunner(stream=log,verbosity=2).run(unittest.defaultTestLoader.loadTestsFromModule(test_harness))
+            if not result.wasSuccessful(): raise RuntimeError('Final harness tests failed')
+    print('PASS final harness check',flush=True)
+
+
 def run(arm,t,rep,thp=False):
     name=f'{arm}-L-t{t}-r{rep}'+('-thp' if thp else '')
     out=BASE/name
@@ -95,5 +107,5 @@ def queue():
     (BASE/'complete.txt').write_text('All 17 runs strictly identical.\n')
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('mode',choices=['build','tests','queue']);a=p.parse_args()
-    {'build':build_all,'tests':tests,'queue':queue}[a.mode]()
+    p=argparse.ArgumentParser();p.add_argument('mode',choices=['build','tests','queue','check-harness']);a=p.parse_args()
+    {'build':build_all,'tests':tests,'queue':queue,'check-harness':check_harness}[a.mode]()

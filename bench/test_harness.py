@@ -45,7 +45,10 @@ class CompareTests(unittest.TestCase):
         a, b = self.path/'a.sam', self.path/'b.sam'
         a.write_text(HEADER+'@PG\tID:a\n'+row())
         b.write_text(HEADER+'@PG\tID:b\n'+row())
-        policy.strict_gate(a,b,self.path/'pass.json')
+        result=policy.strict_gate(a,b,self.path/'pass.json')
+        self.assertEqual(result['number_differing_records'],0)
+        self.assertEqual(result['differing_reads'],0)
+        self.assertEqual(result['differing_tag_counts'],{})
         b.write_text(HEADER+row(**{'4':'20'}))
         with self.assertRaises(RuntimeError):
             policy.strict_gate(a,b,self.path/'fail.json')
