@@ -685,9 +685,8 @@ int main_mem(int argc, char *argv[])
             opt->pen_unpaired = atoi(optarg), opt0.pen_unpaired = 1, assert(opt->pen_unpaired >= INT_MIN && opt->pen_unpaired <= INT_MAX);
         else if (c == 't') {
             // Stock has no upper cap despite its fixed profiling arrays.
-            char *end = nullptr;
             errno = 0;
-            long threads = strtol(optarg, &end, 10);
+            long threads = strtol(optarg, nullptr, 10);
             if (errno == ERANGE || threads > MAX_THREADS) {
                 fprintf(stderr, "Error: number of threads must not exceed %d\n", MAX_THREADS);
                 exit(EXIT_FAILURE);

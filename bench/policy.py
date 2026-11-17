@@ -179,7 +179,12 @@ def strict_compare(a, b):
     lock open after the gate has returned its final status. A private process
     group confines cleanup to this invocation, after cmp and filters finish.
     """
-    p = subprocess.Popen([str(ROOT/'bench/cmp_strict.sh'), str(a), str(b)],
+    if _HEAVY_FD is None:
+        with heavy_lock():
+            check_memory()
+            return strict_compare(a, b)
+    check_memory()
+    p = subprocess.Popen(scope_command([str(ROOT/'bench/cmp_strict.sh'), str(a), str(b)]),
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                          start_new_session=True,
                          pass_fds=(() if _HEAVY_FD is None else (_HEAVY_FD,)))
