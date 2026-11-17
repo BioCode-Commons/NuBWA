@@ -93,6 +93,11 @@ int FMI_search::smem_simd()
     return v;
 }
 
+int FMI_search::smem_simd_built()
+{
+    return SMEM_HAVE_SIMD;
+}
+
 namespace {
 
 enum { KIND_ALLPOS = 0, KIND_ONEPOS = 1, KIND_SEED = 2 };

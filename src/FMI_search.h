@@ -173,6 +173,7 @@ class FMI_search: public indexEle
 
     static int smem_batch_k();
     static int smem_simd();
+    static int smem_simd_built();
 
     void sortSMEMs(SMEM *matchArray,
                    int64_t numTotalSmem[],

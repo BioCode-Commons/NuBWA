@@ -626,17 +626,33 @@ int mem_chain_flt(const mem_opt_t *opt, int n_chn_, mem_chain_t *a_, int tid)
 }
 
 /* ---- SMEM implementation selection and debug dump (opt-in) ----
- * BWAOPT_SMEM_IMPL=stock  : use the original one-read-at-a-time kernels.
- * BWAOPT_SMEM_DUMP=<path> : append every SMEM produced by each pass, in
- *                           output order, as "name pass m n k l s" lines.
+ * BWAOPT_SMEM_IMPL=stock|batched : original one-read-at-a-time kernels, or
+ *                                  the interleaved kernels (default).
+ * BWAOPT_SMEM_DUMP=<path>        : write every SMEM of every pass (see
+ *                                  smem_dump below; test/smem_dump_cmp.py).
+ * The effective configuration is printed once to stderr as a "[SMEM]" line.
  */
 static int smem_use_stock_impl()
 {
     static int v = []() {
         const char *e = getenv("BWAOPT_SMEM_IMPL");
-        return (e != NULL && strcmp(e, "stock") == 0) ? 1 : 0;
+        if (e == NULL || *e == 0 || strcmp(e, "batched") == 0) return 0;
+        if (strcmp(e, "stock") == 0) return 1;
+        fprintf(stderr, "ERROR: BWAOPT_SMEM_IMPL must be 'stock' or 'batched', not '%s'\n", e);
+        exit(EXIT_FAILURE);
     }();
     return v;
+}
+
+static pthread_once_t smem_config_once = PTHREAD_ONCE_INIT;
+static void smem_print_config()
+{
+    if (smem_use_stock_impl())
+        fprintf(stderr, "[SMEM] kernels=stock simd_build=%d\n", FMI_search::smem_simd_built());
+    else
+        fprintf(stderr, "[SMEM] kernels=batched K=%d occ=%s simd_build=%d\n",
+                FMI_search::smem_batch_k(), FMI_search::smem_simd() ? "simd" : "scalar",
+                FMI_search::smem_simd_built());
 }
 
 static FILE *smem_dump_fp()
@@ -652,15 +668,37 @@ static FILE *smem_dump_fp()
 }
 
 static pthread_mutex_t smem_dump_lock = PTHREAD_MUTEX_INITIALIZER;
+// Global index (within the whole run) of read 0 of the current batch; set by
+// worker_bwt so that dump records carry thread-count-independent read ids.
+static thread_local int64_t smem_dump_base = 0;
 
-static void smem_dump(const bseq1_t *seq_, const SMEM *a, int64_t n, int pass)
+/* One call per pass and block (= kt_for chunk of up to BATCH_SIZE reads).
+ * R <block> <pass> <ordinal> <read> <mate> <name> <m> <n> <k> <l> <s>
+ *     every SMEM in output order; ordinal = index within this pass's output
+ * C <block> <pass> <read> <mate> <name> <count>
+ *     number of SMEMs of this read in this pass, for every read (incl. 0)
+ * block = global index of the block's first read, read = global read index,
+ * mate = read & 1 for paired-end input (0 otherwise). */
+static void smem_dump(const mem_opt_t *opt, const bseq1_t *seq_, int nseq,
+                      const SMEM *a, int64_t n, int pass)
 {
     FILE *fp = smem_dump_fp();
-    if (fp == NULL) return;
+    if (fp == NULL || nseq <= 0) return;
+    const int pe = (opt->flag & MEM_F_PE) ? 1 : 0;
+    const int64_t block = smem_dump_base + seq_[0].id;
+    std::vector<int64_t> cnt(nseq, 0);
     kstring_t ks = {0, 0, 0};
     for (int64_t i = 0; i < n; i++) {
-        ksprintf(&ks, "%s\t%d\t%u\t%u\t%ld\t%ld\t%ld\n", seq_[a[i].rid].name, pass,
-                 a[i].m, a[i].n, (long)a[i].k, (long)a[i].l, (long)a[i].s);
+        int64_t g = smem_dump_base + seq_[a[i].rid].id;
+        cnt[a[i].rid]++;
+        ksprintf(&ks, "R\t%ld\t%d\t%ld\t%ld\t%d\t%s\t%u\t%u\t%ld\t%ld\t%ld\n",
+                 (long)block, pass, (long)i, (long)g, pe ? (int)(g & 1) : 0,
+                 seq_[a[i].rid].name, a[i].m, a[i].n, (long)a[i].k, (long)a[i].l, (long)a[i].s);
+    }
+    for (int r = 0; r < nseq; r++) {
+        int64_t g = smem_dump_base + seq_[r].id;
+        ksprintf(&ks, "C\t%ld\t%d\t%ld\t%d\t%s\t%ld\n", (long)block, pass, (long)g,
+                 pe ? (int)(g & 1) : 0, seq_[r].name, (long)cnt[r]);
     }
     pthread_mutex_lock(&smem_dump_lock);
     if (ks.l) fwrite(ks.s, 1, ks.l, fp);
@@ -722,6 +760,7 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
     }
 
     const int use_stock = smem_use_stock_impl();
+    pthread_once(&smem_config_once, smem_print_config);
     uint64_t tim_smem = __rdtsc();
     if (use_stock)
         fmi->getSMEMsAllPosOneThread(enc_qdb, min_intv_ar, rid, nseq, nseq,
@@ -730,7 +769,7 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
     else
         fmi->getSMEMsAllPosBatched(enc_qdb, nseq, seq_, query_cum_len_ar, max_readlength,
                                    opt->min_seed_len, matchArray, &num_smem1);
-    smem_dump(seq_, matchArray, num_smem1, 1);
+    smem_dump(opt, seq_, nseq, matchArray, num_smem1, 1);
     tprof[SMEM1][tid] += __rdtsc() - tim_smem;
     // New addition: checks
     // if (num_smem1 > mmc->wsize_mem_r[tid]) {
@@ -812,7 +851,7 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
         fmi->getSMEMsOnePosBatched(enc_qdb, query_pos_ar, min_intv_ar, rid, pos,
                                    seq_, query_cum_len_ar, max_readlength,
                                    opt->min_seed_len, matchArray + num_smem1, &num_smem2);
-    smem_dump(seq_, matchArray + num_smem1, num_smem2, 2);
+    smem_dump(opt, seq_, nseq, matchArray + num_smem1, num_smem2, 2);
     tprof[SMEM2][tid] += __rdtsc() - tim_smem;
     // assert(mmc->wsize_mem[tid] > (num_smem1 + num_smem2));
     // fprintwsize_mem_rf(stderr, "num_smem2: %d\n", num_smem2);
@@ -850,7 +889,7 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
                                                     nseq, seq_, query_cum_len_ar,
                                                     opt->min_seed_len + 1,
                                                     matchArray + num_smem1 + num_smem2);
-        smem_dump(seq_, matchArray + num_smem1 + num_smem2, num_smem3, 3);
+        smem_dump(opt, seq_, nseq, matchArray + num_smem1 + num_smem2, num_smem3, 3);
         tprof[SMEM3][tid] += __rdtsc() - tim_smem;
     }
     tot_smem = num_smem1 + num_smem2 + num_smem3;
@@ -1293,6 +1332,7 @@ static void worker_bwt(void *data, int seq_id, int batch_size, int tid)
         // fprintf(stderr, "[%0.4d] Info: adjusted seedBufSz %d\n", tid, seedBufSz);
     }
 
+    smem_dump_base = w->n_processed;  // for BWAOPT_SMEM_DUMP read ids
     mem_kernel1_core(w->fmi, w->opt,
                      w->seqs + seq_id,
                      batch_size,
