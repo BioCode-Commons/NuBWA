@@ -237,7 +237,7 @@ Let T = 127 (8-bit) or 32767 (16-bit) and B = −128 or −32768.
 | regrouping (len2/4, len1) vs len1 order | 3,303,017 + 5,775,727 | 0 differences |
 | synthetic tasks, carried state, complete DP state compared | 3 x ~1.14M (seeds 41-43) | 0 / 0 |
 | `bsw_test regress` | 7 cases | identical outputs and state |
-| `lazy_test`: mem_chain2aln on synthetic chains; stock order and schedule vs new order with 0/1/2/3/5 lazy waves | 300 + 200 batches; 1.13M seeds; 415k purged; 1,750 second band tries | 0 differing reads |
+| `lazy_test`: mem_chain2aln on synthetic chains; stock order and schedule vs new order with 0/1/2/3/5 lazy waves | final code: 600 batches, 58,654 reads, 1.34M seeds, 471k purged, 5,746 second band tries (earlier runs: 1.13M seeds) | 0 differing reads |
 
 Synthetic tasks cover:
 - lengths up to 32767;
