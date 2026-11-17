@@ -644,6 +644,20 @@ static int smem_use_stock_impl()
     return v;
 }
 
+// Test hook: BWAOPT_TEST_SMEM_REALLOC=1 takes the two matchArray
+// re-allocation paths in mem_collect_smem on every block (without
+// shrinking), so that their copying is exercised by ordinary reads.
+static int smem_test_force_realloc()
+{
+    static int v = []() {
+        const char *e = getenv("BWAOPT_TEST_SMEM_REALLOC");
+        int r = (e != NULL && atoi(e) != 0) ? 1 : 0;
+        if (r) fprintf(stderr, "Test hook: forcing SMEM matchArray re-allocations\n");
+        return r;
+    }();
+    return v;
+}
+
 static pthread_once_t smem_config_once = PTHREAD_ONCE_INIT;
 static void smem_print_config()
 {
@@ -809,10 +823,11 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
 
     #if 1
     // fprintf(stderr, "num_smem2: %d, lim: %d\n", num_smem2, mem_lim + num_smem1 + offset);
-    if (mmc->wsize_mem[tid] < mem_lim + num_smem1) {
+    if (mmc->wsize_mem[tid] < mem_lim + num_smem1 || smem_test_force_realloc()) {
         fprintf(stderr, "[%0.4d] REA Re-allocating SMEM data structures after num_smem1\n", tid);
         int64_t tmp = mmc->wsize_mem[tid];
-        mmc->wsize_mem[tid] = mem_lim + num_smem1;
+        if (mmc->wsize_mem[tid] < mem_lim + num_smem1)  // (forced: keep the size)
+            mmc->wsize_mem[tid] = mem_lim + num_smem1;
         
         SMEM* ptr1 = mmc->matchArray[tid];
         // ptr2 = w.mmc.min_intv_ar;
@@ -858,9 +873,11 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
     if (opt->max_mem_intv > 0)
     {
         #if 1
-		if (mmc->wsize_mem[tid] < num_smem2 + offset*1.0/(opt->min_seed_len + 1) + num_smem1) {
+		if (mmc->wsize_mem[tid] < num_smem2 + offset*1.0/(opt->min_seed_len + 1) + num_smem1 ||
+		    smem_test_force_realloc()) {
             int64_t tmp = mmc->wsize_mem[tid];
-		    mmc->wsize_mem[tid] = num_smem2 + offset*1.0/(opt->min_seed_len + 1) + num_smem1;
+		    if (mmc->wsize_mem[tid] < num_smem2 + offset*1.0/(opt->min_seed_len + 1) + num_smem1)
+		        mmc->wsize_mem[tid] = num_smem2 + offset*1.0/(opt->min_seed_len + 1) + num_smem1;
 		    SMEM* ptr1 = mmc->matchArray[tid];
             fprintf(stderr, "[%0.4d] REA Re-allocating SMEM data structures after num_smem2\n", tid);
             fprintf(stderr, "Realloc2 size from: %d to :%d\n", tmp, mmc->wsize_mem[tid]);
