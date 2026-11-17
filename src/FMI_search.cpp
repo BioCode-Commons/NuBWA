@@ -1256,7 +1256,7 @@ int64_t FMI_search::call_one_step(int64_t pos, int64_t &sa_entry, int64_t &offse
 }
 
 #ifndef SA_PREFETCH_DEPTH
-#define SA_PREFETCH_DEPTH 64
+#define SA_PREFETCH_DEPTH 20
 #endif
 void FMI_search::get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray,
                                          int64_t *coordCountArray, int64_t count,
