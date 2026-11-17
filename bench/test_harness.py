@@ -62,6 +62,17 @@ class CompareTests(unittest.TestCase):
         self.assertTrue(preserved.exists())
         preserved.unlink()
 
+    def test_strict_filter_failure_is_error(self):
+        a, b = self.path/'a.sam', self.path/'b.sam'
+        a.write_text(HEADER+row()); b.write_text(HEADER+row())
+        fake = self.path/'grep'
+        fake.write_text('#!/bin/sh\nexit 2\n')
+        fake.chmod(0o755)
+        with patch.dict(os.environ, {'PATH':str(self.path)+os.pathsep+os.environ['PATH']}):
+            result=policy.strict_compare(a,b)
+        self.assertEqual(result.returncode,2)
+        self.assertIn('filter failed',result.stdout)
+
     def test_classification(self):
         for column,category,value in [(3,'primary_position_reads',11),(4,'mapq_reads',20),(5,'cigar_reads','2M1I1M'),(1,'flags_reads',97)]:
             with self.subTest(column=column):
