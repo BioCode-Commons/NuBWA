@@ -42,6 +42,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 extern tprof_row tprof[LIM_R];
 //----------------
 #include "kbtree.h"
+#include <atomic>
 
 #define chain_cmp(a, b) (((b).pos < (a).pos) - ((a).pos < (b).pos))
 KBTREE_INIT(chn, mem_chain_t, chain_cmp)
@@ -909,15 +910,62 @@ static int smem_test_force_realloc()
     return v;
 }
 
+// BWAOPT_SMEM_FASTSORT=0 keeps the stock SMEM sort with the batched kernels.
+static int smem_fast_sort()
+{
+    static int v = []() {
+        const char *e = getenv("BWAOPT_SMEM_FASTSORT");
+        return (e != NULL && *e) ? (atoi(e) != 0) : 1;
+    }();
+    return v;
+}
+
+/* Test-only in-process A/B: BWAOPT_SMEM_ROTATE=v0,v1,...  Each thread runs
+ * its i-th block with variant v[i % n] (bit 8: stock sort; the other bits go
+ * to FMI_search::smem_set_variant) and the per-pass TSC cycles are summed per variant and
+ * printed at exit.  Output is unaffected (every variant is exact). */
+#define SMEM_ROT_MAX 16
+static std::vector<int> smem_rot;
+static std::atomic<uint64_t> smem_rot_cyc[SMEM_ROT_MAX][5];
+static std::atomic<uint64_t> smem_rot_blocks[SMEM_ROT_MAX], smem_rot_reads[SMEM_ROT_MAX];
+static thread_local uint64_t smem_rot_ctr = 0;
+static void smem_rot_print()
+{
+    for (size_t i = 0; i < smem_rot.size(); i++) {
+        uint64_t r = smem_rot_reads[i].load();
+        if (r == 0) continue;
+        fprintf(stderr, "[SMEM-ROT] slot %zu variant %d: blocks %lu reads %lu cycles/read pass1 %.0f pass2 %.0f pass3 %.0f sort %.0f total %.0f\n",
+                i, smem_rot[i], (unsigned long)smem_rot_blocks[i].load(), (unsigned long)r,
+                smem_rot_cyc[i][1].load() * 1.0 / r, smem_rot_cyc[i][2].load() * 1.0 / r,
+                smem_rot_cyc[i][3].load() * 1.0 / r, smem_rot_cyc[i][4].load() * 1.0 / r,
+                (smem_rot_cyc[i][1].load() + smem_rot_cyc[i][2].load() + smem_rot_cyc[i][3].load() +
+                 smem_rot_cyc[i][4].load()) * 1.0 / r);
+    }
+}
+static pthread_once_t smem_rot_once = PTHREAD_ONCE_INIT;
+static void smem_rot_init()
+{
+    const char *e = getenv("BWAOPT_SMEM_ROTATE");
+    if (e == NULL || !*e) return;
+    for (const char *p = e; *p && smem_rot.size() < SMEM_ROT_MAX; ) {
+        smem_rot.push_back(atoi(p));
+        while (*p && *p != ',') p++;
+        if (*p == ',') p++;
+    }
+    fprintf(stderr, "[SMEM-ROT] rotating %zu variants per block\n", smem_rot.size());
+    atexit(smem_rot_print);
+}
+
 static pthread_once_t smem_config_once = PTHREAD_ONCE_INIT;
+static std::atomic<int> smem_kmer_k(0);  // set by mem_collect_smem before the config print
 static void smem_print_config()
 {
     if (smem_use_stock_impl())
         fprintf(stderr, "[SMEM] kernels=stock simd_build=%d\n", FMI_search::smem_simd_built());
     else
-        fprintf(stderr, "[SMEM] kernels=batched K=%d occ=%s simd_build=%d\n",
+        fprintf(stderr, "[SMEM] kernels=batched K=%d occ=%s simd_build=%d kmer=%d sort=%s\n",
                 FMI_search::smem_batch_k(), FMI_search::smem_simd() ? "simd" : "scalar",
-                FMI_search::smem_simd_built());
+                FMI_search::smem_simd_built(), smem_kmer_k.load(), smem_fast_sort() ? "fast" : "stock");
 }
 
 static FILE *smem_dump_fp()
@@ -1025,6 +1073,17 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
     }
 
     const int use_stock = smem_use_stock_impl();
+    pthread_once(&smem_rot_once, smem_rot_init);
+    int rot = -1, rot_stock_sort = 0;
+    if (!smem_rot.empty() && !use_stock) {
+        rot = (int)(smem_rot_ctr++ % smem_rot.size());
+        FMI_search::smem_set_variant(smem_rot[rot] & ~256);
+        rot_stock_sort = (smem_rot[rot] >> 8) & 1;
+        smem_rot_blocks[rot]++;
+        smem_rot_reads[rot] += nseq;
+    }
+#define SMEM_ROT_ADD(pass_, cyc_) do { if (rot >= 0) smem_rot_cyc[rot][pass_] += (cyc_); } while (0)
+    smem_kmer_k.store(fmi->kmer_k, std::memory_order_relaxed);  // same value from every thread
     pthread_once(&smem_config_once, smem_print_config);
     uint64_t tim_smem = __rdtsc();
     if (use_stock)
@@ -1036,6 +1095,7 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
                                    opt->min_seed_len, matchArray, &num_smem1);
     smem_dump(opt, seq_, nseq, matchArray, num_smem1, 1);
     tprof[SMEM1][tid] += __rdtsc() - tim_smem;
+    SMEM_ROT_ADD(1, __rdtsc() - tim_smem);
     // New addition: checks
     // if (num_smem1 > mmc->wsize_mem_r[tid]) {
     //     fprintf(stderr, "[%0.4d] REA Re-allocating min_intv, query_pos, & rid\n", tid);
@@ -1119,6 +1179,7 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
                                    opt->min_seed_len, matchArray + num_smem1, &num_smem2);
     smem_dump(opt, seq_, nseq, matchArray + num_smem1, num_smem2, 2);
     tprof[SMEM2][tid] += __rdtsc() - tim_smem;
+    SMEM_ROT_ADD(2, __rdtsc() - tim_smem);
     // assert(mmc->wsize_mem[tid] > (num_smem1 + num_smem2));
     // fprintwsize_mem_rf(stderr, "num_smem2: %d\n", num_smem2);
     if (opt->max_mem_intv > 0)
@@ -1159,11 +1220,23 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
                                                     matchArray + num_smem1 + num_smem2);
         smem_dump(opt, seq_, nseq, matchArray + num_smem1 + num_smem2, num_smem3, 3);
         tprof[SMEM3][tid] += __rdtsc() - tim_smem;
+        SMEM_ROT_ADD(3, __rdtsc() - tim_smem);
     }
     tot_smem = num_smem1 + num_smem2 + num_smem3;
     // assert(mmc->wsize_mem[tid] > (tot_smem));
     // fprintf(stderr, "num_smems: %d %d %d, %d\n", num_smem1, num_smem2, num_smem3, tot_smem);
     tim_smem = __rdtsc();
+    // Batched kernels: one counting sort by read + (m, n) sort per read gives
+    // the same array as the stock qsort + per-read introsort below (it falls
+    // back to them if two tied entries differ; see sortSMEMsFast).
+    bool fast_sorted = false;
+    if (!use_stock && smem_fast_sort() && !rot_stock_sort) {
+        fast_sorted = FMI_search::sortSMEMsFast(matchArray, tot_smem, nseq);
+        static std::atomic<bool> fallback_noted(false);
+        if (!fast_sorted && !fallback_noted.exchange(true))
+            fprintf(stderr, "[SMEM] note: fast SMEM sort fell back to the stock sort for a block\n");
+    }
+    if (!fast_sorted) {
     fmi->sortSMEMs(matchArray, &tot_smem, nseq, seq_[0].l_seq, 1); // seq_[0].l_seq - only used for blocking when using nthreads
 
     pos = 0;
@@ -1179,7 +1252,11 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
             ks_introsort(mem_intv1, n, &matchArray[smem_ptr]);
         smem_ptr = pos + 1;
     }
+    }
     tprof[SMEM_SORT][tid] += __rdtsc() - tim_smem;
+    SMEM_ROT_ADD(4, __rdtsc() - tim_smem);
+#undef SMEM_ROT_ADD
+    smem_dump(opt, seq_, nseq, matchArray, tot_smem, 4);
 
     _mm_free(query_cum_len_ar);
     return matchArray;

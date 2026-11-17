@@ -84,6 +84,8 @@ typedef struct smem_struct
 
 #define SAL_PFD 16
 
+#define SMEM_KT_K 12
+
 class FMI_search: public indexEle
 {
     public:
@@ -174,6 +176,17 @@ class FMI_search: public indexEle
     static int smem_batch_k();
     static int smem_simd();
     static int smem_simd_built();
+    static void smem_set_variant(int v);
+    // Forward-interval table for all k-mers, k = 1..SMEM_KT_K (built at index
+    // load from this FM index with the stock extension arithmetic; see
+    // FMI_smem_batch.cpp).  kmer_k == 0 means disabled.
+    void build_kmer_table(int nthreads);
+    int kmer_k;
+    uint64_t *kmer_tab;
+    // Sort the SMEMs of one block into the order produced by the stock
+    // qsort(compare_smem) + per-read ks_introsort(intv_lt1).  Returns false
+    // (array untouched) if the stock sort has to be used instead.
+    static bool sortSMEMsFast(SMEM *matchArray, int64_t numSmem, int32_t numReads);
 
     void sortSMEMs(SMEM *matchArray,
                    int64_t numTotalSmem[],
