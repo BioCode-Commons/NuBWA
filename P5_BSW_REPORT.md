@@ -1,61 +1,75 @@
-# P5: seed extension (BSW) — B8 kernels, F[ncol] = 0, B6 lazy extension, regrouping
+# P5: seed extension (BSW) — B8 kernels, F[ncol] = 0, persistent BSW objects; opt-in B6 lazy extension and regrouping
 
-Branch `p5-bsw`, rebased onto `opt` 4dd1d79 (includes p5-sam). AVX-512BW, gcc/g++ 15.
+Branch `p5-bsw`, rebased onto `opt` 82b720d (includes p5-sam and P1). AVX-512BW,
+gcc/g++ 15.
 
 **Reference semantics.** The lead adopted "F[ncol] is zeroed per 16-bit group" (stock-z,
 bench/FNCOL0_EVIDENCE.md). Edge cases are compared against stock-z
 (build/stock-z/bwa-mem2.avx512bw, or in test/bsw the stock kernels with the same one-store
-patch). On GRCh38 and chr21, stock-z output is identical to stock.
+patch).
 
-## Result
+## Result (final state, 7e575a4)
 
-**Identity.** The final default build (02af8e6; 3762a9f only touches the -DBSW_STATS
-counters) is strictly identical to the goldens (bench/cmp_strict.sh) on:
-- GRCh38, -K 1e8: L at 16T (2 runs) and 32T, M and S at 16T;
-- GRCh38, default K: L at 16T;
-- the chr21 matrix against stock-z: S at 1/8/16T with fixed and default K, M at 16T with
-  fixed and default K.
-
-That build includes:
-- the faster kernels;
+**Default build.** It contains:
+- the new kernels;
 - F[ncol] = 0;
-- lazy extension;
-- persistent per-thread BSW objects;
-- the new task order.
+- per-thread BSW objects owned by the run (mem_cache);
+- per-object SoA buffers.
 
-`make multi` builds every ISA, and the AVX2 binary is identical to stock AVX2 on chr21.
-Section 5 has the full matrix, and section 3 separates what is argued from what is only
-measured.
+It keeps the stock schedule, task grouping and band retries. Identity:
+- GRCh38: L 16T and 32T at -K 1e8, L at default K 16T, M and S at 16T, all identical to the goldens;
+- chr21 against stock-z: S at 1/8/16T with fixed and default K, M at 16T with fixed and default K, and options
+  `-B 100 -O 100,100` and `-A 2 -B 6 -O 8,8 -E 2,2` (each also with
+  `BWAOPT_BSW_REGROUP=1`), all identical;
+- `make multi`: builds every ISA. The AVX2 binary, with BWAOPT_BSW_LAZY=2 set (ignored), is identical to stock AVX2 on chr21 tiny.
 
-**Speed (L, 16T, -K 1e8, opt 4dd1d79 base vs this branch, interleaved runs).**
+**Opt-in `BWAOPT_BSW_REGROUP=1`.** It enables lazy extension (2 waves) and the
+(len2/4, len1) task order, if the run's parameters exclude signed wraps (3.1). It is not
+the default, because grouping can change a task's gscore/gtle in rare cases even without
+wraps, in the stock(-z) kernel as well (1.5). With regrouping on by default (build
+7e8d129), every test was identical:
+- GRCh38: L 16T and 32T at -K 1e8, L defK 16T, M and S at 16T;
+- chr21 against stock-z: S 1/8/16T fixed and default K, M 16T fixed and default K, and
+  wrapping (-B 100 -O 100,100) and non-default (-A 2 -B 6 -O 8,8 -E 2,2) options.
 
-| build | BSW per thread | PROCESS |
-|---|---:|---:|
-| opt base (2 runs) | 34.49 / 35.32 s | 104.69 / 104.93 s |
-| this branch (2 runs) | 19.57 / 21.22 s | 86.31 / 89.26 s |
+**Speed (L, 16T, -K 1e8, harness; 3 interleaved runs per build, all strictly identical).**
+Medians of BSW per thread / PROCESS / wall:
 
-On the means, that is BSW −42% (34.9 to 20.4 s) and PROCESS −16% (104.8 to 87.8 s). The parts:
-- kernels alone: 0.71x of stock time;
-- lazy extension: skips 24.7% of the tasks;
-- regrouping: kernel time 0.886x for 16-bit groups, 0.884x for all of them;
-- persistent objects: no 2 x 2 MB allocation per kernel call and no 12 MB of DP buffers per
-  chunk.
+| build | BSW | PROCESS | wall |
+|---|---:|---:|---:|
+| opt 82b720d | 28.49 s | 90.67 s | 95.6 s |
+| default (h1, 7e575a4) | 21.24 s (−25%) | 83.28 s (−8.2%) | 88.3 s |
+| `BWAOPT_BSW_REGROUP=1` (2 runs) | 17.16 s (−40%) | 79.39 s (−12.4%) | 84.3 s |
 
-## Review fixes (Astra) and lead decisions
+The first h1 run (BSW 27.3 s, PROCESS 96.6 s) was an outlier on the shared host; the
+other two were 21.2/82.9 s and 21.2/83.3 s.
+
+The earlier comparison on opt 4dd1d79, with regrouping on, gave 34.9 s BSW for the base
+and 20.4 s for this branch (means of 2 runs).
+
+## Second review (Astra) fixes, 7e8d129 / 7e575a4
 | item | status |
 |---|---|
-| 0 rebase onto opt (p5-sam) | done, no conflicts |
+| 1 batch independence under signed wrap | The run-level decision `bsw_params_batch_independent()` (3.1) and a per-block seed-length check gate lazy waves and the task order; otherwise the stock schedule, grouping and retries are used for the whole run. The review counterexample is a regression: task A alone vs after 63 x B, with new == stock-z for both groupings and A differing between them. lazy_test asserts the decision for five parameter sets. Grouped mode also zeroes the padding lanes' h0. Further finding (1.5): regrouping is not exact even without wraps, so it is now opt-in. |
+| 1b non-AVX-512 BWAOPT_BSW_LAZY | ignored, with a message (and BWAOPT_BSW_REGROUP likewise). The AVX2 binary with BWAOPT_BSW_LAZY=2 is identical to stock AVX2. |
+| 2 cache ownership | `mem_cache.bsw[tid]` (bsw_cache): created on first use and freed in fastmap.cpp after the workers join. The scoring matrix is copied, and the key covers all constructor arguments plus the matrix contents. lazy_test allocates a new mem_opt_t for every batch (and frees the old one), cycling through 5 parameter sets. |
+| 3 rebase onto 82b720d | done. The conflicts were P1's retained srt/srtgg scratch (kept: no free; srtgg is only read before the function returns) and tprof [0] to [tid]. |
+
+## First review fixes (Astra) and lead decisions
+| item | status |
+|---|---|
+| 0 rebase onto opt (p5-sam) | done |
 | 1 signed-wrap arithmetic | Fast paths are used per group only when no stock intermediate can wrap (3.1); otherwise the group runs the stock signed arithmetic. Both review examples are deterministic regressions: the 8-bit case gives stock score 75, reproduced. |
 | 2 buffer lifetimes | Superseded by the lead decision. Objects are now persistent per thread (AVX-512); non-AVX-512 builds keep stock's construction point and lifetime (until function exit). The report no longer claims an unchanged allocation order for the earlier commits. |
 | 3 F[ncol] init overrun | Original loop plus one explicit store; regression at ncol = 32767 |
-| 4 experimental gate | `-DBWAOPT_EXPERIMENTAL` gates BWAOPT_BSW_DUMP, BWAOPT_B6_SIM and BWAOPT_BSW_TICKS. A default binary contains none of the names and behaves as the default with all of them set (tested: identical, no dump file). Lazy extension is default; `BWAOPT_BSW_LAZY=<n>` changes the waves, and 0 restores the stock schedule. |
+| 4 experimental gate | `-DBWAOPT_EXPERIMENTAL` gates BWAOPT_BSW_DUMP, BWAOPT_B6_SIM and BWAOPT_BSW_TICKS. A default binary contains none of the names and behaves as the default with all of them set (tested: identical, no dump file). With BWAOPT_BSW_REGROUP=1, `BWAOPT_BSW_LAZY=<n>` sets the number of waves (default 2, 0 = off). |
 | 5 tests | see 3.2 and 4 |
 | 6 BSW_STATS races | per-thread counters, added up at thread exit or flush |
 | 7 report | coverage vs argument separated (3) |
 | FNCOL0 default | yes: AVX-512 16-bit kernel, always |
-| LAZY=2 default | yes (AVX-512 builds); abort check active |
+| LAZY=2 default | was the default until 7e575a4; now opt-in via BWAOPT_BSW_REGROUP=1 (1.5). The abort check is active whenever lazy waves are used. |
 | persistent objects (replaces P1 B4's BSW part) | per tid, kept for the run; SoA buffers per object |
-| regroup 16-bit tasks | 8- and 16-bit tasks ordered by (len2/4, len1) |
+| regroup 16-bit tasks | 8- and 16-bit tasks ordered by (len2/4, len1); opt-in (1.5) |
 
 ## 1. Analysis
 
@@ -140,9 +154,34 @@ depend on what earlier groups or the heap left there:
 - chr21 replays: 8–20 of 3.03M tasks;
 - GRCh38: 9 tasks under non-zero fills.
 
-The lead adopted zeroing as the reference (stock-z). It reproduces every golden. With it,
-every task's result is a function of the task alone, as measured below (3.2). That is what
-makes lazy extension, persistent buffers and regrouping exact.
+The lead adopted zeroing as the reference (stock-z). It reproduces every golden. Persistent
+buffers are then exact: no state crosses groups. Regrouping still depends on 1.5.
+
+### 1.5 Grouping can change results even with F[ncol] = 0
+Two mechanisms make a task's result depend on the other tasks in its SIMD group. In both,
+the stock kernel computes a group's union column range [beg, end), and each lane keeps its
+own head and tail.
+
+1. **Signed wraps** (review counterexample). Example parameters: mismatch 100, gap opens
+   100. m11 − 101 can wrap to a positive value. It survives in F only in a column that
+   exists because another lane of the group has a longer query. Task A, alone, gives
+   gscore 72 / gtle 1; after 63 B tasks it gives 126 / 5. The run-level decision (3.1)
+   excludes this.
+2. **Tail update, without wraps.** The new tail is the lane's last non-zero column + 2,
+   but it stays at tail + 2 when the group's end column itself is non-zero for the lane.
+   Whether that happens depends on the group's end. So column qlen (the gscore column)
+   can be reached in one grouping and not in another.
+
+Synthetic tasks with wrap-free parameters, each run alone and in shuffled regroupings
+(`BSW_TEST_SYNTH_INDEP=1`), show this with the stock-z kernel as well as the new one:
+- 8 differences in 958,116 task runs (seed 61) and 14 in 935,322 (seed 62);
+- mostly gscore −1 vs 0, which bwamem treats alike (`gscore <= 0`);
+- one is a gtle difference at equal gscore (w = 7);
+- one is at w = 200, the others at small synthetic band widths.
+
+On real data no task differed: 9.1M dumped tasks, run alone and in shuffled groups, and
+every GRCh38/chr21 run with regrouping on. Still, results are not provably
+group-independent, so regrouping and lazy extension are opt-in.
 
 ## 2. Changes (commits on p5-bsw, oldest first)
 1. `20b7208` Task dump (`BWAOPT_BSW_DUMP`, now experimental) and `test/bsw`.
@@ -221,12 +260,23 @@ Let T = 127 (8-bit) or 32767 (16-bit) and B = −128 or −32768.
 - **Wrappers.** The H stores that were dropped were overwritten before any read. The SoA
   rows a kernel reads are written for every group, so per-object SoA buffers are
   equivalent to stock's per-call ones.
+- **Persistent objects and buffers.** No state crosses groups: F[0..ncol] and the H rows
+  that are read are written for each group.
 - **Lazy decisions** (1.3). These are exact given that a task's extension result does not
   depend on the other tasks.
-- **Batch independence is measured, not proven.** Regrouping, lazy extension and
-  persistent buffers rely on it. A full proof would have to show that the shared
-  [beg, end) column range and the stale columns end+1, end+2 never change a lane's
-  in-band values once F[ncol] is zero. The replays below are the evidence.
+- **Batch independence is false in general** (1.5). The default build does not rely on it.
+  `BWAOPT_BSW_REGROUP=1` relies on it, guarded by the run-level decision
+  `bsw_params_batch_independent()`. That decision allows regrouping only if, for
+  T = 127 / 32767 and B = −128 / −32768:
+  - a, b, o >= 0 and e >= 1;
+  - a, b and o+e are at most T;
+  - 1 − b − (o+e) >= B and 1 − 1 − (o+e) >= B, for both gap types;
+  - min_seed_len·a − o_del − (T−1)·e_del >= B. These are the stock wrappers' unclamped
+    first-column values. Every seed is at least min_seed_len long; this is checked per
+    block.
+
+  Together with routing, these exclude every signed wrap of a routable task. They do not
+  exclude mechanism 2.
 
 ### 3.2 Measured
 | test | size | result |
@@ -237,7 +287,9 @@ Let T = 127 (8-bit) or 32767 (16-bit) and B = −128 or −32768.
 | regrouping (len2/4, len1) vs len1 order | 3,303,017 + 5,775,727 | 0 differences |
 | synthetic tasks, carried state, complete DP state compared | 3 x ~1.14M (seeds 41-43) | 0 / 0 |
 | `bsw_test regress` | 7 cases | identical outputs and state |
-| `lazy_test`: mem_chain2aln on synthetic chains; stock order and schedule vs new order with 0/1/2/3/5 lazy waves | final code: 600 batches, 58,654 reads, 1.34M seeds, 471k purged, 5,746 second band tries (earlier runs: 1.13M seeds) | 0 differing reads |
+| `lazy_test`: mem_chain2aln on synthetic chains, stock order and schedule vs regrouping with 0/1/2/3/5 lazy waves; a fresh mem_opt_t per batch from 5 parameter sets (2 wrap-free, 3 wrapping); the run-level decision asserted | 600 batches, 1.37M seeds, 476k purged, 9,528 second band tries (seed 12); 300 more with the opt-in switch (seed 13) | 0 differing reads |
+| synthetic batch independence with wrap-free parameters (`BSW_TEST_SYNTH_INDEP`) | 1.89M task runs | 22 differences, the same with the stock-z kernel (1.5) |
+| review counterexample (`regress`) | 2 groupings | new == stock-z for both; the groupings differ |
 
 Synthetic tasks cover:
 - lengths up to 32767;
@@ -286,7 +338,30 @@ possible (query > w+1). `verify` fails on any difference that is not of that kin
 - Dumps come from an experimental build (`BWAOPT_BSW_DUMP`). Build it with
   `make arch=avx512 CC=gcc-15 "CXX=g++-15 -DBWAOPT_EXPERIMENTAL"`.
 
-## 5. Identity matrix (final default build; cmp_strict, @PG removed)
+## 5. Identity matrix (cmp_strict, @PG removed)
+Final default build 7e575a4 (h1):
+
+| set | K | T | result |
+|---|---|---:|---|
+| GRCh38 L | 1e8 | 16 | identical |
+| GRCh38 L | 1e8 | 32 | identical |
+| GRCh38 L | default | 16 | identical |
+| GRCh38 M | 1e8 | 16 | identical |
+| GRCh38 S | 1e8 | 16 | identical |
+| chr21 S vs stock-z | fixed / default | 1, 8, 16 | identical (6 runs) |
+| chr21 M vs stock-z | fixed / default | 16 | identical / identical |
+| chr21 S vs stock-z, `BWAOPT_BSW_REGROUP=1` | fixed | 16 | identical |
+| chr21 S vs stock-z, `-B 100 -O 100,100` (wrapping), default and REGROUP=1 | fixed | 4 | identical / identical |
+| chr21 S vs stock-z, `-A 2 -B 6 -O 8,8 -E 2,2`, default and REGROUP=1 | fixed | 4 | identical / identical |
+| chr21 S, default binary with BWAOPT_B6_SIM, BWAOPT_BSW_TICKS, BWAOPT_BSW_DUMP set | fixed | 2 | identical, no dump file |
+| AVX2 (`make multi`) with BWAOPT_BSW_LAZY=2 vs stock AVX2, chr21 tiny | fixed | 2 | identical |
+
+Regrouping on by default (build 7e8d129, g1; now `BWAOPT_BSW_REGROUP=1`): GRCh38 L 16T
+and 32T at -K 1e8, L defK 16T, M and S at 16T; chr21 against stock-z: S 1/8/16T fixed and
+default K, M 16T fixed and default K, `-B 100 -O 100,100`, `-A 2 -B 6 -O 8,8 -E 2,2`.
+All identical.
+
+Earlier builds on 4dd1d79 (f1, regrouping on):
 | set | K | T | result |
 |---|---|---:|---|
 | GRCh38 L | 1e8 | 16 | identical (2 runs) |
