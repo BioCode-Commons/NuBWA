@@ -171,3 +171,6 @@ src/read_index_ele.o: src/read_index_ele.h src/utils.h src/bntseq.h
 src/read_index_ele.o: src/macro.h
 src/utils.o: src/utils.h src/ksort.h src/kseq.h
 src/memcpy_bwamem.o: src/memcpy_bwamem.h
+
+# Long-lived index allocation / loading helper.
+src/FMI_search.o src/fastmap.o src/read_index_ele.o: src/index_memory.h

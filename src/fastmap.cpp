@@ -38,6 +38,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <sstream>
 #include "fastmap.h"
 #include "FMI_search.h"
+#include "index_memory.h"
 
 #if AFF && (__linux__)
 #include <sys/sysinfo.h>
@@ -873,7 +874,7 @@ int main_mem(int argc, char *argv[])
 
     fprintf(stderr, "* Ref file: %s\n", argv[optind]);
     aux.fmi = new FMI_search(argv[optind]);
-    aux.fmi->load_index();
+    aux.fmi->load_index(opt->n_threads);
     tprof[FMI][0] += __rdtsc() - tim;
 
     // reading ref string from the file
@@ -896,12 +897,12 @@ int main_mem(int argc, char *argv[])
     int64_t rlen = 0;
     fseek(fr, 0, SEEK_END);
     rlen = ftell(fr);
-    ref_string = (uint8_t*) _mm_malloc(rlen, 64);
+    ref_string = (uint8_t*) index_malloc(rlen);
     aux.ref_string = ref_string;
     rewind(fr);
 
     /* Reading ref. sequence */
-    err_fread_noeof(ref_string, 1, rlen, fr);
+    index_read(fr, ref_string, rlen, opt->n_threads);
 
     uint64_t timer  = __rdtsc();
     tprof[REF_IO][0] += timer - tim;
