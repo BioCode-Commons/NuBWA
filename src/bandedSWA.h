@@ -326,6 +326,8 @@ private:
     int8_t *F8_;
     int8_t *H8_, *H8__;
     
+    uint16_t *seq1SoA16_ = nullptr, *seq2SoA16_ = nullptr;
+    size_t soa16_capacity_ = 0;
     int16_t *F16_;
     int16_t *H16_, *H16__;
 

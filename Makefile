@@ -185,3 +185,5 @@ src/memcpy_bwamem.o: src/memcpy_bwamem.h
 
 # Long-lived index allocation / loading helper.
 src/FMI_search.o src/fastmap.o src/read_index_ele.o: src/index_memory.h
+
+src/bwamem.o src/bwamem_pair.o src/fastmap.o: src/mech_scratch.h

@@ -182,8 +182,11 @@ typedef struct {
     bwtintv_v mem, mem1, *tmpv[2];
 } smem_aux_t;
 
+struct mech_scratch;
+
 typedef struct
 {
+    mech_scratch *scratch[MAX_THREADS];
     SeqPair *seqPairArrayAux[MAX_THREADS];
     SeqPair *seqPairArrayLeft128[MAX_THREADS];
     SeqPair *seqPairArrayRight128[MAX_THREADS];
@@ -301,11 +304,11 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                           const uint8_t *pac, const mem_pestat_t pes[4],
                           const mem_alnreg_t *a, int l_ms, const uint8_t *ms,
                           mem_alnreg_v *ma, kswr_t **myaln, int32_t gcnt,
-                          int32_t *gar, mem_cache *mmc);
+                          int32_t *gar, mem_cache *mmc, int tid);
 
 int mem_sam_pe(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
                const mem_pestat_t pes[4], uint64_t id, bseq1_t s[2],
-               mem_alnreg_v a[2]);
+               mem_alnreg_v a[2], int tid = 0);
 /**
  * Align a batch of sequences and generate the alignments in the SAM format
  *

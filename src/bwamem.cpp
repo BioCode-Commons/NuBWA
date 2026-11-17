@@ -33,9 +33,10 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "memcpy_bwamem.h"
 #include "kstring.h"
 #include <pthread.h>
+#include "mech_scratch.h"
 
 //----------------
-extern uint64_t tprof[LIM_R][LIM_C];
+extern tprof_row tprof[LIM_R];
 //----------------
 #include "kbtree.h"
 
@@ -944,7 +945,7 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
                      mem_seed_t *seedBuf,
                      int64_t seedBufSize,
                      SMEM *matchArray,
-                     int64_t num_smem)
+                     int64_t num_smem, mech_scratch &scratch)
 {
     int b, e, l_rep, size = 0;
     int64_t i, pos = 0;
@@ -954,7 +955,7 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
     int num[nseq];
     memset(num, 0, nseq*sizeof(int));
     int smem_buf_size = 6000;
-    int64_t *sa_coord = (int64_t *) _mm_malloc(sizeof(int64_t) * opt->max_occ * smem_buf_size, 64);
+    int64_t *sa_coord = (int64_t *) scratch.sa.reserve(sizeof(int64_t) * opt->max_occ * smem_buf_size);
     int64_t seedBufCount = 0;
 
     for (int l=0; l<nseq; l++)
@@ -996,10 +997,8 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
         // assert(pos - smem_ptr + 1 < 6000);
         if (pos - smem_ptr + 1 >= smem_buf_size)
         {
-            int csize = smem_buf_size;
             smem_buf_size *= 2;
-            sa_coord = (int64_t *) _mm_realloc(sa_coord, csize, opt->max_occ * smem_buf_size,
-                                               sizeof(int64_t));
+            sa_coord = (int64_t *) scratch.sa.reserve(sizeof(int64_t) * opt->max_occ * smem_buf_size);
             assert(sa_coord != NULL);
         }
         int64_t id = 0, cnt_ = 0, mypos = 0;
@@ -1102,7 +1101,7 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
     } // iterations over input reads
     tprof[MEM_SA_BLOCK][tid] += __rdtsc() - tim;
 
-    _mm_free(sa_coord);
+    // sa_coord is retained by this worker.
 }
 
 int mem_kernel1_core(FMI_search *fmi,
@@ -1208,7 +1207,7 @@ int mem_kernel1_core(FMI_search *fmi,
                     seedBuf,
                     seedBufSize,
                     matchArray,
-                    num_smem);
+                    num_smem, *mmc->scratch[tid]);
 
     printf_(VER, "5. Done mem_chain..\n");
     // tprof[MEM_CHAIN][tid] += __rdtsc() - tim;
@@ -1409,7 +1408,7 @@ static void worker_sam(void *data, int seqid, int batch_size, int tid)
                        w->fmi->idx->pac, w->pes,
                        (w->n_processed >> 1) + pos++,   // check!
                        &w->seqs[i],
-                       &w->regs[i]);
+                       &w->regs[i], tid);
 
             free(w->regs[i].a);
             free(w->regs[i+1].a);
@@ -2247,8 +2246,9 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
     int64_t leftQerOffset = 0, rightQerOffset = 0;
 
     int srt_size = MAX_SEEDS_PER_READ, fac = FAC;
-    uint64_t *srt = (uint64_t *) malloc(srt_size * 8);
-    uint32_t *srtgg = (uint32_t*) malloc(nseq * SEEDS_PER_READ * fac * sizeof(uint32_t));
+    mech_scratch &scratch = *mmc->scratch[tid];
+    uint64_t *srt = (uint64_t *) scratch.sort_one.reserve(srt_size * 8);
+    uint32_t *srtgg = (uint32_t*) scratch.sorted.reserve(nseq * SEEDS_PER_READ * fac * sizeof(uint32_t));
 
     int spos = 0;
 
@@ -2330,7 +2330,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
             // assert(c->n < MAX_SEEDS_PER_READ);  // temp
             if (c->n > srt_size) {
                 srt_size = c->n + 10;
-                srt = (uint64_t *) realloc(srt, srt_size * 8);
+                srt = (uint64_t *) scratch.sort_one.reserve(srt_size * 8);
             }
 
             for (int i = 0; i < c->n; ++i)
@@ -2342,7 +2342,8 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
             // assert((spos + c->n) < SEEDS_PER_READ * FAC * nseq);
             if ((spos + c->n) > SEEDS_PER_READ * fac * nseq) {
                 fac <<= 1;
-                srtgg = (uint32_t *) realloc(srtgg, nseq * SEEDS_PER_READ * fac * sizeof(uint32_t));
+                srtgg = (uint32_t *) scratch.sorted.reserve(nseq * SEEDS_PER_READ * fac * sizeof(uint32_t), spos * sizeof(uint32_t));
+                srtg = srtgg;
             }
 
             for (int i = 0; i < c->n; ++i)
@@ -2602,13 +2603,8 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
 
     // Now, process all the collected seq-pairs
     // First, left alignment, move out these calls
-    BandedPairWiseSW bswLeft(opt->o_del, opt->e_del, opt->o_ins,
-                             opt->e_ins, opt->zdrop, opt->pen_clip5,
-                             opt->mat, opt->a, opt->b, nthreads);
-
-    BandedPairWiseSW bswRight(opt->o_del, opt->e_del, opt->o_ins,
-                              opt->e_ins, opt->zdrop, opt->pen_clip3,
-                              opt->mat, opt->a, opt->b, nthreads);
+    BandedPairWiseSW &bswLeft = *scratch.left;
+    BandedPairWiseSW &bswRight = *scratch.right;
 
     int i;
     // Left
@@ -2627,8 +2623,8 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                                        nump,
                                        nthreads,
                                        w);
-        // tprof[PE5][0] += nump;
-        // tprof[PE6][0] ++;
+        // tprof[PE5][tid] += nump;
+        // tprof[PE6][tid] ++;
         // tprof[MEM_ALN2_B][tid] += __rdtsc() - tim;
 
         int num = 0;
@@ -2697,8 +2693,8 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                             w);
 #endif
 
-        tprof[PE5][0] += nump;
-        tprof[PE6][0] ++;
+        tprof[PE5][tid] += nump;
+        tprof[PE6][tid] ++;
         // tprof[MEM_ALN2_B][tid] += __rdtsc() - tim;
 
         int num = 0;
@@ -2766,8 +2762,8 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                            w);
 #endif
 
-        tprof[PE1][0] += nump;
-        tprof[PE2][0] ++;
+        tprof[PE1][tid] += nump;
+        tprof[PE2][tid] ++;
         // tprof[MEM_ALN2_D][tid] += __rdtsc() - tim;
 
         int num = 0;
@@ -2843,8 +2839,8 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                         nump,
                         nthreads,
                         w);
-        // tprof[PE7][0] += nump;
-        // tprof[PE8][0] ++;
+        // tprof[PE7][tid] += nump;
+        // tprof[PE8][tid] ++;
         // tprof[MEM_ALN2_C][tid] += __rdtsc() - tim;
         int num = 0;
 
@@ -2910,8 +2906,8 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                              w);
 #endif
 
-        tprof[PE7][0] += nump;
-        tprof[PE8][0] ++;
+        tprof[PE7][tid] += nump;
+        tprof[PE8][tid] ++;
         // tprof[MEM_ALN2_C][tid] += __rdtsc() - tim;
 
         int num = 0;
@@ -2981,8 +2977,8 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                             w);
 #endif
 
-        tprof[PE3][0] += nump;
-        tprof[PE4][0] ++;
+        tprof[PE3][tid] += nump;
+        tprof[PE4][tid] ++;
         // tprof[MEM_ALN2_E][tid] += __rdtsc() - tim;
         int num = 0;
 
@@ -3135,8 +3131,8 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
             }
         }
     }
-    free(srtgg);
-    free(srt);
+    // Sorting buffers are retained by this worker.
+    // srt is retained by this worker.
     free(lim);
     // tprof[MEM_ALN2_DOWN][tid] += __rdtsc() - tim;
 }

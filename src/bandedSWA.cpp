@@ -97,6 +97,7 @@ BandedPairWiseSW::BandedPairWiseSW(const int o_del, const int e_del, const int o
 BandedPairWiseSW::~BandedPairWiseSW() {
     _mm_free(F8_); _mm_free(H8_); _mm_free(H8__);
     _mm_free(F16_);_mm_free(H16_); _mm_free(H16__);
+    _mm_free(seq1SoA16_); _mm_free(seq2SoA16_);
 }
 
 int64_t BandedPairWiseSW::getTicks()
@@ -1152,8 +1153,15 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
     st1 = ___rdtsc();
 #endif
     
-    uint16_t *seq1SoA = (uint16_t *)_mm_malloc(MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
-    uint16_t *seq2SoA = (uint16_t *)_mm_malloc(MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
+    size_t needed = MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t);
+    if (needed > soa16_capacity_) {
+        _mm_free(seq1SoA16_); _mm_free(seq2SoA16_);
+        seq1SoA16_ = (uint16_t *)_mm_malloc(needed, 64);
+        seq2SoA16_ = (uint16_t *)_mm_malloc(needed, 64);
+        soa16_capacity_ = needed;
+    }
+    uint16_t *seq1SoA = seq1SoA16_;
+    uint16_t *seq2SoA = seq2SoA16_;
 
     if (seq1SoA == NULL || seq2SoA == NULL) {
         fprintf(stderr, "Error! Mem not allocated!!!\n");
@@ -1403,8 +1411,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
 #endif
     
     // free mem
-    _mm_free(seq1SoA);
-    _mm_free(seq2SoA);
+    /* seq1SoA retained */
+    /* seq2SoA retained */
     
     return;
 }
@@ -2699,8 +2707,15 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
     st1 = ___rdtsc();
 #endif
     
-    uint16_t *seq1SoA = (uint16_t *)_mm_malloc(MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
-    uint16_t *seq2SoA = (uint16_t *)_mm_malloc(MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
+    size_t needed = MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t);
+    if (needed > soa16_capacity_) {
+        _mm_free(seq1SoA16_); _mm_free(seq2SoA16_);
+        seq1SoA16_ = (uint16_t *)_mm_malloc(needed, 64);
+        seq2SoA16_ = (uint16_t *)_mm_malloc(needed, 64);
+        soa16_capacity_ = needed;
+    }
+    uint16_t *seq1SoA = seq1SoA16_;
+    uint16_t *seq2SoA = seq2SoA16_;
 
     if (seq1SoA == NULL || seq2SoA == NULL) {
         fprintf(stderr, "Error! Mem not allocated!!!\n");
@@ -2953,8 +2968,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
 #endif
     
     // free mem
-    _mm_free(seq1SoA);
-    _mm_free(seq2SoA);
+    /* seq1SoA retained */
+    /* seq2SoA retained */
     
     return;
 }
@@ -3501,8 +3516,15 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
     st1 = ___rdtsc();
 #endif
     
-    uint16_t *seq1SoA = (uint16_t *)_mm_malloc(MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
-    uint16_t *seq2SoA = (uint16_t *)_mm_malloc(MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
+    size_t needed = MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t);
+    if (needed > soa16_capacity_) {
+        _mm_free(seq1SoA16_); _mm_free(seq2SoA16_);
+        seq1SoA16_ = (uint16_t *)_mm_malloc(needed, 64);
+        seq2SoA16_ = (uint16_t *)_mm_malloc(needed, 64);
+        soa16_capacity_ = needed;
+    }
+    uint16_t *seq1SoA = seq1SoA16_;
+    uint16_t *seq2SoA = seq2SoA16_;
 
     assert (seq1SoA != NULL || seq2SoA != NULL);
 
@@ -3748,8 +3770,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
     sort2Ticks += st5 - st4;
 #endif
     // free mem
-    _mm_free(seq1SoA);
-    _mm_free(seq2SoA);
+    /* seq1SoA retained */
+    /* seq2SoA retained */
     
     return;
 }

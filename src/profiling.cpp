@@ -33,7 +33,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <assert.h>
 #include "profiling.h"
 
-int find_opt(uint64_t *a, int len, uint64_t *max, uint64_t *min, double *avg)
+int find_opt(const tprof_row &a, int len, uint64_t *max, uint64_t *min, double *avg)
 {
     *max = 0;
     *min = 1e15;

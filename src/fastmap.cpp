@@ -39,6 +39,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "fastmap.h"
 #include "FMI_search.h"
 #include "index_memory.h"
+#include "mech_scratch.h"
 
 #if AFF && (__linux__)
 #include <sys/sysinfo.h>
@@ -46,7 +47,7 @@ int affy[256];
 #endif
 
 // --------------
-extern uint64_t tprof[LIM_R][LIM_C];
+extern tprof_row tprof[LIM_R];
 // ---------------
 
 void __cpuid(unsigned int i, unsigned int cpuid[4]) {
@@ -152,6 +153,11 @@ void memoryAlloc(ktp_aux_t *aux, worker_t &w, int32_t nreads, int32_t nthreads)
         w.mmc.seqPairArrayLeft128[l]  = (SeqPair *) malloc((wsize + MAX_LINE_LEN)* sizeof(SeqPair));
         w.mmc.seqPairArrayRight128[l] = (SeqPair *) malloc((wsize + MAX_LINE_LEN)* sizeof(SeqPair));
         w.mmc.wsize[l] = wsize;
+        w.mmc.scratch[l] = new mech_scratch;
+        w.mmc.scratch[l]->left = new BandedPairWiseSW(opt->o_del, opt->e_del,
+            opt->o_ins, opt->e_ins, opt->zdrop, opt->pen_clip5, opt->mat, opt->a, opt->b, 1);
+        w.mmc.scratch[l]->right = new BandedPairWiseSW(opt->o_del, opt->e_del,
+            opt->o_ins, opt->e_ins, opt->zdrop, opt->pen_clip3, opt->mat, opt->a, opt->b, 1);
 
         assert(w.mmc.seqPairArrayAux[l] != NULL);
         assert(w.mmc.seqPairArrayLeft128[l] != NULL);
@@ -551,6 +557,7 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads, int 
     }
 
     for(int l=0; l<nthreads; l++) {
+        delete w.mmc.scratch[l];
         free(w.mmc.seqPairArrayAux[l]);
         free(w.mmc.seqPairArrayLeft128[l]);
         free(w.mmc.seqPairArrayRight128[l]);
