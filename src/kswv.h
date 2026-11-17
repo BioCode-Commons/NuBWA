@@ -234,6 +234,7 @@ private:
 	int16_t *rowMax16;
 	int32_t maxRefLen, maxQerLen;
 	uint8_t *soa1, *soa2;  // SoA staging buffers reused by every batch
+	uint64_t *colMask8;    // per-column masks for kswv512_u8
 	int soaThreads;
 	
 	int g_qmax;
