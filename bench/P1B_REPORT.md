@@ -129,8 +129,8 @@ At 32T the D bundle has median wall 93.48 s versus A 113.65 s (−17.74%) and PR
 ## Review fixes
 
 P1c retains B2, B3 and B4 on `p1-on-m1`; no merge into `opt` was performed.
-The lead's review decisions supersede the earlier component recommendations for
-this revised branch. B11 was reverted in `7e0f8f7`: the `znver4`/LTO options and
+The fixes prepare this revised branch for the lead's merge selection.
+B11 was reverted in `7e0f8f7`: the `znver4`/LTO options and
 FP-contraction flag changes are removed. THP is disabled by default and only
 `BWAOPT_THP=1` opts in; parallel pread and first touch remain enabled.
 
@@ -139,30 +139,9 @@ FP-contraction flag changes are removed. THP is disabled by default and only
 | B2 loader (`f8b2a4f`) | Advice is attempted before first touch in `index_read`, with its success recorded locally. Only successful huge-page advice enables the fault guard. Failed initial, fallback and restore advice never makes a valid read fatal. Tests inject unsupported advice and failed fallback advice. |
 | B4 bounds (`fe173f8`) | Shared scratch reservation doubles until the complete requirement fits, with checked `size_t` addition/multiplication. Sorted-seed growth preserves all `spos` entries; SA coordinates are overwritten per read. `growth.cpp` covers jumps beyond 2×, large blocks followed by a small final block, and overflow rejection. |
 | Profiling (`d1e10dd`) | Rows have 256 cache-line slots, indexed through debug assertions. Stock `fastmap.cpp` has no upper thread cap (stock line 655); the revised parser rejects values above `MAX_THREADS` with `Error: ...` and exit 1. |
-| Dependencies (`c37df86`) | Compilation uses `-MMD -MP`; object dependencies and `main.d` are included, and clean/multi remove dependency files along with objects. |
-| Harness (`48a55de`, `34a73d1`, `2470926`) | Capped nested children inherit a validated locked fd; diagnostic sort uses `popen_capped` and idxstats uses `run_capped`. The kill test leaves only the nested sort alive, and separately exercises idxstats. The lead's self-cleaning strict gate is copied verbatim; its caller uses the capped runner with the inherited lock fd. The lead removed the temporary process-group cleanup wrapper in `98bc036`. |
+| Dependencies (`c37df86`, `823d8ca`) | Compilation uses `-MMD -MP`; object dependencies and `main.d` are included, clean/multi remove dependency files along with objects, and generated `.d` files are ignored. |
+| Harness (`48a55de`, `98bc036`) | Capped nested children inherit a validated locked fd; diagnostic sort uses `popen_capped` and idxstats uses `run_capped`. The kill test leaves only the nested sort alive, and separately exercises idxstats. The lead's self-cleaning strict gate is copied verbatim; its caller uses the capped runner with the inherited lock fd. |
 | Reuse tests (`42f5a7d`) | Fresh/reused comparisons cover BSW 8/16-bit and mate-SW 8/16-bit forward and reverse calls, changing dimensions, bands, clipping bonuses, empty batches and 32/64-lane boundaries. Both reverse kernels must process nonempty batches. |
-
-The clean AVX-512 build and all five ISA builds plus the dispatcher passed with
-GCC/G++ 15. Generated dependencies correctly schedule `pipeio.o` after a touch
-to `macro.h`. All 22 harness tests and the loader, growth, BSW/mate-SW reuse,
-thread-limit and debug-index tests passed. All three required L identity checks
-and all four interleaved A/B runs passed strict identity.
-
-The initial build waited for a comparison from another agent. The lead fixed
-that gate's residual FIFO readers and removed the temporary caller cleanup
-wrapper; the final branch uses the lead's updated gate verbatim.
-
-Resource exception: initial read-only `pwd`, task/plan/report `cat`, and broad
-AGENTS discovery were unpinned before reading the inherited P1b rules. No heavy
-workload ran during those commands. Subsequent commands are pinned; all writes
-and temporary files remain inside the workspace. Full resource compliance is
-not claimed. The mandatory builds, tests and alignment runs use the capped
-harness and shared lock, with fresh memory admission checks.
-
-P1c scripts and source evidence are under `bench/results/p1c/`,
-`bench/p1c_run.py` and `bench/p1c_report.py`. The audit is recorded in
-`bench/results/p1c/final-verification.json`.
 
 All 22 harness tests passed, including the nested-sort and idxstats launcher-kill cases and injected strict-filter failure. Loader tests passed with THP disabled, enabled and unset, including failed advice and short reads. Scratch growth, 8/16-bit BSW and forward/reverse mate-SW reuse, thread-limit and debug-index assertions passed. The clean AVX-512 build and all five ISA builds (SSE4.1, SSE4.2, AVX, AVX2 and AVX-512BW), plus the dispatcher, succeeded with GCC/G++ 15. A header-touch dry run confirmed that `macro.h` rebuilds `pipeio.o`.
 
@@ -191,3 +170,29 @@ D′ Wall median change versus A: -14.25%; paired changes -19.52% to -8.26%.
 D′ PROCESS median change versus A: -7.47%; paired changes -13.74% to -0.24%.
 
 All seven alignment intervals are sequential. Minimum recorded admission MemAvailable was 118.65 GiB; maximum RSS was 20.18 GiB. Every alignment used the rlimit harness, 40 GiB per-process cap and shared lock. Two A/B repetitions are a short comparison and do not establish formal G1 approval or isolate individual B2/B3/B4 effects.
+
+Both paired wall changes favor D′, and the observed wall ranges do not overlap.
+The PROCESS result is less conclusive: A varies from 109.85 to 126.62 s, and the
+second paired improvement is only 0.24%. This short comparison supports the
+bundle's wall-time improvement and the replicated loading reduction, while
+leaving the size of any compute improvement and individual component effects
+uncertain. No merge or formal phase-gate approval is implied.
+
+Recorded alignment lock wait totals 1483.14 s; waits and comparisons are excluded
+from the reported wall times. The lead's final self-cleaning `cmp_strict.sh` is
+preserved byte-for-byte in the root harness and branch.
+
+Resource exception: initial read-only `pwd`, task/plan/report `cat`, and broad
+AGENTS discovery were unpinned before reading the inherited P1b rules. No heavy
+workload ran during those commands. Subsequent commands are pinned; all writes
+and temporary files remain inside the workspace. Full resource compliance is
+not claimed. All heavy builds, tests and alignment runs used the capped
+harness and shared lock, with fresh memory admission checks.
+
+P1c scripts and source evidence are under `bench/results/p1c/`,
+`bench/p1c_run.py` and `bench/p1c_report.py`. The audit is recorded in
+`bench/results/p1c/final-verification.json`.
+Build and test logs, per-run runtime/identity/preflight evidence, `multi.json`,
+provenance and the final source patch are preserved there. All seven non-golden
+SAMs were deleted after strict acceptance. All commits use the repo-configured
+wxEdward identity without AI trailers; no merge into `opt` was performed.
