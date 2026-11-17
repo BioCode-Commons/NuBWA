@@ -31,10 +31,10 @@ GRCh38 L (3.98M pairs):
 |---|---|---|---|---|---|---|---|
 | 16T -K 1e8 | 165.87 | 151.37 | 18.94 | 0.91 s (0.6%) | 13.1 / 14.3 | 0.49 | 7.72 (1.73+5.99) |
 | 32T -K 1e8 | 108.05 | 93.59 | 19.18 | 0.91 s (1.0%) | 18.1 / 15.8 | 0.58 | 7.95 (2.13+5.82) |
-| 16T default K | 164.69 | 150.20 | 19.4 | 1.46 s (1.0%) | 12.8 / 14.2 | 0.59 | 10.65 |
-| 32T default K | 110.71 | 96.44 | 23.4 | 2.88 s (3.0%) | 15.8 / 16.5 | 0.86 | 12.27 |
+| 16T default K | 164.69 | 150.20 | 20.35 | 1.46 s (1.0%) | 12.8 / 14.2 | 0.59 | 10.65 |
+| 32T default K | 110.71 | 96.44 | 24.47 | 2.88 s (3.0%) | 15.8 / 16.5 | 0.86 | 12.27 |
 
-(RSS in the 32T default-K row: harness reported 24.47 GB = 22.8 GiB; 16T default 20.35 GB = 18.95 GiB.) The pool waits only for the first batch (about 0.9 s at -K 1e8; 0.7 s/batch at default K 32T, where a batch is 320 Mbp, but total 3%). Wall is unchanged versus stock because compute dominates; the gain is removing the I/O ceiling.
+The pool waits only for the first batch (about 0.9 s at -K 1e8; 0.7 s/batch at default K 32T, where a batch is 320 Mbp, but total 3%). Wall is unchanged versus stock because compute dominates; the gain is removing the I/O ceiling.
 
 ## I/O-only ceiling (BWAOPT_SKIP_COMPUTE=1, 32T, -K 1e8, full L)
 PROCESS 12.34 s (wall 26.8 s including 11 s index load), RSS 16.6 GiB. The limit is each parser thread (11.7 s per file); the writer takes 8.2 s (7.2 s of it is free()), compute thread busy 3.8 s of fake SAM formatting.
