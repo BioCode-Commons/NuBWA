@@ -156,6 +156,8 @@ static void run_direct(int side, int bits, int w, const std::vector<const Task *
 
 static int verify(const char *path, bool indep)
 {
+    // BSW_TEST_INDEP=new: run the re-batching checks with the src/ kernel.
+    run_fn indep_fn = (getenv("BSW_TEST_INDEP") && !strcmp(getenv("BSW_TEST_INDEP"), "new")) ? new_run : stock_run;
     FILE *f = open_dump(path);
     Batch b;
     long nb = 0, nt[3] = {0, 0, 0}, bad_stock = 0, bad_new = 0, bad_single = 0, bad_shuf = 0, nsingle = 0, nshuf = 0;
@@ -175,7 +177,7 @@ static int verify(const char *path, bool indep)
             size_t m = 1 + rng() % 200;
             if (i + m > v.size()) m = v.size() - i;
             std::vector<const Task *> sub(v.begin() + i, v.begin() + i + m);
-            nshuf += run_check(stock_run, "stock-shuffled", k >> 1, (k & 1) ? 16 : 8, poolw[k], sub, bad_shuf, true);
+            nshuf += run_check(indep_fn, "shuffled", k >> 1, (k & 1) ? 16 : 8, poolw[k], sub, bad_shuf, true);
             i += m;
         }
         pool[k].clear();
@@ -192,7 +194,7 @@ static int verify(const char *path, bool indep)
         if (indep && b.bits != 0) {
             for (auto t : v) {
                 std::vector<const Task *> one(1, t);
-                nsingle += run_check(stock_run, "stock-single", b.side, b.bits, b.w, one, bad_single, true);
+                nsingle += run_check(indep_fn, "single", b.side, b.bits, b.w, one, bad_single, true);
             }
             int k = b.side * 2 + (b.bits == 16);
             if (poolw[k] != b.w || pool[k].size() > 20000) flush(k);

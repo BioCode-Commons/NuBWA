@@ -45,6 +45,10 @@ extern uint64_t prof[10][112];
 #define DUMMY1 99
 #define DUMMY2 100
 
+// 1: the AVX-512 16-bit kernel zeroes F[ncol] of every group (see there).  Set by
+// bwamem.cpp from BWAOPT_BSW_FNCOL0 / BWAOPT_BSW_LAZY; 0 = stock behaviour.
+int bsw_fncol_zero = 0;
+
 //-----------------------------------------------------------------------------------
 // constructor
 BandedPairWiseSW::BandedPairWiseSW(const int o_del, const int e_del, const int o_ins,
@@ -3217,7 +3221,11 @@ void BandedPairWiseSW::smithWaterman512_16(uint16_t seq1SoA[],
     
 ///////
     __m512i maxScore512 = hval;
-    for(j = 0; j < ncol; j++)
+    // F[ncol] is not initialised by the stock kernel but can be read (head/tail
+    // update with end = nend = ncol) before any row writes it, so the result
+    // depends on what an earlier group or allocation left there.
+    // bsw_fncol_zero = 1 zeroes it: results then depend only on the task.
+    for(j = 0; j < ncol + bsw_fncol_zero; j++)
         _mm512_store_si512((__m512i *)(F + j * SIMD_WIDTH16), zero512);
 
     // Constants of the column loop (bsw16_cols).
