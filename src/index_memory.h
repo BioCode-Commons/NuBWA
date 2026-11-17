@@ -12,6 +12,13 @@
 #include <vector>
 #include <cstdint>
 #include <time.h>
+#include <cstring>
+
+static inline bool index_thp_enabled()
+{
+    const char *value = std::getenv("BWAOPT_THP");
+    return !value || std::strcmp(value, "0") != 0;
+}
 
 static inline void *index_malloc(size_t bytes)
 {
@@ -22,8 +29,9 @@ static inline void *index_malloc(size_t bytes)
         fprintf(stderr, "Index allocation failed (%zu bytes)\n", bytes);
         exit(EXIT_FAILURE);
     }
-    if (madvise(p, rounded ? rounded : huge, MADV_HUGEPAGE))
-        perror("Index MADV_HUGEPAGE");
+    const int advice = index_thp_enabled() ? MADV_HUGEPAGE : MADV_NOHUGEPAGE;
+    if (madvise(p, rounded ? rounded : huge, advice))
+        perror("Index THP advice");
     return p; // compatible with free() and _mm_free()
 }
 
@@ -60,7 +68,7 @@ static inline void index_read(FILE *file, void *dst, size_t bytes, int nthreads,
             uint64_t elapsed = (after.tv_sec - before.tv_sec) * 1000000000ULL
                              + after.tv_nsec - before.tv_nsec;
             worst = std::max(worst, elapsed);
-            if (elapsed > max_fault_ns) {
+            if (index_thp_enabled() && elapsed > max_fault_ns) {
                 slow_fault.store(true, std::memory_order_relaxed);
                 suffix = std::min(end, page + huge);
                 break;
@@ -94,7 +102,7 @@ static inline void index_read(FILE *file, void *dst, size_t bytes, int nthreads,
         ordinary += ordinary_bytes[t];
         worst = std::max(worst, worst_fault[t]);
     }
-    if (!failed && ordinary) {
+    if (!failed && ordinary && index_thp_enabled()) {
         size_t rounded = ((bytes + huge - 1) / huge) * huge;
         if (madvise(dst, rounded, MADV_HUGEPAGE))
             perror("Index MADV_HUGEPAGE restore");
