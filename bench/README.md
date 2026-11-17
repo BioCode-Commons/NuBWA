@@ -32,3 +32,13 @@ single-process bwa-mem2 runs; it is not an aggregate process-tree memory limit.
 The MemAvailable check is admission screening only, not a reservation or a
 runtime guarantee. Capped workloads inherit the locked file descriptor, so
 killing the Python launcher does not release the lock while its workload lives.
+
+P1c: nested capped children receive `BWAOPT_HEAVY_FD` and the open lock
+file descriptor. A nested launcher verifies that descriptor against the shared
+lock inode before adopting it; diagnostic SAM sorts use `popen_capped`, and
+read-preparation idxstats uses `run_capped`. The launcher-kill regression checks
+both Python ancestors of a live sort and the separate idxstats path.
+
+The lead's `cmp_strict.sh` is used unchanged. Its caller runs it in a private
+process group and removes residual FIFO-reader helpers only after the gate has
+returned its final status, so completed comparisons release pipes and lock fds.
