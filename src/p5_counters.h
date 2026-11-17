@@ -33,7 +33,7 @@ enum {
     P5C_DEDUP_NOINSERT,     // ... with no region inserted since the previous rescue dedup of the same list
     P5C_DEDUP_N,            // sum of input n
     P5C_DEDUP_REMOVED,      // sum of removed regions
-    P5C_DEDUP_FINAL,        // final per-end dedup/sort calls (MATE_SORT only)
+    P5C_DEDUP_INSERT1,      // ... run as fixed point + one insertion (mem_sort_dedup_insert)
     P5C_SORT_ARS2,          // ks_introsort(mem_ars2) calls with n>=2 inside mem_sort_dedup_patch
     P5C_SORT_ARS2_N,
     P5C_SORT_ARS2_SORTED,   // input already strictly sorted
@@ -50,6 +50,12 @@ enum {
     P5C_KSWV_PAIRS8_P1,     // 8-bit real pairs (phase 1, start pos)
     P5C_KSWV_PAIRS16,       // 16-bit real pairs (both phases)
     P5C_REV_MALLOC,         // reverse-complement buffer mallocs
+    P5C_T_PRE,              // rdtsc ticks: mem_sam_pe_batch_pre loop (incl. sort_classify)
+    P5C_T_KSW,              // rdtsc ticks: mem_sam_pe_batch (kswv, both phases)
+    P5C_T_POST_RESCUE,      // rdtsc ticks: rescue part of mem_sam_pe_batch_post
+    P5C_T_POST_OTHER,       // rdtsc ticks: rest of post (primary marking, pairing, SAM)
+    P5C_T_DEDUP,            // rdtsc ticks: rescue dedup calls (part of post_rescue)
+    P5C_T_SKIPCHK,          // rdtsc ticks: orientation skip checks in post (part of post_rescue)
     P5C_N
 };
 
@@ -57,11 +63,12 @@ static const char *p5c_names[P5C_N] = {
     "pairs", "cand_pre", "cand_allskip_pre", "sw_pre", "sw_pre_uncertain", "sw_post",
     "sw_post_fallback", "sw_wasted", "sw_wasted_certain", "sw_added",
     "fetch_pre", "fetch_pre_bytes", "fetch_post", "fetch_post_bytes",
-    "dedup_calls", "dedup_noinsert", "dedup_n", "dedup_removed", "dedup_final",
+    "dedup_calls", "dedup_noinsert", "dedup_n", "dedup_removed", "dedup_insert1",
     "sort_ars2", "sort_ars2_n", "sort_ars2_sorted", "sort_ars2_ties",
     "sort_ars", "sort_ars_n", "sort_ars_sorted", "sort_ars_ties", "dedup_n_ge17",
     "kswv_obj", "kswv_batches", "kswv_lanes8_p0", "kswv_pairs8_p0", "kswv_pairs8_p1",
-    "kswv_pairs16", "rev_malloc"
+    "kswv_pairs16", "rev_malloc", "ticks_pre", "ticks_ksw", "ticks_post_rescue",
+    "ticks_post_other", "ticks_dedup", "ticks_skipchk"
 };
 
 struct p5c_block { uint64_t v[P5C_N]; uint64_t pad[8]; };
@@ -92,9 +99,12 @@ inline p5c_block *p5c_get()
     return b;
 }
 #define P5C_ADD(i, x) (p5c_get()->v[(i)] += (uint64_t)(x))
+#include <x86intrin.h>
+#define P5C_TICK(var) uint64_t var = __rdtsc()
 #define P5C_ONLY(...) __VA_ARGS__
 #else
 #define P5C_ADD(i, x) ((void)0)
+#define P5C_TICK(var)
 #define P5C_ONLY(...)
 #endif
 

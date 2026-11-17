@@ -56,8 +56,10 @@ struct rescue_tls_t {
     int len[2];
     std::vector<uint8_t> rev[2];
     const mem_alnreg_v *fx_ma;
+    const mem_alnreg_v *ins_ma;  // fixed point + exactly one region inserted at ins_idx
+    int ins_idx;
     mem_alnreg_v b[2];
-    rescue_tls_t(): src{0,0}, len{0,0}, fx_ma(0) { kv_init(b[0]); kv_init(b[1]); }
+    rescue_tls_t(): src{0,0}, len{0,0}, fx_ma(0), ins_ma(0), ins_idx(-1) { kv_init(b[0]); kv_init(b[1]); }
     ~rescue_tls_t() { free(b[0].a); free(b[1].a); }
 };
 static inline rescue_tls_t &rescue_tls() { static thread_local rescue_tls_t t; return t; }
@@ -73,7 +75,7 @@ static void rescue_pair_begin(const bseq1_t s[2])
         for (int i = 0; i < l_ms; ++i) rev[l_ms - 1 - i] = ms[i] < 4? 3 - ms[i] : 4;
         T.src[k] = ms; T.len[k] = l_ms;
     }
-    T.fx_ma = 0;
+    T.fx_ma = 0; T.ins_ma = 0;
 }
 
 static inline const uint8_t *rescue_rev(const uint8_t *ms, int l_ms)
@@ -93,17 +95,28 @@ static inline const uint8_t *rescue_rev(const uint8_t *ms, int l_ms)
  * introsort has a unique result. Running it again on y therefore removes
  * nothing and reproduces y's order: f(y) == y. When nothing has been inserted
  * into the list since the previous rescue dedup of the same list and all
- * regions have re > rb, the call is skipped. */
+ * regions have re > rb, the call is skipped. When exactly one region was
+ * inserted into such a fixed point, only the comparisons involving it can
+ * exclude anything (mem_sort_dedup_insert). */
 static inline void rescue_dedup(const mem_opt_t *opt, mem_alnreg_v *ma)
 {
     extern int mem_sort_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns,
                                     const uint8_t *pac, uint8_t *query, int n, mem_alnreg_t *a);
+    extern int mem_sort_dedup_insert(const mem_opt_t *opt, int n, mem_alnreg_t *a, int newi);
     rescue_tls_t &T = rescue_tls();
     P5C_ADD(P5C_DEDUP_CALLS, 1);
     if (T.fx_ma == ma) { P5C_ADD(P5C_DEDUP_NOINSERT, 1); return; }
+#if P5_COUNTERS
+    struct p5_dd_t { uint64_t t; ~p5_dd_t() { P5C_ADD(P5C_T_DEDUP, __rdtsc() - t); } } p5_dd = { __rdtsc() };
+#endif
     P5C_ADD(P5C_DEDUP_N, ma->n);
     P5C_ONLY(if (ma->n >= 17) P5C_ADD(P5C_DEDUP_N_GE17, 1); int n0 = ma->n;)
-    ma->n = mem_sort_dedup_patch(opt, 0, 0, 0, ma->n, ma->a);
+    if (T.ins_ma == ma) {
+        P5C_ADD(P5C_DEDUP_INSERT1, 1);
+        ma->n = mem_sort_dedup_insert(opt, ma->n, ma->a, T.ins_idx);
+    } else
+        ma->n = mem_sort_dedup_patch(opt, 0, 0, 0, ma->n, ma->a);
+    T.ins_ma = 0;
     P5C_ADD(P5C_DEDUP_REMOVED, n0 - ma->n);
     int ok = opt->mask_level_redun < 1.0f;
     for (size_t k = 0; ok && k < ma->n; ++k)
@@ -855,6 +868,7 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                     kv_push(mem_alnreg_t, b[i], a[i].a[j]);
                 
         P5C_ADD(P5C_PAIRS, 1);
+        P5C_TICK(p5t0);
         for (int l=0; l<a[0].n; l++)
             a[0].a[l].flg = 0;
         for (int l=0; l<a[1].n; l++)
@@ -893,8 +907,14 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
             }
         }
         #endif
+#if P5_COUNTERS
+        P5C_ADD(P5C_T_POST_RESCUE, __rdtsc() - p5t0);
+#endif
     }
 
+#if P5_COUNTERS
+    struct p5_tail_t { uint64_t t; ~p5_tail_t() { P5C_ADD(P5C_T_POST_OTHER, __rdtsc() - t); } } p5_tail = { __rdtsc() };
+#endif
     n_pri[0] = mem_mark_primary_se(opt, a[0].n, a[0].a, id<<1|0);
     n_pri[1] = mem_mark_primary_se(opt, a[1].n, a[1].a, id<<1|1);
     
@@ -1237,6 +1257,7 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
     for (r = 0; r < 4; ++r) {
         skip[r] = pes[r].failed? 1 : 0;
     }
+    P5C_TICK(p5sk);
 
     for (i = 0; i < ma->n; ++i) { // check which orinentation has been found
         int64_t dist;
@@ -1246,6 +1267,9 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
     }
 
     
+#if P5_COUNTERS
+    P5C_ADD(P5C_T_SKIPCHK, __rdtsc() - p5sk);
+#endif
     if (skip[0] + skip[1] + skip[2] + skip[3] == 4) {
         return 0; // consistent pair exist; no need to perform SW
     }
@@ -1360,7 +1384,17 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                 #endif
                 tprof[PE26][0] ++;
                 P5C_ADD(P5C_SW_ADDED, 1);
-                rescue_tls().fx_ma = 0; // ma is no longer a dedup fixed point
+                {
+                    rescue_tls_t &T = rescue_tls();
+                #if !MATE_SORT
+                    // one region (at index tmp) inserted into a fixed point?
+                    if (T.fx_ma == ma) T.ins_ma = ma, T.ins_idx = tmp;
+                    else T.ins_ma = 0;
+                #else
+                    T.ins_ma = 0;
+                #endif
+                    T.fx_ma = 0; // ma is no longer a dedup fixed point
+                }
             }
             ++n;
         }

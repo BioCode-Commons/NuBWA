@@ -307,14 +307,20 @@ struct ars_scratch {
     std::vector<ars_re_key> k1;
     std::vector<ars_sc_key> k2;
     std::vector<ars_hash_key> kh;
-    std::vector<mem_alnreg_t*> pp;
+    std::vector<mem_alnreg_t*> pp, fin;
     std::vector<mem_alnreg_t> tmp;
 };
 static inline ars_scratch &ars_tls() { static thread_local ars_scratch s; return s; }
 
-int mem_sort_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns,
-                         const uint8_t *pac, uint8_t *query, int n,
-                         mem_alnreg_t *a)
+/* newi >= 0 (rescue only, bns == 0): every pair of regions other than a[newi]
+ * is known to be non-redundant (a[] minus a[newi] is a mem_sort_dedup_patch
+ * fixed point, see rescue_dedup() in bwamem_pair.cpp). Comparisons between two
+ * such regions never exclude anything, so only the comparisons involving
+ * a[newi] are evaluated, in the same order and with the same scan limits as the
+ * full pass. */
+static int sort_dedup_impl(const mem_opt_t *opt, const bntseq_t *bns,
+                           const uint8_t *pac, uint8_t *query, int n,
+                           mem_alnreg_t *a, int newi)
 {
     int m, i, j;
     if (n <= 1) return n;
@@ -327,7 +333,7 @@ int mem_sort_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns,
 #endif
     ars_scratch &S = ars_tls();
     if ((int)S.k1.size() < n) {
-        S.k1.resize(n); S.k2.resize(n); S.pp.resize(n); S.tmp.resize(n);
+        S.k1.resize(n); S.k2.resize(n); S.pp.resize(n); S.fin.resize(n); S.tmp.resize(n);
     }
     ars_re_key *k1 = S.k1.data();
     mem_alnreg_t **pp = S.pp.data();
@@ -345,6 +351,60 @@ int mem_sort_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns,
 #endif
 
     for (i = 0; i < n; ++i) a[i].n_comp = 1;
+    /* Without patching (bns == 0), when every region has re > rb and
+     * mask_level_redun >= 0, a pair can only be redundant if q->re > p->rb
+     * (or_ > mask_level_redun * mr >= 0). The backward scan visits q in
+     * non-increasing re, so once q->re <= p->rb the rest of the scan cannot
+     * change anything and is cut short. */
+    int early = bns == 0 && opt->mask_level_redun >= 0.0f;
+    for (i = 0; early && i < n; ++i)
+        if (!(a[i].re > a[i].rb)) early = 0;
+    if (newi >= 0) {
+        assert(bns == 0);
+        int pb = 0;
+        while (k1[pb].idx != newi) ++pb;
+        mem_alnreg_t *b = pp[pb];
+        // b as p: the full backward scan
+        if (pb > 0 && !(b->rid != pp[pb-1]->rid || b->rb >= pp[pb-1]->re + opt->max_chain_gap)) {
+            mem_alnreg_t *p = b;
+            for (j = pb - 1; j >= 0 && p->rid == pp[j]->rid && p->rb < pp[j]->re + opt->max_chain_gap; --j) {
+                mem_alnreg_t *q = pp[j];
+                int64_t or_, oq, mr, mq;
+                if (early && q->re <= p->rb) break;
+                if (q->qe == q->qb) continue; // a[j] has been excluded
+                or_ = q->re - p->rb; // overlap length on the reference
+                oq = q->qb < p->qb? q->qe - p->qb : p->qe - q->qb; // overlap length on the query
+                mr = q->re - q->rb < p->re - p->rb? q->re - q->rb : p->re - p->rb; // min ref len in alignment
+                mq = q->qe - q->qb < p->qe - p->qb? q->qe - q->qb : p->qe - p->qb; // min qry len in alignment
+                if (or_ > opt->mask_level_redun * mr && oq > opt->mask_level_redun * mq) { // one of the hits is redundant
+                    if (p->score < q->score)
+                    {
+                        p->qe = p->qb;
+                        break;
+                    }
+                    else q->qe = q->qb;
+                }
+            }
+        }
+        // later p: its scan reaches b iff every region in between (all have
+        // re >= b->re) and p have b's rid, and p->rb < b->re + max_chain_gap;
+        // before b it meets only no-op pairs, after b nothing can change.
+        for (i = pb + 1; i < n && b->qe != b->qb; ++i) {
+            mem_alnreg_t *p = pp[i], *q = b;
+            if (p->rid != b->rid) break; // later scans stop at p before reaching b
+            if (!(p->rb < b->re + opt->max_chain_gap)) continue;
+            int64_t or_, oq, mr, mq;
+            or_ = q->re - p->rb;
+            oq = q->qb < p->qb? q->qe - p->qb : p->qe - q->qb;
+            mr = q->re - q->rb < p->re - p->rb? q->re - q->rb : p->re - p->rb;
+            mq = q->qe - q->qb < p->qe - p->qb? q->qe - q->qb : p->qe - p->qb;
+            if (or_ > opt->mask_level_redun * mr && oq > opt->mask_level_redun * mq) {
+                if (p->score < q->score) p->qe = p->qb;
+                else q->qe = q->qb;
+            }
+        }
+    }
+    else
     for (i = 1; i < n; ++i)
     {
         mem_alnreg_t *p = pp[i];
@@ -355,6 +415,7 @@ int mem_sort_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns,
             mem_alnreg_t *q = pp[j];
             int64_t or_, oq, mr, mq;
             int score, w;
+            if (early && q->re <= p->rb) break;
             if (q->qe == q->qb) continue; // a[j] has been excluded
             or_ = q->re - p->rb; // overlap length on the reference
             oq = q->qb < p->qb? q->qe - p->qb : p->qe - q->qb; // overlap length on the query
@@ -404,15 +465,36 @@ int mem_sort_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns,
 #endif
     // mark identical hits (equal score, rb, qb as the previous one) and exclude them;
     // the first element is always kept.
-    mem_alnreg_t *tmp = S.tmp.data();
-    if (n > 0) tmp[0] = *pp[k2[0].idx];
+    mem_alnreg_t **fin = S.fin.data();
+    if (n > 0) fin[0] = pp[k2[0].idx];
     for (i = 1, m = n > 0? 1 : 0; i < n; ++i) {
         if (k2[i].score == k2[i-1].score && k2[i].rb == k2[i-1].rb && k2[i].qb == k2[i-1].qb)
             continue;
-        tmp[m++] = *pp[k2[i].idx];
+        fin[m++] = pp[k2[i].idx];
     }
-    memcpy(a, tmp, (size_t)m * sizeof(mem_alnreg_t));
+    // write the final order; slots that already hold their final region are kept
+    int lo = 0, hi = m - 1;
+    while (lo < m && fin[lo] == &a[lo]) ++lo;
+    while (hi > lo && fin[hi] == &a[hi]) --hi;
+    if (lo < m) {
+        mem_alnreg_t *tmp = S.tmp.data();
+        for (i = lo; i <= hi; ++i) tmp[i - lo] = *fin[i];
+        memcpy(a + lo, tmp, (size_t)(hi - lo + 1) * sizeof(mem_alnreg_t));
+    }
     return m;
+}
+
+int mem_sort_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns,
+                         const uint8_t *pac, uint8_t *query, int n,
+                         mem_alnreg_t *a)
+{
+    return sort_dedup_impl(opt, bns, pac, query, n, a, -1);
+}
+
+// rescue dedup after inserting a[newi] into a mem_sort_dedup_patch fixed point
+int mem_sort_dedup_insert(const mem_opt_t *opt, int n, mem_alnreg_t *a, int newi)
+{
+    return sort_dedup_impl(opt, 0, 0, 0, n, a, newi);
 }
 
 
@@ -1480,6 +1562,7 @@ static void worker_sam(void *data, int seqid, int batch_size, int tid)
         // uint64_t tim = __rdtsc();
         int32_t maxRefLen = 0, maxQerLen = 0;
         int32_t gcnt = 0;
+        P5C_TICK(p5t0);
         for (int i=start; i< end; i+=2)
         {
             mem_sam_pe_batch_pre(w->opt, w->fmi->idx->bns,
@@ -1496,12 +1579,16 @@ static void worker_sam(void *data, int seqid, int batch_size, int tid)
 
         // tprof[SAM1][tid] += __rdtsc() - tim;
         int64_t pcnt8 = sort_classify(&w->mmc, pcnt, tid);
+        P5C_TICK(p5t1);
 
         kswr_t *aln = (kswr_t *) _mm_malloc ((pcnt + SIMD_WIDTH8) * sizeof(kswr_t), 64);
         assert(aln != NULL);
 
         // processing
         mem_sam_pe_batch(w->opt, &w->mmc, pcnt, pcnt8, aln, maxRefLen, maxQerLen, tid);
+#if P5_COUNTERS
+        { uint64_t p5t2 = __rdtsc(); P5C_ADD(P5C_T_PRE, p5t1 - p5t0); P5C_ADD(P5C_T_KSW, p5t2 - p5t1); }
+#endif
 
         // post-processing
         // tim = __rdtsc();
