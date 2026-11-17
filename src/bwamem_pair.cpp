@@ -998,7 +998,16 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
         if (re > l_pac<<1) re = l_pac<<1;
         if (rb < re) ref = bns_fetch_seq(bns, pac, &rb, (rb+re)>>1, &re, &rid);
 
-        if (a->rid == rid && re - rb >= opt->min_seed_len) { // no funny things happening
+        // The batched kswv kernels take the row/column counts as int16_t. A ref
+        // window or (16-padded) mate longer than KSWV_MAX_LEN wraps them (stock
+        // bwa-mem2 then stores rowMax[-1] and crashes, e.g. with 30 kb mates).
+        // Leave such windows unscheduled (gar = -1) so that post falls back to
+        // the scalar ksw_align2, as bwa does. Shorter windows are unaffected.
+        if (a->rid == rid && re - rb >= opt->min_seed_len &&
+            (re - rb > KSWV_MAX_LEN || ((l_ms + 15) & ~15) > KSWV_MAX_LEN)) {
+            gar[gcnt + r] = -1;
+        }
+        else if (a->rid == rid && re - rb >= opt->min_seed_len) { // no funny things happening
             //kswr_t aln;
             //mem_alnreg_t b;
             int xtra = KSW_XSUBO | KSW_XSTART | (l_ms * opt->a < 250? KSW_XBYTE : 0) | (opt->min_seed_len * opt->a);

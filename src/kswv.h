@@ -53,6 +53,9 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 
 #define MAX_SEQ_LEN_REF_SAM 2048
 #define MAX_SEQ_LEN_QER_SAM 512
+// Max ref-window / padded query length of a batched mate-rescue SW (the kswv
+// kernels take int16_t row/column counts); longer ones use scalar ksw_align2.
+#define KSWV_MAX_LEN 32767
 
 #if MAINY
 #define KSW_XBYTE  0x10000
