@@ -1,0 +1,587 @@
+/*************************************************************************************
+                           The MIT License
+
+   BWA-MEM2  (Sequence alignment using Burrows-Wheeler Transform),
+   Copyright (C) 2019  Intel Corporation, Heng Li.
+
+   Permission is hereby granted, free of charge, to any person obtaining
+   a copy of this software and associated documentation files (the
+   "Software"), to deal in the Software without restriction, including
+   without limitation the rights to use, copy, modify, merge, publish,
+   distribute, sublicense, and/or sell copies of the Software, and to
+   permit persons to whom the Software is furnished to do so, subject to
+   the following conditions:
+
+   The above copyright notice and this permission notice shall be
+   included in all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+   BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+   ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+   CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
+*****************************************************************************************/
+
+/*
+ * Interleaved (latency-tolerant) SMEM search.
+ *
+ * The stock kernels in FMI_search.cpp walk one read at a time; every
+ * forward/backward extension step needs one or two random 64-byte cp_occ
+ * lines from a multi-GB table, so each step stalls on DRAM + TLB latency.
+ *
+ * Here every thread keeps up to K independent "slots" (state machines), one
+ * per read (pass 1 / pass 3) or per re-seeding item (pass 2).  A slot runs
+ * until its next step needs cp_occ lines, issues the prefetches for those
+ * lines and yields to the next slot (round-robin).  By the time the slot is
+ * resumed the lines are (usually) in L1, and K misses are in flight.
+ *
+ * Each slot executes exactly the same arithmetic as the stock code for its
+ * item, so the SMEMs are identical.  Because slots finish out of order, every
+ * item's outputs are buffered and then emitted in the stock order:
+ *   pass 1: round-major (all reads' 1st SMEM search, then 2nd, ...), reads in
+ *           index order within a round (exactly what the stock active-list
+ *           loop in getSMEMsAllPosOneThread produces);
+ *   pass 2: item order;
+ *   pass 3: read order, positions in increasing order within a read.
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <vector>
+#include "FMI_search.h"
+
+#define SMEM_BATCH_K_DEFAULT 32
+#define SMEM_BATCH_K_MAX 256
+
+int FMI_search::smem_batch_k()
+{
+    static int k = []() {
+        int v = SMEM_BATCH_K_DEFAULT;
+        const char *e = getenv("BWAOPT_SMEM_K");
+        if (e != NULL && *e) {
+            v = atoi(e);
+            if (v < 1) v = 1;
+            if (v > SMEM_BATCH_K_MAX) v = SMEM_BATCH_K_MAX;
+        }
+        return v;
+    }();
+    return k;
+}
+
+namespace {
+
+enum { KIND_ALLPOS = 0, KIND_ONEPOS = 1, KIND_SEED = 2 };
+enum { PH_FWD = 0, PH_BWD = 1 };
+
+struct SmemSlot {
+    SMEM smem;              // current forward SMEM / pass-3 seed
+    SMEM *prev;             // per-slot prev array (max_readlength + 1)
+    std::vector<SMEM> *out; // per-slot outputs of the current item
+    std::vector<int32_t> *rounds; // pass 1: per-round output counts of the current read
+    int32_t numPrev;
+    int32_t item;
+    int32_t rid;
+    int32_t offset;
+    int32_t len;
+    int32_t minIntv;
+    int32_t x;
+    int32_t j;
+    int32_t nextX;
+    int32_t phase;
+    int32_t roundStart;     // pass 1: out->size() at the start of the current round
+};
+
+struct SmemScratch {
+    std::vector<SMEM> prevBuf;
+    std::vector<std::vector<SMEM> > slotOut;
+    std::vector<std::vector<int32_t> > slotRounds;
+    std::vector<SMEM> arena;        // finished items' outputs, contiguous per item
+    std::vector<int64_t> itemStart; // per item: start in arena
+    std::vector<int32_t> itemCount; // per item: #outputs
+    std::vector<int32_t> roundArena;    // pass 1: per-round counts, contiguous per read
+    std::vector<int32_t> itemRoundStart;
+    std::vector<int32_t> itemNumRounds;
+    std::vector<int32_t> activeList;
+    std::vector<int64_t> cursor;
+    std::vector<int32_t> roundCursor;
+};
+
+thread_local SmemScratch tls_smem;
+
+#define PF_LINE(cp, idx) _mm_prefetch((const char *)(&(cp)[(idx) >> CP_SHIFT]), _MM_HINT_T0)
+
+} // namespace
+
+/* Same arithmetic as FMI_search::backwardExt, inlined here. */
+#define BWD_EXT_INLINE(out_, in_, a_)                                         \
+    do {                                                                      \
+        SMEM smem__ = (in_);                                                  \
+        int64_t k__[4], l__[4], s__[4];                                       \
+        for (int b__ = 0; b__ < 4; b__++) {                                   \
+            int64_t sp = (int64_t)(smem__.k);                                 \
+            int64_t ep = (int64_t)(smem__.k) + (int64_t)(smem__.s);           \
+            GET_OCC(sp, b__, occ_id_sp, y_sp, occ_sp, one_hot_bwt_str_c_sp, match_mask_sp); \
+            GET_OCC(ep, b__, occ_id_ep, y_ep, occ_ep, one_hot_bwt_str_c_ep, match_mask_ep); \
+            k__[b__] = count[b__] + occ_sp;                                   \
+            s__[b__] = occ_ep - occ_sp;                                       \
+        }                                                                     \
+        int64_t sentinel_offset__ = 0;                                        \
+        if ((smem__.k <= sentinel_index) && ((smem__.k + smem__.s) > sentinel_index)) \
+            sentinel_offset__ = 1;                                            \
+        l__[3] = smem__.l + sentinel_offset__;                                \
+        l__[2] = l__[3] + s__[3];                                             \
+        l__[1] = l__[2] + s__[2];                                             \
+        l__[0] = l__[1] + s__[1];                                             \
+        smem__.k = k__[(a_)];                                                 \
+        smem__.l = l__[(a_)];                                                 \
+        smem__.s = s__[(a_)];                                                 \
+        (out_) = smem__;                                                      \
+    } while (0)
+
+template<int KIND>
+void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
+                                   int16_t *query_pos_array,
+                                   const int32_t *intv_array,
+                                   const int32_t *rid_array,
+                                   int32_t numItems,
+                                   const bseq1_t *seq_,
+                                   const int32_t *query_cum_len_ar,
+                                   int32_t max_readlength,
+                                   int32_t minSeedLen,
+                                   SMEM *matchArray,
+                                   int64_t *numOut)
+{
+    SmemScratch &S = tls_smem;
+    const int K = smem_batch_k();
+    const CP_OCC *cp = cp_occ;
+
+    if ((int64_t)S.prevBuf.size() < (int64_t)K * (max_readlength + 1))
+        S.prevBuf.resize((size_t)K * (max_readlength + 1));
+    if ((int)S.slotOut.size() < K) {
+        S.slotOut.resize(K);
+        S.slotRounds.resize(K);
+    }
+    S.arena.clear();
+    S.roundArena.clear();
+    if ((int)S.itemStart.size() < numItems) {
+        S.itemStart.resize(numItems);
+        S.itemCount.resize(numItems);
+        S.itemRoundStart.resize(numItems);
+        S.itemNumRounds.resize(numItems);
+    }
+
+    SmemSlot slots[SMEM_BATCH_K_MAX];
+    for (int s = 0; s < K; s++) {
+        slots[s].prev = &S.prevBuf[(size_t)s * (max_readlength + 1)];
+        slots[s].out = &S.slotOut[s];
+        slots[s].rounds = &S.slotRounds[s];
+    }
+
+    // ------------------------------------------------------------------
+    // State-machine helpers.  Each "prepare" function either issues the
+    // prefetches needed for the slot's next memory step and returns false
+    // (slot pending), or finishes the current (sub)task and returns true.
+    // ------------------------------------------------------------------
+
+    // ---- KIND_ALLPOS / KIND_ONEPOS: one SMEM search from position x ----
+    auto finishOnePos = [&](SmemSlot &t) {
+        if (t.numPrev != 0) {
+            SMEM smem = t.prev[0];
+            if (((smem.n - smem.m + 1) >= minSeedLen))
+                t.out->push_back(smem);
+            t.numPrev = 0;
+        }
+    };
+    auto bwdPrepare = [&](SmemSlot &t) -> bool {
+        const uint8_t *q = enc_qdb + t.offset;
+        if (t.j < 0 || q[t.j] > 3 || t.numPrev == 0) {
+            finishOnePos(t);
+            return true;
+        }
+        for (int p = 0; p < t.numPrev; p++) {
+            PF_LINE(cp, t.prev[p].k);
+            PF_LINE(cp, t.prev[p].k + t.prev[p].s);
+        }
+        return false;
+    };
+    auto endFwd = [&](SmemSlot &t) -> bool {
+        if (t.smem.s >= t.minIntv) {
+            t.prev[t.numPrev] = t.smem;
+            t.numPrev++;
+        }
+        SMEM *prev = t.prev;
+        int numPrev = t.numPrev;
+        for (int p = 0; p < (numPrev / 2); p++) {
+            SMEM temp = prev[p];
+            prev[p] = prev[numPrev - p - 1];
+            prev[numPrev - p - 1] = temp;
+        }
+        t.phase = PH_BWD;
+        t.j = t.x - 1;
+        return bwdPrepare(t);
+    };
+    auto fwdPrepare = [&](SmemSlot &t) -> bool {
+        if (t.j < t.len) {
+            const uint8_t *q = enc_qdb + t.offset;
+            t.nextX = t.j + 1;
+            if (q[t.j] < 4) {
+                PF_LINE(cp, t.smem.l);
+                PF_LINE(cp, t.smem.l + t.smem.s);
+                return false;
+            }
+        }
+        return endFwd(t);
+    };
+    // Start an SMEM search at t.x.  Returns true if it finished without
+    // needing memory (ambiguous base, or only cached work).
+    auto startOnePos = [&](SmemSlot &t) -> bool {
+        const uint8_t *q = enc_qdb + t.offset;
+        int x = t.x;
+        t.nextX = x + 1;
+        uint8_t a = q[x];
+        if (a < 4) {
+            t.smem.rid = t.rid;
+            t.smem.m = x;
+            t.smem.n = x;
+            t.smem.k = count[a];
+            t.smem.l = count[3 - a];
+            t.smem.s = count[a + 1] - count[a];
+            t.numPrev = 0;
+            t.phase = PH_FWD;
+            t.j = x + 1;
+            return fwdPrepare(t);
+        }
+        return true;
+    };
+    auto stepOnePos = [&](SmemSlot &t) -> bool {
+        const uint8_t *q = enc_qdb + t.offset;
+        if (t.phase == PH_FWD) {
+            int j = t.j;
+            uint8_t a = q[j];
+            SMEM smem_ = t.smem;
+            // Forward extension is backward extension with the BWT of reverse complement
+            smem_.k = t.smem.l;
+            smem_.l = t.smem.k;
+            SMEM newSmem_;
+            BWD_EXT_INLINE(newSmem_, smem_, 3 - a);
+            SMEM newSmem = newSmem_;
+            newSmem.k = newSmem_.l;
+            newSmem.l = newSmem_.k;
+            newSmem.n = j;
+
+            int32_t s_neq_mask = newSmem.s != t.smem.s;
+            t.prev[t.numPrev] = t.smem;
+            t.numPrev += s_neq_mask;
+            if (newSmem.s < t.minIntv) {
+                t.nextX = j;
+                return endFwd(t);
+            }
+            t.smem = newSmem;
+            t.j = j + 1;
+            return fwdPrepare(t);
+        } else {
+            int j = t.j;
+            uint8_t a = q[j];
+            SMEM *prev = t.prev;
+            int numPrev = t.numPrev;
+            int numCurr = 0;
+            int curr_s = -1;
+            int p;
+            for (p = 0; p < numPrev; p++) {
+                SMEM smem = prev[p];
+                SMEM newSmem;
+                BWD_EXT_INLINE(newSmem, smem, a);
+                newSmem.m = j;
+                if ((newSmem.s < t.minIntv) && ((smem.n - smem.m + 1) >= minSeedLen)) {
+                    t.out->push_back(smem);
+                    break;
+                }
+                if ((newSmem.s >= t.minIntv) && (newSmem.s != curr_s)) {
+                    curr_s = newSmem.s;
+                    prev[numCurr++] = newSmem;
+                    break;
+                }
+            }
+            p++;
+            for (; p < numPrev; p++) {
+                SMEM smem = prev[p];
+                SMEM newSmem;
+                BWD_EXT_INLINE(newSmem, smem, a);
+                newSmem.m = j;
+                if ((newSmem.s >= t.minIntv) && (newSmem.s != curr_s)) {
+                    curr_s = newSmem.s;
+                    prev[numCurr++] = newSmem;
+                }
+            }
+            t.numPrev = numCurr;
+            if (numCurr == 0)
+                return true;  // finishOnePos would be a no-op
+            t.j = j - 1;
+            return bwdPrepare(t);
+        }
+    };
+
+    // ---- KIND_SEED: pass-3 forward-only seeding over a whole read ----
+    // Advance t.x over positions that need no memory; returns true when the
+    // read is done, false when a forward step is pending.
+    auto seedPrepare = [&](SmemSlot &t) -> bool {
+        const uint8_t *q = enc_qdb + t.offset;
+        for (;;) {
+            // inside a seed: t.j is the next position to extend with
+            if (t.j < t.len) {
+                t.nextX = t.j + 1;
+                if (q[t.j] < 4) {
+                    PF_LINE(cp, t.smem.l);
+                    PF_LINE(cp, t.smem.l + t.smem.s);
+                    return false;
+                }
+            }
+            // seed ended (ambiguous base or end of read): next start
+            t.x = t.nextX;
+            for (;;) {
+                if (t.x >= t.len) return true;
+                t.nextX = t.x + 1;
+                uint8_t a = q[t.x];
+                if (a < 4) {
+                    t.smem.rid = t.rid;
+                    t.smem.m = t.x;
+                    t.smem.n = t.x;
+                    t.smem.k = count[a];
+                    t.smem.l = count[3 - a];
+                    t.smem.s = count[a + 1] - count[a];
+                    t.j = t.x + 1;
+                    break;
+                }
+                t.x = t.nextX;
+            }
+        }
+    };
+    auto startSeed = [&](SmemSlot &t) -> bool {
+        // emulate "seed ended" at x = 0: set nextX = 0 and j = len
+        t.nextX = 0;
+        t.j = t.len;
+        return seedPrepare(t);
+    };
+    auto stepSeed = [&](SmemSlot &t) -> bool {
+        const uint8_t *q = enc_qdb + t.offset;
+        int j = t.j;
+        uint8_t a = q[j];
+        SMEM smem_ = t.smem;
+        smem_.k = t.smem.l;
+        smem_.l = t.smem.k;
+        SMEM newSmem_;
+        BWD_EXT_INLINE(newSmem_, smem_, 3 - a);
+        SMEM newSmem = newSmem_;
+        newSmem.k = newSmem_.l;
+        newSmem.l = newSmem_.k;
+        newSmem.n = j;
+        t.smem = newSmem;
+        if ((t.smem.s < t.minIntv) && ((t.smem.n - t.smem.m + 1) >= minSeedLen)) {
+            if (t.smem.s > 0)
+                t.out->push_back(t.smem);
+            t.j = t.len;  // break: seed ended, next start at nextX (= j + 1)
+            return seedPrepare(t);
+        }
+        t.j = j + 1;
+        return seedPrepare(t);
+    };
+
+    // ---- item management ----
+    int32_t nextItem = 0;
+    // Pass 1: end of one SMEM search (round) of the read in slot t; start
+    // the next one.  Returns true when the read is completely done.
+    auto allPosContinue = [&](SmemSlot &t) -> bool {
+        for (;;) {
+            t.rounds->push_back((int32_t)(t.out->size() - t.roundStart));
+            t.roundStart = (int32_t)t.out->size();
+            t.x = t.nextX;
+            if (t.x >= t.len) return true;
+            if (!startOnePos(t)) return false;
+        }
+    };
+    auto commit = [&](SmemSlot &t) {
+        int32_t it = t.item;
+        S.itemStart[it] = (int64_t)S.arena.size();
+        S.itemCount[it] = (int32_t)t.out->size();
+        S.arena.insert(S.arena.end(), t.out->begin(), t.out->end());
+        if (KIND == KIND_ALLPOS) {
+            S.itemRoundStart[it] = (int32_t)S.roundArena.size();
+            S.itemNumRounds[it] = (int32_t)t.rounds->size();
+            S.roundArena.insert(S.roundArena.end(), t.rounds->begin(), t.rounds->end());
+        }
+        if (KIND == KIND_ONEPOS)
+            query_pos_array[it] = (int16_t)t.nextX;
+    };
+    // Begin item `it` in slot t; returns true if it completed immediately.
+    auto begin = [&](SmemSlot &t, int32_t it) -> bool {
+        t.item = it;
+        t.out->clear();
+        if (KIND == KIND_ONEPOS) {
+            int32_t rid = rid_array[it];
+            t.rid = rid;
+            t.len = seq_[rid].l_seq;
+            t.offset = query_cum_len_ar[rid];
+            t.minIntv = intv_array[it];
+            t.x = query_pos_array[it];
+            return startOnePos(t);
+        } else {
+            t.rid = it;
+            t.len = seq_[it].l_seq;
+            t.offset = query_cum_len_ar[it];
+            t.minIntv = (KIND == KIND_ALLPOS) ? 1 : intv_array[it];
+            if (KIND == KIND_ALLPOS) {
+                t.rounds->clear();
+                t.roundStart = 0;
+                t.x = 0;
+                if (t.x >= t.len) return true;
+                if (!startOnePos(t)) return false;
+                return allPosContinue(t);
+            }
+            return startSeed(t);
+        }
+    };
+    // Load the next unfinished item into slot t; returns false if none left.
+    auto load = [&](SmemSlot &t) -> bool {
+        while (nextItem < numItems) {
+            if (!begin(t, nextItem++))
+                return true;
+            commit(t);
+        }
+        return false;
+    };
+
+    int nActive = 0;
+    while (nActive < K && load(slots[nActive]))
+        nActive++;
+
+    while (nActive > 0) {
+        for (int s = 0; s < nActive; ) {
+            SmemSlot &t = slots[s];
+            bool done;
+            if (KIND == KIND_SEED) {
+                done = stepSeed(t);
+            } else {
+                done = stepOnePos(t);
+                if (KIND == KIND_ALLPOS && done)
+                    done = allPosContinue(t);
+            }
+            if (done) {
+                commit(t);
+                if (!load(t)) {
+                    // retire: move the last active slot here (keep its buffers)
+                    nActive--;
+                    if (s != nActive) {
+                        SmemSlot tmp = slots[s];
+                        slots[s] = slots[nActive];
+                        slots[nActive] = tmp;
+                    }
+                    continue;
+                }
+            }
+            s++;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Emit in stock order.
+    // ------------------------------------------------------------------
+    int64_t n = *numOut;
+    const SMEM *arena = S.arena.data();
+    if (KIND == KIND_ALLPOS) {
+        // Round-major, read order within a round.
+        S.activeList.clear();
+        if ((int)S.cursor.size() < numItems) {
+            S.cursor.resize(numItems);
+            S.roundCursor.resize(numItems);
+        }
+        for (int32_t i = 0; i < numItems; i++) {
+            if (S.itemNumRounds[i] > 0) {
+                S.activeList.push_back(i);
+                S.cursor[i] = S.itemStart[i];
+                S.roundCursor[i] = S.itemRoundStart[i];
+            }
+        }
+        int32_t *al = S.activeList.data();
+        int32_t numActive = (int32_t)S.activeList.size();
+        while (numActive > 0) {
+            int32_t tail = 0;
+            for (int32_t h = 0; h < numActive; h++) {
+                int32_t i = al[h];
+                int32_t rc = S.roundCursor[i];
+                int32_t c = S.roundArena[rc];
+                if (c > 0) {
+                    memcpy(&matchArray[n], &arena[S.cursor[i]], c * sizeof(SMEM));
+                    n += c;
+                    S.cursor[i] += c;
+                }
+                S.roundCursor[i] = rc + 1;
+                if (rc + 1 < S.itemRoundStart[i] + S.itemNumRounds[i])
+                    al[tail++] = i;
+            }
+            numActive = tail;
+        }
+    } else {
+        for (int32_t i = 0; i < numItems; i++) {
+            int32_t c = S.itemCount[i];
+            if (c > 0) {
+                memcpy(&matchArray[n], &arena[S.itemStart[i]], c * sizeof(SMEM));
+                n += c;
+            }
+        }
+    }
+    *numOut = n;
+}
+
+void FMI_search::getSMEMsAllPosBatched(const uint8_t *enc_qdb,
+                                       int32_t numReads,
+                                       const bseq1_t *seq_,
+                                       const int32_t *query_cum_len_ar,
+                                       int32_t max_readlength,
+                                       int32_t minSeedLen,
+                                       SMEM *matchArray,
+                                       int64_t *__numTotalSmem)
+{
+    *__numTotalSmem = 0;
+    smemBatchedDriver<KIND_ALLPOS>(enc_qdb, NULL, NULL, NULL, numReads, seq_,
+                                   query_cum_len_ar, max_readlength, minSeedLen,
+                                   matchArray, __numTotalSmem);
+}
+
+void FMI_search::getSMEMsOnePosBatched(const uint8_t *enc_qdb,
+                                       int16_t *query_pos_array,
+                                       const int32_t *min_intv_array,
+                                       const int32_t *rid_array,
+                                       int32_t numItems,
+                                       const bseq1_t *seq_,
+                                       const int32_t *query_cum_len_ar,
+                                       int32_t max_readlength,
+                                       int32_t minSeedLen,
+                                       SMEM *matchArray,
+                                       int64_t *__numTotalSmem)
+{
+    smemBatchedDriver<KIND_ONEPOS>(enc_qdb, query_pos_array, min_intv_array, rid_array,
+                                   numItems, seq_, query_cum_len_ar, max_readlength,
+                                   minSeedLen, matchArray, __numTotalSmem);
+}
+
+int64_t FMI_search::bwtSeedStrategyBatched(const uint8_t *enc_qdb,
+                                           const int32_t *max_intv_array,
+                                           int32_t numReads,
+                                           const bseq1_t *seq_,
+                                           const int32_t *query_cum_len_ar,
+                                           int32_t minSeedLen,
+                                           SMEM *matchArray)
+{
+    int32_t max_readlength = 0;
+    for (int32_t i = 0; i < numReads; i++)
+        if (seq_[i].l_seq > max_readlength) max_readlength = seq_[i].l_seq;
+    int64_t n = 0;
+    smemBatchedDriver<KIND_SEED>(enc_qdb, NULL, max_intv_array, NULL, numReads, seq_,
+                                 query_cum_len_ar, max_readlength, minSeedLen,
+                                 matchArray, &n);
+    return n;
+}
