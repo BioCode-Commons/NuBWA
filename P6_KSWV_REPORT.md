@@ -4,7 +4,7 @@ Branch `p6-kswv`, based on `opt` 4dd1d79 (m2). Only `src/kswv.cpp`, `src/kswv.h`
 
 ## Result
 
-- **Identity.** Every output is byte-identical to the reference wherever stock is defined (Section 3):
+- **Identity.** Every output is identical to the reference wherever stock is defined (Section 3). For SAM files this means byte identity of the whole file excluding `@PG` header lines, as checked by `bench/cmp_strict.sh`:
   - GRCh38 S, M and L at 16T with `-K 1e8` vs `golden/K1e8`; L at 16T with default K vs `golden/defK/L.t16.sam`. Nine L runs in all, including three counters-build runs, every one STRICT_IDENTICAL.
   - chr21 S at t = 1/8/16 and M at t = 1/8 (default K), plus M at t = 16 with `-K 1e8`, vs `build/stock-z`.
   - `test/p5` against verbatim stock kswv: about 1.03M random 8-bit lanes over 11 scoring/gap settings, the boundary windows, the 16-bit flow, persistent objects with changing batch sizes, and an ASan build.
@@ -23,6 +23,7 @@ Branch `p6-kswv`, based on `opt` 4dd1d79 (m2). Only `src/kswv.cpp`, `src/kswv.h`
 | 1958d9e | `kswv512_u8`: 4 DP rows per pass, signed int8 domain with an exact fallback, column-mask qe, dead-lane column masks |
 | b649021 | 8-bit wrapper: SoA fill by 64×64 in-register byte transposes (`kswv_soa::fill64` in `kswv.h`) |
 | 0b20624 | `test/p5/kswv8_test.cpp`, added to `run_tests.sh` |
+| (follow-up) | kswv8_test: phase 0 → reversal → phase 1 flow, ceiling/threshold/exit/speculative/qe-wrap deterministic cases; report wording |
 
 ## 1. Where the time went
 
@@ -115,10 +116,14 @@ It writes the same bytes as the scalar fill:
 
 ## 3. Identity matrix
 
+"STRICT_IDENTICAL" for a SAM file means byte-for-byte identity of the whole file with all `@PG` header lines removed (and only those), as checked by `bench/cmp_strict.sh`; every other header line and every record must match exactly.
+
 | Test | Result |
 |---|---|
 | `test/p5/run_tests.sh` (sort, decode/clip, dedup, kswv flow plain + ASan, kswv8 plain 1.03M lanes + ASan 0.17M lanes, SoA fill) | ALL PASSED |
 | kswv8: 11 settings, including 4 that reach the 8-bit ceiling (exact reruns 1.5k–2k each) and 2 with the fast path off | all kswr_t fields identical |
+| kswv8 flow (follow-up, 1/3 of batches): phase 0 → real reversal → phase 1 on the phase-0 results, per setting; phase-1 tb/qb fills required (and at scores ≥ 200 for match 2 / match 5; match 127 saturates every match, so neither stock nor p6 ever fills) | identical; fills counted per setting |
+| kswv8 deterministic (follow-up): fallback threshold at ceiling − 1 (no rerun) and at the ceiling (rerun) for shifts 3/4/5 at 4 row phases; phase 1 at the ceiling (match 2, mismatch −3, 126 bases, XSTOP\|252, exit rows 125–132: tb/qb filled, rerun); XSTOP exits at each position in a 4-row pass (phases 0/1, tb/qb values checked); ceiling reached only in speculative rows after the exit (no rerun); qe uint8 column wrap (end columns 250–270) | identical, expected values asserted |
 | kswv_test boundary windows 32766/32767/65537/65556/98303 vs stock; 32768/65536/50000 and score2-wrap cases on p6 under ASan | OK, no ASan report |
 | Replay of 401,234 real chr21 S rescue lanes (both phases, as batched and re-chunked to 370-lane batches) vs stock | identical |
 | chr21 S, t = 1/8/16, default K, vs stock-z | 3/3 STRICT_IDENTICAL |
