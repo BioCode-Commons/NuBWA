@@ -54,6 +54,14 @@
 #include <vector>
 #include "FMI_search.h"
 
+// The SIMD occurrence count needs AVX-512BW (512-bit vpshufb/vpsadbw); other
+// builds (sse41/sse42/avx/avx2) always use the scalar batched path.
+#if __AVX512BW__
+#define SMEM_HAVE_SIMD 1
+#else
+#define SMEM_HAVE_SIMD 0
+#endif
+
 #define SMEM_BATCH_K_DEFAULT 16
 #define SMEM_BATCH_K_MAX 256
 
@@ -72,10 +80,12 @@ int FMI_search::smem_batch_k()
     return k;
 }
 
-// BWAOPT_SMEM_SIMD=0 selects the scalar occurrence counting (default: SIMD).
+// BWAOPT_SMEM_SIMD=0 selects the scalar occurrence counting (default: SIMD
+// when the build has AVX-512BW; always scalar otherwise).
 int FMI_search::smem_simd()
 {
     static int v = []() {
+        if (!SMEM_HAVE_SIMD) return 0;
         const char *e = getenv("BWAOPT_SMEM_SIMD");
         return (e != NULL && *e) ? (atoi(e) != 0) : 1;
     }();
@@ -126,6 +136,7 @@ thread_local SmemScratch tls_smem;
 
 } // namespace
 
+#if SMEM_HAVE_SIMD
 /* SIMD occurrence counting for both checkpoints of one backward extension.
  * cp_occ lines are 64B: cp_count[4] (int64) followed by one_hot_bwt_str[4].
  * 512-bit: lanes 0-3 = sp line, lanes 4-7 = ep line. */
@@ -179,6 +190,16 @@ static inline SMEM bwd_ext_simd(const CP_OCC *cp_occ, const uint64_t *one_hot_ma
     smem.s = _mm_cvtsi128_si64(_mm256_castsi256_si128(_mm256_permutevar8x32_epi32(s, idx)));
     return smem;
 }
+
+#else
+// Never called: smem_simd() is 0 in non-AVX512BW builds.
+static inline SMEM bwd_ext_simd(const CP_OCC *, const uint64_t *, const int64_t *, int64_t,
+                                SMEM smem, int)
+{
+    abort();
+    return smem;
+}
+#endif
 
 /* Same arithmetic as FMI_search::backwardExt, inlined here. */
 #define BWD_EXT_INLINE(out_, in_, a_)                                         \
@@ -607,7 +628,8 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
 
 #define SMEM_DISPATCH(KIND_, ...)                                   \
     do {                                                            \
-        if (smem_simd()) smemBatchedDriver<KIND_, 1>(__VA_ARGS__);  \
+        if (SMEM_HAVE_SIMD && smem_simd())                          \
+            smemBatchedDriver<KIND_, 1>(__VA_ARGS__);               \
         else smemBatchedDriver<KIND_, 0>(__VA_ARGS__);              \
     } while (0)
 
