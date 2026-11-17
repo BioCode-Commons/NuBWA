@@ -1,26 +1,43 @@
 # P5: SAM stage / mate rescue
 
-Branch `p5-sam` (based on `opt` = upstream 97978f9 + gcc-15 build fix). This branch only changes the SAM stage: `bwamem_pair.cpp`, `kswv.cpp/.h`, the region dedup/sort code in `bwamem.cpp`, and new headers (`ksort_exact.h`, `rescue_util.h`, `p5_counters.h`). It does not touch SMEM, index loading, or fastmap I/O.
+Branch `p5-sam`, rebased onto `opt` at ce340d9 (upstream 97978f9 + gcc-15 fix + p3-smem interleaved SMEM + p4-io pipelined I/O). The rebase applied without conflicts. This branch only changes the SAM stage: `bwamem_pair.cpp`, `kswv.cpp/.h`, the region dedup/sort code in `bwamem.cpp`, and new headers (`ksort_exact.h`, `rescue_util.h`, `p5_counters.h`). It does not touch SMEM, index loading, or fastmap I/O.
 
 ## Result
 
-- **Identity.** The output is byte-identical to stock in every test (Section 3). This includes GRCh38 S, M and L at `-K 1e8` (16T), all three L timing reps, and L at default K (16T).
-- **Speed.** L at 16T (CPUS16), `-K 1e8`, interleaved with stock, median of 3 runs each:
+- **Identity, on the rebased branch (final binary md5 `216ac1dc83bc39dea22f6b4f4263dba8`).** The output is byte-identical to stock in every test (Section 3):
+  - GRCh38 S, M and L at 16T `-K 1e8`, and L at 32T `-K 1e8`, vs the goldens;
+  - L at default K, 16T, vs `defK/L.t16.sam`;
+  - the chr21 matrix vs the stock binary;
+  - the `test/p5` suite against verbatim stock code.
+- **Speed, rebased branch** (includes opt's SMEM and I/O work). L at 16T, `-K 1e8`, 2 interleaved runs each:
+  - stock: PROCESS 149.87 / 150.34 s, WORKER_SAM 46.02 / 46.05 s
+  - p5+opt: PROCESS 103.50 / 91.69 s, WORKER_SAM 31.12 / 27.54 s
+  - The SAM stage is 1.48–1.67× faster; the rest of the gain comes from the other branches.
+  - L at 32T: PROCESS 63.37 s, WORKER_SAM 18.34 s.
+- **Speed, before the rebase (P5 alone).** L at 16T (CPUS16), `-K 1e8`, interleaved with stock, median of 3 runs each:
   - stock: wall 168.76 s, PROCESS 153.63 s, WORKER_SAM 47.34 s
   - p5: wall 149.24 s, PROCESS 134.07 s, WORKER_SAM 28.40 s
   - speedups: **SAM stage (WORKER_SAM) 1.67×, PROCESS 1.146×, wall 1.131×**. Against the reference stock medians (169.69 / 155.73 s): wall 1.137×, PROCESS 1.162×.
-- **Inherited stock bug (fixed in a separate commit).** Long mates (e.g. 30 kb pairs) crash stock bwa-mem2 in `kswv512_16` with a heap-buffer-overflow. ASan reproduces it with `test/long_mate_rescue/run_asan.sh` (Section 2.6).
+- **Inherited stock out-of-bounds accesses (UB), now made safe.** Long mates (e.g. 30 kb pairs) make stock bwa-mem2 write before the `rowMax` buffer in `kswv512_16`, which crashes. Long windows can also make stock read before it.
+  - Wherever stock's behaviour is defined, it is emulated exactly, including stock's int16 narrowing of the window length (Section 2.6).
+  - ASan repro: `test/long_mate_rescue/run_asan.sh`.
 
 ## Commits
 
+Hashes are after the rebase onto `opt`.
+
 | Commit | What |
 |---|---|
-| 841afee | Stock bug: rescue windows that would wrap the int16 row/column counts of the kswv kernels go to the scalar `ksw_align2` fallback (separate commit, with an ASan repro) |
-| c68d857 | Opt-in counters (`-DP5_COUNTERS=1`); allocation-free exact introsort on proxy keys for region sorts |
-| c19bec1 | Reference fetched once (pre); post clips only. Reverse complement built once per pair. Provably no-op rescue dedups skipped. Persistent kswv object and SoA buffers |
-| 88ad29b | `kswv512_u8`: hoisted masks, mask-free main columns, in-place H row, row-major packing (bit-identical) |
-| 08c4fe0 | Rescue dedup after a single insertion evaluates only the pairs that involve the new region; scans stop early; minimal copy-back |
-| 550783e | Explicit fixed-point test; cached end order plus merge, replacing the two introsorts |
+| 3fe9449 | (superseded by b2c3a02) Routed long rescue windows to the scalar `ksw_align2`. This changed output where stock is defined, so it was reverted in substance |
+| eb29f03 | Opt-in counters (`-DP5_COUNTERS=1`); allocation-free exact introsort on proxy keys for region sorts |
+| 2da3536 | Reference fetched once (pre); post clips only. Reverse complement built once per pair. Provably no-op rescue dedups skipped. Persistent kswv object and SoA buffers |
+| 886bc2a | `kswv512_u8`: hoisted masks, mask-free main columns, in-place H row, row-major packing (bit-identical) |
+| 4ed938d | Rescue dedup after a single insertion evaluates only the pairs that involve the new region; scans stop early; minimal copy-back |
+| 3827956 | Explicit fixed-point test; cached end order plus merge, replacing the two introsorts |
+| 238a38f | First version of this report |
+| b2c3a02 | Keep stock's int16 window narrowing exactly; make its out-of-bounds write (`rowMax[-1]`) and reads (wrapped score2 bound) safe; `run_asan.sh` fails on any error |
+| d477334 | Fixed-point certification requires `max_chain_gap >= 0` (`-G` may be negative) |
+| 7be3381 | `test/p5/`: equivalence tests against verbatim stock code |
 
 ## 1. What rescue computes, and what is wasted (counters)
 
@@ -78,6 +95,7 @@ Post calls only `rescue_clip`, which returns the same rid and the same clipped r
 
 Let `f` = `mem_sort_dedup_patch(opt, 0,0,0, …)` (no patching). After each call, `sort_dedup_impl` tests the output `y` for these conditions:
 
+- `max_chain_gap >= 0`. `-G` accepts negative values. Then `q.re > p.rb` no longer implies that the backward scan reaches `q`, and a list can survive one stock pass yet lose a region in the next. The lead's counterexample (`-G -50`, five regions) is a deterministic regression test in `test/p5/dedup_test.cpp`, and the test fails without this check.
 - `0 <= mask_level_redun < 1`;
 - every region has `re > rb` and `qe > qb`;
 - nothing was marked identical;
@@ -97,10 +115,16 @@ If the test passes, then:
 
 The rid condition matters. A randomized test with deliberately inconsistent rids (regions on one rid placed inside another rid's coordinates) found a list that is *not* a fixed point. In real data, regions always lie inside their rid's contig: BSW clips to the chain's contig, and rescue clips to `a->rid`. The test is cheap, so it is checked rather than assumed.
 
-Validation against a copy of the stock `ks_introsort`-based function:
+Validation against a verbatim copy of the stock `ks_introsort`-based function, now in `test/p5/dedup_test.cpp`:
 
-- 300k random lists (ties, degenerate regions, removals): byte-identical;
-- 411k random insertion sequences (cached and uncached paths, inconsistent rids, equal ends and keys): byte-identical at every step. `f(y) == y` was also checked directly whenever the test passed.
+- random lists with ties, degenerate regions and removals;
+- random insertion sequences driven exactly like `rescue_dedup()`, including runs with nothing inserted (where stock re-runs the dedup);
+- `-G` 10000, 0, 100 and −50, and `mask_level_redun` 0.95, 0.5, 0, 1.0, 1.2 and −0.1;
+- the negative-`-G` regression;
+- BSW-style calls with real patching: `mem_patch_reg` on a synthetic reference, 8,225 merged lists;
+- `mem_mark_primary_se` with mixed `is_alt`.
+
+All results are byte-identical.
 
 ### 2.4 Buffers and objects
 
@@ -123,19 +147,57 @@ Checked against upstream `kswv.cpp` (class renamed and linked side by side) on 6
 
 An experiment shows the remaining cost is mainly the per-cell `cmpgt`→blend that tracks the query end (`iqe`) on Zen 4 mask registers. Dropping it would be 16% faster, but it is needed for an exact `qe`.
 
-### 2.6 Inherited stock bug: long mates crash `kswv512_16`
+### 2.6 Inherited stock UB in the kswv kernels (long windows)
 
-- **Cause.** `kswv512_u8/16` take `nrow`/`ncol` as `int16_t`. With 30 kb mates the rescue window is longer than 32767 bp, so `nrow` wraps negative. The DP loop is skipped and `rowMax[(i-1)*32]` is stored at index −1 (ASan: heap-buffer-overflow 64 bytes before the `rowMax16` block, `kswv.cpp:1112`, from `mem_sam_pe_batch` `bwamem_pair.cpp:652`).
-- **Fix (841afee).** Pre does not batch windows where `re - rb > 32767` or where the 16-padded mate length is over 32767 (`gar = -1`). Post then uses its existing scalar `ksw_align2` fallback, as bwa does. Shorter windows are not affected.
-- **Repro.** `test/long_mate_rescue/run_asan.sh <asan-binary> ref-small/tiny/t300k.fa <dir>` (40 simulated 30 kb pairs, `-I 35000,1500,42000,28000`):
-  - stock (ASan build of 97978f9 + gcc fix): heap-buffer-overflow in `kswv::kswv512_16`, exit 1;
-  - fixed: no report, exit 0, 80 records.
-- **Not fixed (left as stock behaviour).** Below 32767, `kswv512_16` still computes the score2 band limits `te ± ceil(score/qmax)` in int16, which can wrap when `len1 + len2 > 32767`. Stock silently produces the same values there, so changing it would change output; it is noted here only.
-- The SMEM agent's own 30 kb set also hits a separate stock overflow in `mem_collect_smem` before rescue; that belongs to p3-smem.
+Stock narrows each 64-lane (8-bit) or 32-lane (16-bit) block's longest reference window to `int16_t nrow`, and the padded mate length to `int16_t ncol`. The rule here is to be identical to stock wherever stock is defined, and to deviate only where stock accesses memory out of bounds (UB). The cases:
+
+| Case | Stock | p5 |
+|---|---|---|
+| window ≤ 32767 bp, no score2 wrap | defined | identical (same code path) |
+| window narrows to a positive value, e.g. 65556 → 20 rows, 98303 → 32767 rows | defined: aligns only the narrowed number of rows, for **every** lane of the block | identical: same narrowed `nrow`. Tested in `kswv_test`, and end to end (`-I 50000,1000,67778,32222`, 30 kb mates, 65556-bp windows): STRICT_IDENTICAL with the stock binary |
+| window narrows to ≤ 0, e.g. 32768 → −32768, 65536 → 0, 44000 → −21536 | **UB**: DP loop skipped, then `rowMax[(i-1)*W]` is stored at index −1, 64 bytes before the heap block. Release stock aborts ("corruption"); ASan reports heap-buffer-overflow at `kswv.cpp:1112` | `rowMax` has one spare row in front. The store lands there and is never read; everything else is stock's code, so the block's lanes get stock's defined values (score 0, no rescue) |
+| score2 upper bound `high = te + ceil(score/qmax)` wraps in `int16_t` (te near 32767, e.g. a 32767-bp window, alignment at the end, 300-bp mate; 8-bit as well) | **UB**: the upper `rowMax` scan starts at a negative row and reads before the allocation (ASan confirms for both kernels) | The scan starts at row 0. Without a wrap `high >= -1`, so in-bounds cases are unchanged. With a wrap the lane's score2 comes only from in-bounds rows |
+| padded mate length > 32767 (`ncol` narrows) | defined if `ncol > 0` (fewer columns); a non-positive `ncol` leaves the column loops empty and reads stay in bounds | identical (same code) |
+
+- The superseded commit 3fe9449 sent windows over 32767 bp to the scalar `ksw_align2`. That changed the defined narrowed cases, so b2c3a02 replaces it.
+- **Repro.** `test/long_mate_rescue/run_asan.sh <asan-binary> ref-small/tiny/t300k.fa <dir>` uses 40 simulated 30 kb pairs, `-I 35000,1500,42000,28000`, giving 44 kb windows. The script now fails on a nonzero exit, any sanitizer report, or a wrong record count.
+  - stock (ASan build of 97978f9 + gcc fix): heap-buffer-overflow in `kswv::kswv512_16`, exit 1, script FAIL;
+  - p5 (rebased): exit 0, no report, 80 records, PASS.
+- **Not changed (stock behaviour kept):** the batched path has **no score-255-triggered 16-bit rerun**. Scalar `ksw_align2` redoes an 8-bit alignment in 16 bits when the score saturates. In `mem_sam_pe_batch` a saturated 8-bit lane keeps score 255 (no `score2`). The 8-bit kernel is only used for `l_ms * a < 250`, so this needs a large `-A`/`-T` combination; it is reproduced as is.
+- The SMEM agent's own 30 kb set also hits a separate stock overflow in `mem_collect_smem` before rescue; that is fixed on p3-smem, which is now part of `opt`.
+
+### 2.7 Tests (`test/p5/run_tests.sh`)
+
+The tests build against `libbwa.a` and verbatim stock code. Stock kswv is extracted with `git show 97978f9:src/kswv.cpp` and renamed.
+
+- `sort_exact_test`: introsort permutations including ties. It asserts that the combsort depth-limit fallback is reached (23,844 times).
+- `rescue_util_test`: the 2-bit decoder (300k intervals), and `rescue_clip` vs `bns_fetch_seq` on synthetic multi-contig references (600k windows, both strands, contig ends).
+- `dedup_test`: as in 2.3.
+- `kswv_test`, plain and ASan:
+  - the `mem_sam_pe_batch` flow with 8-bit and 16-bit phase 0 and phase-1 inputs derived from it, using one persistent p5 object across batch sizes from 1 to 400 against a fresh stock object (600 batches, 58,722 lanes);
+  - windows of 32766, 32767, 65537, 65556 and 98303 bp compared with stock;
+  - 32768, 65536 and 50000 bp and the wrap cases run in p5 only, under ASan. The test asserts that the wrap cases really wrap. Running stock on them under ASan gives heap-buffer-overflow / use-after-free reads in `kswv512_u8` and `kswv512_16`.
 
 ## 3. Identity matrix
 
 The strict gate is `bench/cmp_strict.sh`: byte-for-byte after removing `@PG`.
+
+Final rebased binary (md5 `216ac1dc83bc39dea22f6b4f4263dba8`):
+
+| Test | Result |
+|---|---|
+| `test/p5/run_tests.sh` (sort, decode/clip, dedup incl. patching / is_alt / -G / mask_level_redun, kswv plain + ASan) | ALL PASSED |
+| chr21 S, t = 1/8/16, `-K 1e8` and default K, vs stock binary | 6/6 STRICT_IDENTICAL |
+| chr21 trimmed 15–151 bp and simulated 250–400 bp sets, t = 1/4 | 4/4 STRICT_IDENTICAL |
+| t300k, 30 kb mates with 65556-bp windows (`nrow` narrowed to 20), vs stock binary | STRICT_IDENTICAL |
+| t300k, 30 kb mates with 44 kb windows (stock UB): ASan `run_asan.sh` | stock FAIL (overflow), p5 PASS |
+| GRCh38 L 16T `-K 1e8` vs `golden/K1e8/L.sam` (2 runs) | STRICT_IDENTICAL ×2 |
+| GRCh38 L 32T (CPUS32) `-K 1e8` vs `golden/K1e8/L.sam` | STRICT_IDENTICAL |
+| GRCh38 L 16T default K vs `golden/defK/L.t16.sam` | STRICT_IDENTICAL |
+| GRCh38 M 16T `-K 1e8` vs `golden/K1e8/M.sam` | STRICT_IDENTICAL |
+| GRCh38 S 16T `-K 1e8` vs `golden/K1e8/S.sam` | STRICT_IDENTICAL |
+
+Before the rebase (P5 alone, binary md5 `f15602b39c0834f660d7460940887441`):
 
 | Test | Result |
 |---|---|
@@ -150,6 +212,19 @@ The strict gate is `bench/cmp_strict.sh`: byte-for-byte after removing `@PG`.
 | Counters builds (stock+timers, p5+counters), GRCh38 L ×2 each; p5 counters build also on GRCh38 S | STRICT_IDENTICAL |
 
 ## 4. Timing
+
+### 4.0 Rebased branch (P5 + opt's SMEM and I/O), L, `-K 1e8`
+
+These runs went through the harness on a shared host and are interleaved: p5, stock, p5-32T, defK, M, S, p5, stock.
+
+| Run | wall | PROCESS | WORKER_SAM | identity |
+|---|---:|---:|---:|---|
+| p5+opt 16T r1 | 118.66 | 103.50 | 31.12 | STRICT_IDENTICAL |
+| stock 16T r1 | 164.98 | 149.87 | 46.02 | |
+| p5+opt 32T | 78.49 | 63.37 | 18.34 | STRICT_IDENTICAL |
+| p5+opt 16T default K | 107.22 | 92.21 | 27.29 | STRICT_IDENTICAL (defK golden) |
+| p5+opt 16T r2 | 106.92 | 91.69 | 27.54 | STRICT_IDENTICAL |
+| stock 16T r2 | 165.44 | 150.34 | 46.05 | |
 
 ### 4.1 Release binaries: L, 16T (CPUS16), `-K 1e8`, interleaved
 
@@ -219,5 +294,5 @@ I did not change any FP flags. `mem_approx_mapq_se`, `mem_pestat`, `mem_pair` an
   So the change would be exact, but the gain is about 1% of the kernel time.
 - **Remove the `iqe` blend** (16% of the kernel). Recovering `qe` afterwards needs either a row scan, which nearly every row would need with 64 lanes, or storing rows. Not cheaper.
 - **VBMI `vpermb` encoding** would drop the dummy mask entirely. It needs AVX512-VBMI, which Zen 4 has, but the `avx512bw` binary also runs on CPUs without it (e.g. Skylake-X), so it would need a separate dispatch.
-- **Fix the int16 score2 band arithmetic for long windows.** This would change output where stock silently wraps. Not done.
+- **Align full windows when stock narrows `nrow`** (e.g. all 65556 rows instead of 20). This would be more correct, but it changes output where stock is defined, so it is not done. Section 2.6 only makes the UB cases safe.
 - **"post other"** (primary marking, `mem_reg2aln`, formatting; about 100 thread-s on L) was not in scope. Only the region hash sorts there were replaced with the exact proxy sort.
