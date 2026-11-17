@@ -104,7 +104,7 @@ class FMI_search: public indexEle
                   int64_t *numTotalSmem);
     
     void getSMEMsOnePosOneThread(uint8_t *enc_qdb,
-                                 int16_t *query_pos_array,
+                                 int32_t *query_pos_array,
                                  int32_t *min_intv_array,
                                  int32_t *rid_array,
                                  int32_t numReads,
@@ -137,6 +137,44 @@ class FMI_search: public indexEle
                                            int32_t minSeedLen,
                                            SMEM *matchArray);
         
+    // Latency-tolerant (interleaved) versions of the three SMEM passes.
+    // Each thread advances up to smem_batch_k() independent reads/items in
+    // round-robin, prefetching the next cp_occ lines of one item before
+    // switching to the next.  The produced SMEM arrays are identical, in
+    // content and order, to the corresponding stock functions above.
+    void getSMEMsAllPosBatched(const uint8_t *enc_qdb,
+                               int32_t numReads,
+                               const bseq1_t *seq_,
+                               const int32_t *query_cum_len_ar,
+                               int32_t max_readlength,
+                               int32_t minSeedLen,
+                               SMEM *matchArray,
+                               int64_t *__numTotalSmem);
+
+    void getSMEMsOnePosBatched(const uint8_t *enc_qdb,
+                               int32_t *query_pos_array,
+                               const int32_t *min_intv_array,
+                               const int32_t *rid_array,
+                               int32_t numItems,
+                               const bseq1_t *seq_,
+                               const int32_t *query_cum_len_ar,
+                               int32_t max_readlength,
+                               int32_t minSeedLen,
+                               SMEM *matchArray,
+                               int64_t *__numTotalSmem);
+
+    int64_t bwtSeedStrategyBatched(const uint8_t *enc_qdb,
+                                   const int32_t *max_intv_array,
+                                   int32_t numReads,
+                                   const bseq1_t *seq_,
+                                   const int32_t *query_cum_len_ar,
+                                   int32_t minSeedLen,
+                                   SMEM *matchArray);
+
+    static int smem_batch_k();
+    static int smem_simd();
+    static int smem_simd_built();
+
     void sortSMEMs(SMEM *matchArray,
                    int64_t numTotalSmem[],
                    int32_t numReads,
@@ -185,6 +223,17 @@ private:
                                int64_t *sa_bwt,
                                int64_t *count);
         SMEM backwardExt(SMEM smem, uint8_t a);
+        template<int KIND, int SIMD> void smemBatchedDriver(const uint8_t *enc_qdb,
+                                                  int32_t *query_pos_array,
+                                                  const int32_t *intv_array,
+                                                  const int32_t *rid_array,
+                                                  int32_t numItems,
+                                                  const bseq1_t *seq_,
+                                                  const int32_t *query_cum_len_ar,
+                                                  int32_t max_readlength,
+                                                  int32_t minSeedLen,
+                                                  SMEM *matchArray,
+                                                  int64_t *numOut);
 };
 
 #endif

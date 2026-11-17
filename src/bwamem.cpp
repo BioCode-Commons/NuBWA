@@ -31,6 +31,8 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "bwamem.h"
 #include "FMI_search.h"
 #include "memcpy_bwamem.h"
+#include "kstring.h"
+#include <pthread.h>
 
 //----------------
 extern uint64_t tprof[LIM_R][LIM_C];
@@ -623,12 +625,108 @@ int mem_chain_flt(const mem_opt_t *opt, int n_chn_, mem_chain_t *a_, int tid)
     return n_numc;
 }
 
+/* ---- SMEM implementation selection and debug dump (opt-in) ----
+ * BWAOPT_SMEM_IMPL=stock|batched : original one-read-at-a-time kernels, or
+ *                                  the interleaved kernels (default).
+ * BWAOPT_SMEM_DUMP=<path>        : write every SMEM of every pass (see
+ *                                  smem_dump below; test/smem_dump_cmp.py).
+ * The effective configuration is printed once to stderr as a "[SMEM]" line.
+ */
+static int smem_use_stock_impl()
+{
+    static int v = []() {
+        const char *e = getenv("BWAOPT_SMEM_IMPL");
+        if (e == NULL || *e == 0 || strcmp(e, "batched") == 0) return 0;
+        if (strcmp(e, "stock") == 0) return 1;
+        fprintf(stderr, "ERROR: BWAOPT_SMEM_IMPL must be 'stock' or 'batched', not '%s'\n", e);
+        exit(EXIT_FAILURE);
+    }();
+    return v;
+}
+
+// Test hook: BWAOPT_TEST_SMEM_REALLOC=1 takes the two matchArray
+// re-allocation paths in mem_collect_smem on every block (without
+// shrinking), so that their copying is exercised by ordinary reads.
+static int smem_test_force_realloc()
+{
+    static int v = []() {
+        const char *e = getenv("BWAOPT_TEST_SMEM_REALLOC");
+        int r = (e != NULL && atoi(e) != 0) ? 1 : 0;
+        if (r) fprintf(stderr, "Test hook: forcing SMEM matchArray re-allocations\n");
+        return r;
+    }();
+    return v;
+}
+
+static pthread_once_t smem_config_once = PTHREAD_ONCE_INIT;
+static void smem_print_config()
+{
+    if (smem_use_stock_impl())
+        fprintf(stderr, "[SMEM] kernels=stock simd_build=%d\n", FMI_search::smem_simd_built());
+    else
+        fprintf(stderr, "[SMEM] kernels=batched K=%d occ=%s simd_build=%d\n",
+                FMI_search::smem_batch_k(), FMI_search::smem_simd() ? "simd" : "scalar",
+                FMI_search::smem_simd_built());
+}
+
+static FILE *smem_dump_fp()
+{
+    static FILE *fp = []() -> FILE * {
+        const char *e = getenv("BWAOPT_SMEM_DUMP");
+        if (e == NULL || *e == 0) return (FILE *)NULL;
+        FILE *f = fopen(e, "w");
+        if (f == NULL) { fprintf(stderr, "Cannot open BWAOPT_SMEM_DUMP file %s\n", e); exit(EXIT_FAILURE); }
+        return f;
+    }();
+    return fp;
+}
+
+static pthread_mutex_t smem_dump_lock = PTHREAD_MUTEX_INITIALIZER;
+// Global index (within the whole run) of read 0 of the current batch; set by
+// worker_bwt so that dump records carry thread-count-independent read ids.
+static thread_local int64_t smem_dump_base = 0;
+
+/* One call per pass and block (= kt_for chunk of up to BATCH_SIZE reads).
+ * R <block> <pass> <ordinal> <read> <mate> <name> <m> <n> <k> <l> <s>
+ *     every SMEM in output order; ordinal = index within this pass's output
+ * C <block> <pass> <read> <mate> <name> <count>
+ *     number of SMEMs of this read in this pass, for every read (incl. 0)
+ * block = global index of the block's first read, read = global read index,
+ * mate = read & 1 for paired-end input (0 otherwise). */
+static void smem_dump(const mem_opt_t *opt, const bseq1_t *seq_, int nseq,
+                      const SMEM *a, int64_t n, int pass)
+{
+    FILE *fp = smem_dump_fp();
+    if (fp == NULL || nseq <= 0) return;
+    const int pe = (opt->flag & MEM_F_PE) ? 1 : 0;
+    const int64_t block = smem_dump_base + seq_[0].id;
+    std::vector<int64_t> cnt(nseq, 0);
+    kstring_t ks = {0, 0, 0};
+    for (int64_t i = 0; i < n; i++) {
+        int64_t g = smem_dump_base + seq_[a[i].rid].id;
+        cnt[a[i].rid]++;
+        ksprintf(&ks, "R\t%ld\t%d\t%ld\t%ld\t%d\t%s\t%u\t%u\t%ld\t%ld\t%ld\n",
+                 (long)block, pass, (long)i, (long)g, pe ? (int)(g & 1) : 0,
+                 seq_[a[i].rid].name, a[i].m, a[i].n, (long)a[i].k, (long)a[i].l, (long)a[i].s);
+    }
+    for (int r = 0; r < nseq; r++) {
+        int64_t g = smem_dump_base + seq_[r].id;
+        ksprintf(&ks, "C\t%ld\t%d\t%ld\t%d\t%s\t%ld\n", (long)block, pass, (long)g,
+                 pe ? (int)(g & 1) : 0, seq_[r].name, (long)cnt[r]);
+    }
+    pthread_mutex_lock(&smem_dump_lock);
+    if (ks.l) fwrite(ks.s, 1, ks.l, fp);
+    fflush(fp);
+    pthread_mutex_unlock(&smem_dump_lock);
+    free(ks.s);
+}
+
 SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
                        const bseq1_t *seq_,
                        int nseq,
                        SMEM *matchArray,
                        int32_t *min_intv_ar,
-                       int16_t *query_pos_ar,
+                       int32_t *query_pos_ar,
                        uint8_t *enc_qdb,
                        int32_t *rid,
                        mem_cache *mmc,
@@ -675,9 +773,18 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
             max_readlength = seq_[i].l_seq;
     }
 
-    fmi->getSMEMsAllPosOneThread(enc_qdb, min_intv_ar, rid, nseq, nseq,
-                                 seq_, query_cum_len_ar, max_readlength, opt->min_seed_len,
-                                 matchArray, &num_smem1);
+    const int use_stock = smem_use_stock_impl();
+    pthread_once(&smem_config_once, smem_print_config);
+    uint64_t tim_smem = __rdtsc();
+    if (use_stock)
+        fmi->getSMEMsAllPosOneThread(enc_qdb, min_intv_ar, rid, nseq, nseq,
+                                     seq_, query_cum_len_ar, max_readlength, opt->min_seed_len,
+                                     matchArray, &num_smem1);
+    else
+        fmi->getSMEMsAllPosBatched(enc_qdb, nseq, seq_, query_cum_len_ar, max_readlength,
+                                   opt->min_seed_len, matchArray, &num_smem1);
+    smem_dump(opt, seq_, nseq, matchArray, num_smem1, 1);
+    tprof[SMEM1][tid] += __rdtsc() - tim_smem;
     // New addition: checks
     // if (num_smem1 > mmc->wsize_mem_r[tid]) {
     //     fprintf(stderr, "[%0.4d] REA Re-allocating min_intv, query_pos, & rid\n", tid);
@@ -703,6 +810,7 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
 
         rid[pos] = p->rid;
 
+        // pass-2 midpoint; int32 (stock int16 wrapped for reads >= 32768 bp)
         query_pos_ar[pos] = (end + start)>>1;
 
         assert(query_pos_ar[pos] < len);
@@ -715,10 +823,11 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
 
     #if 1
     // fprintf(stderr, "num_smem2: %d, lim: %d\n", num_smem2, mem_lim + num_smem1 + offset);
-    if (mmc->wsize_mem[tid] < mem_lim + num_smem1) {
+    if (mmc->wsize_mem[tid] < mem_lim + num_smem1 || smem_test_force_realloc()) {
         fprintf(stderr, "[%0.4d] REA Re-allocating SMEM data structures after num_smem1\n", tid);
         int64_t tmp = mmc->wsize_mem[tid];
-        mmc->wsize_mem[tid] = mem_lim + num_smem1;
+        if (mmc->wsize_mem[tid] < mem_lim + num_smem1)  // (forced: keep the size)
+            mmc->wsize_mem[tid] = mem_lim + num_smem1;
         
         SMEM* ptr1 = mmc->matchArray[tid];
         // ptr2 = w.mmc.min_intv_ar;
@@ -739,33 +848,45 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
     }
     #endif
     
-    fmi->getSMEMsOnePosOneThread(enc_qdb,
-                                 query_pos_ar,
-                                 min_intv_ar,
-                                 rid,
-                                 pos,
-                                 pos,
-                                 seq_,
-                                 query_cum_len_ar,
-                                 max_readlength,
-                                 opt->min_seed_len,
-                                 matchArray + num_smem1,
-                                 &num_smem2);
+    tim_smem = __rdtsc();
+    if (use_stock)
+        fmi->getSMEMsOnePosOneThread(enc_qdb,
+                                     query_pos_ar,
+                                     min_intv_ar,
+                                     rid,
+                                     pos,
+                                     pos,
+                                     seq_,
+                                     query_cum_len_ar,
+                                     max_readlength,
+                                     opt->min_seed_len,
+                                     matchArray + num_smem1,
+                                     &num_smem2);
+    else
+        fmi->getSMEMsOnePosBatched(enc_qdb, query_pos_ar, min_intv_ar, rid, pos,
+                                   seq_, query_cum_len_ar, max_readlength,
+                                   opt->min_seed_len, matchArray + num_smem1, &num_smem2);
+    smem_dump(opt, seq_, nseq, matchArray + num_smem1, num_smem2, 2);
+    tprof[SMEM2][tid] += __rdtsc() - tim_smem;
     // assert(mmc->wsize_mem[tid] > (num_smem1 + num_smem2));
     // fprintwsize_mem_rf(stderr, "num_smem2: %d\n", num_smem2);
     if (opt->max_mem_intv > 0)
     {
         #if 1
-		if (mmc->wsize_mem[tid] < num_smem2 + offset*1.0/(opt->min_seed_len + 1) + num_smem1) {
+		if (mmc->wsize_mem[tid] < num_smem2 + offset*1.0/(opt->min_seed_len + 1) + num_smem1 ||
+		    smem_test_force_realloc()) {
             int64_t tmp = mmc->wsize_mem[tid];
-		    mmc->wsize_mem[tid] = num_smem2 + offset*1.0/(opt->min_seed_len + 1) + num_smem1;
+		    if (mmc->wsize_mem[tid] < num_smem2 + offset*1.0/(opt->min_seed_len + 1) + num_smem1)
+		        mmc->wsize_mem[tid] = num_smem2 + offset*1.0/(opt->min_seed_len + 1) + num_smem1;
 		    SMEM* ptr1 = mmc->matchArray[tid];
             fprintf(stderr, "[%0.4d] REA Re-allocating SMEM data structures after num_smem2\n", tid);
             fprintf(stderr, "Realloc2 size from: %d to :%d\n", tmp, mmc->wsize_mem[tid]);
 		    mmc->matchArray[tid]    = (SMEM *) _mm_malloc(mmc->wsize_mem[tid] * sizeof(SMEM), 64);
 		    assert(mmc->matchArray[tid] != NULL);
 		    matchArray = mmc->matchArray[tid];
-		    for (int i=0; i<num_smem1; i++) {
+		    // keep the pass-1 AND pass-2 SMEMs (stock copied only num_smem1,
+		    // leaving the pass-2 part of the new array uninitialized)
+		    for (int64_t i=0; i<num_smem1 + num_smem2; i++) {
 		        mmc->matchArray[tid][i] = ptr1[i];
 		    }
 		    _mm_free(ptr1);
@@ -774,14 +895,24 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
         for (int l=0; l<nseq; l++)
             min_intv_ar[l] = opt->max_mem_intv;
 
-        num_smem3 = fmi->bwtSeedStrategyAllPosOneThread(enc_qdb, min_intv_ar,
-                                                        nseq, seq_, query_cum_len_ar,
-                                                        opt->min_seed_len + 1,
-                                                        matchArray + num_smem1 + num_smem2);
+        tim_smem = __rdtsc();
+        if (use_stock)
+            num_smem3 = fmi->bwtSeedStrategyAllPosOneThread(enc_qdb, min_intv_ar,
+                                                            nseq, seq_, query_cum_len_ar,
+                                                            opt->min_seed_len + 1,
+                                                            matchArray + num_smem1 + num_smem2);
+        else
+            num_smem3 = fmi->bwtSeedStrategyBatched(enc_qdb, min_intv_ar,
+                                                    nseq, seq_, query_cum_len_ar,
+                                                    opt->min_seed_len + 1,
+                                                    matchArray + num_smem1 + num_smem2);
+        smem_dump(opt, seq_, nseq, matchArray + num_smem1 + num_smem2, num_smem3, 3);
+        tprof[SMEM3][tid] += __rdtsc() - tim_smem;
     }
     tot_smem = num_smem1 + num_smem2 + num_smem3;
     // assert(mmc->wsize_mem[tid] > (tot_smem));
     // fprintf(stderr, "num_smems: %d %d %d, %d\n", num_smem1, num_smem2, num_smem3, tot_smem);
+    tim_smem = __rdtsc();
     fmi->sortSMEMs(matchArray, &tot_smem, nseq, seq_[0].l_seq, 1); // seq_[0].l_seq - only used for blocking when using nthreads
 
     pos = 0;
@@ -797,6 +928,7 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
             ks_introsort(mem_intv1, n, &matchArray[smem_ptr]);
         smem_ptr = pos + 1;
     }
+    tprof[SMEM_SORT][tid] += __rdtsc() - tim_smem;
 
     _mm_free(query_cum_len_ar);
     return matchArray;
@@ -1000,31 +1132,46 @@ int mem_kernel1_core(FMI_search *fmi,
     }
     // tot_len *= N_SMEM_KERNEL;
     // fprintf(stderr, "wsize: %d, tot_len: %d\n", mmc->wsize_mem[tid], tot_len);
-    // This covers enc_qdb/SMEM reallocs
+    // This covers enc_qdb/SMEM reallocs.  The three buffers are tracked
+    // separately: mem_collect_smem() may grow matchArray (wsize_mem) on its
+    // own, so wsize_mem is no longer a valid bound for enc_qdb or the
+    // per-item arrays (stock assumed it was and could overflow enc_qdb on
+    // the next block).
     if (tot_len >= mmc->wsize_mem[tid])
     {
         fprintf(stderr, "[%0.4d] Re-allocating SMEM data structures due to enc_qdb\n", tid);
         int64_t tmp = mmc->wsize_mem[tid];
         mmc->wsize_mem[tid] = tot_len;
-        mmc->wsize_mem_s[tid] = tot_len;
-        mmc->wsize_mem_r[tid] = tot_len;
         mmc->matchArray[tid]   = (SMEM *) _mm_realloc(mmc->matchArray[tid],
                                                       tmp, mmc->wsize_mem[tid], sizeof(SMEM));
             //realloc(mmc->matchArray[tid], mmc->wsize_mem[tid] *   sizeof(SMEM));
-        mmc->min_intv_ar[tid]  = (int32_t *) realloc(mmc->min_intv_ar[tid],
-                                                     mmc->wsize_mem[tid] *  sizeof(int32_t));
-        mmc->query_pos_ar[tid] = (int16_t *) realloc(mmc->query_pos_ar[tid],
-                                                     mmc->wsize_mem[tid] *  sizeof(int16_t));
-        mmc->enc_qdb[tid]      = (uint8_t *) realloc(mmc->enc_qdb[tid],
-                                                      mmc->wsize_mem[tid] * sizeof(uint8_t));
-        mmc->rid[tid]          = (int32_t *) realloc(mmc->rid[tid],
-                                                      mmc->wsize_mem[tid] * sizeof(int32_t));
         // w.mmc.lim[l]        = (int32_t *) _mm_malloc((BATCH_SIZE + 32) * sizeof(int32_t), 64);
+    }
+    // enc_qdb holds the concatenated reads of this block: tot_len bytes.
+    if (tot_len >= mmc->wsize_mem_s[tid])
+    {
+        mmc->wsize_mem_s[tid] = tot_len;
+        mmc->enc_qdb[tid]      = (uint8_t *) realloc(mmc->enc_qdb[tid],
+                                                      mmc->wsize_mem_s[tid] * sizeof(uint8_t));
+        assert(mmc->enc_qdb[tid] != NULL);
+    }
+    // min_intv_ar / query_pos_ar / rid are indexed by read (< nseq <= tot_len)
+    // and by re-seeding item (< num_smem1 <= matchArray capacity).
+    if (mmc->wsize_mem_r[tid] < mmc->wsize_mem[tid] || mmc->wsize_mem_r[tid] < nseq)
+    {
+        mmc->wsize_mem_r[tid] = mmc->wsize_mem[tid] > nseq ? mmc->wsize_mem[tid] : nseq;
+        mmc->min_intv_ar[tid]  = (int32_t *) realloc(mmc->min_intv_ar[tid],
+                                                     mmc->wsize_mem_r[tid] *  sizeof(int32_t));
+        mmc->query_pos_ar[tid] = (int32_t *) realloc(mmc->query_pos_ar[tid],
+                                                     mmc->wsize_mem_r[tid] *  sizeof(int32_t));
+        mmc->rid[tid]          = (int32_t *) realloc(mmc->rid[tid],
+                                                      mmc->wsize_mem_r[tid] * sizeof(int32_t));
+        assert(mmc->min_intv_ar[tid] != NULL && mmc->query_pos_ar[tid] != NULL && mmc->rid[tid] != NULL);
     }
 
     SMEM    *matchArray   = mmc->matchArray[tid];
     int32_t *min_intv_ar  = mmc->min_intv_ar[tid];
-    int16_t *query_pos_ar = mmc->query_pos_ar[tid];
+    int32_t *query_pos_ar = mmc->query_pos_ar[tid];
     uint8_t *enc_qdb      = mmc->enc_qdb[tid];
     int32_t *rid          = mmc->rid[tid];
     int64_t  *wsize_mem   = &mmc->wsize_mem[tid];
@@ -1202,6 +1349,7 @@ static void worker_bwt(void *data, int seq_id, int batch_size, int tid)
         // fprintf(stderr, "[%0.4d] Info: adjusted seedBufSz %d\n", tid, seedBufSz);
     }
 
+    smem_dump_base = w->n_processed;  // for BWAOPT_SMEM_DUMP read ids
     mem_kernel1_core(w->fmi, w->opt,
                      w->seqs + seq_id,
                      batch_size,

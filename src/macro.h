@@ -116,6 +116,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #define SMEM1 56
 #define SMEM2 57
 #define SMEM3 58
+#define SMEM_SORT 120
 #define BWT_FORWARD_A 59
 #define STR 60
 #define MISC 61
