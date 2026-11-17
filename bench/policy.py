@@ -152,6 +152,11 @@ def strict_gate(a, b, log):
                   method='cmp_strict.sh (ordered bytes; only @PG removed)',
                   exit_code=p.returncode, stdout=p.stdout, stderr=p.stderr,
                   number_differing_records=0 if p.returncode == 0 else None)
+    # Preserve the report schema; exact bytes imply zero diagnostic differences.
+    for key in ('differing_reads','primary_position_reads','mapq_reads','cigar_reads',
+                'flags_reads','tags_only_reads','missing_or_extra_reads','other_alignment_fields_reads'):
+        result[key] = 0 if p.returncode == 0 else None
+    result['differing_tag_counts'] = {} if p.returncode == 0 else None
     if p.returncode:
         if b.exists() and not b.is_relative_to(ROOT/'bench/golden'):
             failed = ROOT/'bench/results/failed'
