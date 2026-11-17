@@ -72,6 +72,16 @@ int FMI_search::smem_batch_k()
     return k;
 }
 
+// BWAOPT_SMEM_SIMD=0 selects the scalar occurrence counting (default: SIMD).
+int FMI_search::smem_simd()
+{
+    static int v = []() {
+        const char *e = getenv("BWAOPT_SMEM_SIMD");
+        return (e != NULL && *e) ? (atoi(e) != 0) : 1;
+    }();
+    return v;
+}
+
 namespace {
 
 enum { KIND_ALLPOS = 0, KIND_ONEPOS = 1, KIND_SEED = 2 };
@@ -116,9 +126,68 @@ thread_local SmemScratch tls_smem;
 
 } // namespace
 
+/* SIMD occurrence counting for both checkpoints of one backward extension.
+ * cp_occ lines are 64B: cp_count[4] (int64) followed by one_hot_bwt_str[4].
+ * 512-bit: lanes 0-3 = sp line, lanes 4-7 = ep line. */
+static inline __m512i popcnt_epi64_512(__m512i v)
+{
+#if defined(__AVX512VPOPCNTDQ__)
+    return _mm512_popcnt_epi64(v);
+#else
+    const __m512i lut = _mm512_set4_epi32(0x04030302, 0x03020201, 0x03020201, 0x02010100);
+    const __m512i m4 = _mm512_set1_epi8(0x0f);
+    __m512i lo = _mm512_and_si512(v, m4);
+    __m512i hi = _mm512_and_si512(_mm512_srli_epi16(v, 4), m4);
+    __m512i c = _mm512_add_epi8(_mm512_shuffle_epi8(lut, lo), _mm512_shuffle_epi8(lut, hi));
+    return _mm512_sad_epu8(c, _mm512_setzero_si512());
+#endif
+}
+
+static inline SMEM bwd_ext_simd(const CP_OCC *cp_occ, const uint64_t *one_hot_mask_array,
+                                const int64_t *count, int64_t sentinel_index,
+                                SMEM smem, int a)
+{
+    int64_t sp = (int64_t)smem.k;
+    int64_t ep = (int64_t)smem.k + (int64_t)smem.s;
+    const CP_OCC *Lsp = &cp_occ[sp >> CP_SHIFT];
+    const CP_OCC *Lep = &cp_occ[ep >> CP_SHIFT];
+    __m512i cnt = _mm512_inserti64x4(
+        _mm512_castsi256_si512(_mm256_load_si256((const __m256i *)Lsp->cp_count)),
+        _mm256_load_si256((const __m256i *)Lep->cp_count), 1);
+    __m512i bits = _mm512_inserti64x4(
+        _mm512_castsi256_si512(_mm256_load_si256((const __m256i *)Lsp->one_hot_bwt_str)),
+        _mm256_load_si256((const __m256i *)Lep->one_hot_bwt_str), 1);
+    __m512i msk = _mm512_inserti64x4(
+        _mm512_castsi256_si512(_mm256_set1_epi64x((long long)one_hot_mask_array[sp & CP_MASK])),
+        _mm256_set1_epi64x((long long)one_hot_mask_array[ep & CP_MASK]), 1);
+    __m512i occ = _mm512_add_epi64(cnt, popcnt_epi64_512(_mm512_and_si512(bits, msk)));
+    __m256i occ_sp = _mm512_castsi512_si256(occ);
+    __m256i occ_ep = _mm512_extracti64x4_epi64(occ, 1);
+    __m256i s = _mm256_sub_epi64(occ_ep, occ_sp);
+    __m256i k = _mm256_add_epi64(_mm256_loadu_si256((const __m256i *)count), occ_sp);
+    // e[b] = sum_{c > b} s[c]
+    const __m256i z = _mm256_setzero_si256();
+    __m256i t = _mm256_blend_epi32(_mm256_permute4x64_epi64(s, _MM_SHUFFLE(3, 3, 2, 1)), z, 0xC0);
+    __m256i t2 = _mm256_add_epi64(t, _mm256_blend_epi32(_mm256_permute4x64_epi64(t, _MM_SHUFFLE(3, 3, 2, 1)), z, 0xC0));
+    __m256i e = _mm256_add_epi64(t2, _mm256_blend_epi32(_mm256_permute4x64_epi64(t2, _MM_SHUFFLE(3, 3, 3, 2)), z, 0xF0));
+    int64_t sentinel_offset = 0;
+    if ((smem.k <= sentinel_index) && ((smem.k + smem.s) > sentinel_index)) sentinel_offset = 1;
+    __m256i l = _mm256_add_epi64(e, _mm256_set1_epi64x(smem.l + sentinel_offset));
+    __m256i idx = _mm256_set1_epi64x(((int64_t)(2 * a + 1) << 32) | (int64_t)(2 * a));
+    smem.k = _mm_cvtsi128_si64(_mm256_castsi256_si128(_mm256_permutevar8x32_epi32(k, idx)));
+    smem.l = _mm_cvtsi128_si64(_mm256_castsi256_si128(_mm256_permutevar8x32_epi32(l, idx)));
+    smem.s = _mm_cvtsi128_si64(_mm256_castsi256_si128(_mm256_permutevar8x32_epi32(s, idx)));
+    return smem;
+}
+
 /* Same arithmetic as FMI_search::backwardExt, inlined here. */
 #define BWD_EXT_INLINE(out_, in_, a_)                                         \
     do {                                                                      \
+        if (SIMD) {                                                           \
+            (out_) = bwd_ext_simd(cp_occ, one_hot_mask_array, count,          \
+                                  sentinel_index, (in_), (a_));               \
+            break;                                                            \
+        }                                                                     \
         SMEM smem__ = (in_);                                                  \
         int64_t k__[4], l__[4], s__[4];                                       \
         for (int b__ = 0; b__ < 4; b__++) {                                   \
@@ -142,7 +211,7 @@ thread_local SmemScratch tls_smem;
         (out_) = smem__;                                                      \
     } while (0)
 
-template<int KIND>
+template<int KIND, int SIMD>
 void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
                                    int16_t *query_pos_array,
                                    const int32_t *intv_array,
@@ -536,6 +605,12 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
     *numOut = n;
 }
 
+#define SMEM_DISPATCH(KIND_, ...)                                   \
+    do {                                                            \
+        if (smem_simd()) smemBatchedDriver<KIND_, 1>(__VA_ARGS__);  \
+        else smemBatchedDriver<KIND_, 0>(__VA_ARGS__);              \
+    } while (0)
+
 void FMI_search::getSMEMsAllPosBatched(const uint8_t *enc_qdb,
                                        int32_t numReads,
                                        const bseq1_t *seq_,
@@ -546,7 +621,7 @@ void FMI_search::getSMEMsAllPosBatched(const uint8_t *enc_qdb,
                                        int64_t *__numTotalSmem)
 {
     *__numTotalSmem = 0;
-    smemBatchedDriver<KIND_ALLPOS>(enc_qdb, NULL, NULL, NULL, numReads, seq_,
+    SMEM_DISPATCH(KIND_ALLPOS, enc_qdb, NULL, NULL, NULL, numReads, seq_,
                                    query_cum_len_ar, max_readlength, minSeedLen,
                                    matchArray, __numTotalSmem);
 }
@@ -563,7 +638,7 @@ void FMI_search::getSMEMsOnePosBatched(const uint8_t *enc_qdb,
                                        SMEM *matchArray,
                                        int64_t *__numTotalSmem)
 {
-    smemBatchedDriver<KIND_ONEPOS>(enc_qdb, query_pos_array, min_intv_array, rid_array,
+    SMEM_DISPATCH(KIND_ONEPOS, enc_qdb, query_pos_array, min_intv_array, rid_array,
                                    numItems, seq_, query_cum_len_ar, max_readlength,
                                    minSeedLen, matchArray, __numTotalSmem);
 }
@@ -580,7 +655,7 @@ int64_t FMI_search::bwtSeedStrategyBatched(const uint8_t *enc_qdb,
     for (int32_t i = 0; i < numReads; i++)
         if (seq_[i].l_seq > max_readlength) max_readlength = seq_[i].l_seq;
     int64_t n = 0;
-    smemBatchedDriver<KIND_SEED>(enc_qdb, NULL, max_intv_array, NULL, numReads, seq_,
+    SMEM_DISPATCH(KIND_SEED, enc_qdb, NULL, max_intv_array, NULL, numReads, seq_,
                                  query_cum_len_ar, max_readlength, minSeedLen,
                                  matchArray, &n);
     return n;

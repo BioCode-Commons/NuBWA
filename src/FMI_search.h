@@ -172,6 +172,7 @@ class FMI_search: public indexEle
                                    SMEM *matchArray);
 
     static int smem_batch_k();
+    static int smem_simd();
 
     void sortSMEMs(SMEM *matchArray,
                    int64_t numTotalSmem[],
@@ -221,7 +222,7 @@ private:
                                int64_t *sa_bwt,
                                int64_t *count);
         SMEM backwardExt(SMEM smem, uint8_t a);
-        template<int KIND> void smemBatchedDriver(const uint8_t *enc_qdb,
+        template<int KIND, int SIMD> void smemBatchedDriver(const uint8_t *enc_qdb,
                                                   int16_t *query_pos_array,
                                                   const int32_t *intv_array,
                                                   const int32_t *rid_array,
