@@ -66,6 +66,11 @@ KSORT_INIT(mem_intv1, SMEM, intv_lt1)  // debug
 
 #define flt_lt(a, b) ((a).w > (b).w)
 KSORT_INIT(mem_flt, mem_chain_t, flt_lt)
+
+/* Chains are sorted by decreasing weight through small (w, index) proxy keys
+   with ksx::introsort (ksort_exact.h): the same comparisons and swaps as
+   ks_introsort(mem_flt), so ties end up in the very same order. */
+typedef struct { int w; int idx; } flt_key_t;
 //------------------------------------------------------------------
 // Alignment: Construct the alignment from a chain *
 
@@ -777,7 +782,12 @@ int mem_chain_flt(const mem_opt_t *opt, int n_chn_, mem_chain_t *a_, int tid)
         else a_[k++] = *c;
     }
     n_chn_ = k;
-    std::vector<std::pair<int, int> > range;
+    // per-thread scratch, reused across reads (no allocation in steady state)
+    static thread_local std::vector<std::pair<int, int> > range;
+    static thread_local std::vector<flt_key_t> keys;
+    static thread_local std::vector<mem_chain_t> sorted_tmp;
+    static thread_local std::vector<int> chains_v, cbeg, cend;
+    range.clear();
     std::pair<int, int> pr;
     int pseqid = a_[0].seqid;
     pr.first = 0;
@@ -785,17 +795,9 @@ int mem_chain_flt(const mem_opt_t *opt, int n_chn_, mem_chain_t *a_, int tid)
     {
         mem_chain_t *c =&a_[i];
         if (c->seqid != pseqid) {
-            //if (flag == -1) {
-            //  pr.first = i;
-            //flag = 1;
-            //}
-            //else
-            {
-                pr.second = i;
-                range.push_back(pr);
-                pr.first = i;
-                // flag = -1;
-            }
+            pr.second = i;
+            range.push_back(pr);
+            pr.first = i;
         }
         pseqid = c->seqid;
     }
@@ -806,47 +808,59 @@ int mem_chain_flt(const mem_opt_t *opt, int n_chn_, mem_chain_t *a_, int tid)
     for (int l=0; l<range.size(); l++)
     {
         // this keeps int indices of the non-overlapping chains
-        kvec_t(int) chains = {0,0,0};
+        chains_v.clear();
         mem_chain_t *a =&a_[range[l].first];
         int n_chn = range[l].second - range[l].first;
         // original code block starts
-        ks_introsort(mem_flt, n_chn, a);
+        // sort by decreasing weight, same permutation as ks_introsort(mem_flt)
+        if (keys.size() < (size_t) n_chn) { keys.resize(n_chn); sorted_tmp.resize(n_chn); }
+        for (i = 0; i < n_chn; ++i) { keys[i].w = (int) a[i].w; keys[i].idx = i; }
+        ksx::introsort((size_t) n_chn, keys.data(), [](const flt_key_t &x, const flt_key_t &y) { return x.w > y.w; });
+        memcpy(sorted_tmp.data(), a, n_chn * sizeof(mem_chain_t));
+        for (i = 0; i < n_chn; ++i) a[i] = sorted_tmp[keys[i].idx];
+
+        if (cbeg.size() < (size_t) n_chn) { cbeg.resize(n_chn); cend.resize(n_chn); }
+        for (i = 0; i < n_chn; ++i) { cbeg[i] = chn_beg(a[i]); cend[i] = chn_end(a[i]); }
 
         // pairwise chain comparisons
         a[0].kept = 3;
-        kv_push(int, chains, 0);
+        chains_v.push_back(0);
         for (i = 1; i < n_chn; ++i)
         {
             int large_ovlp = 0;
-            for (k = 0; k < chains.n; ++k)
+            const int bi = cbeg[i], ei = cend[i];
+            const int wi = (int) a[i].w;
+            const size_t nch = chains_v.size();
+            for (k = 0; k < (int) nch; ++k)
             {
-                int j = chains.a[k];
-                int b_max = chn_beg(a[j]) > chn_beg(a[i])? chn_beg(a[j]) : chn_beg(a[i]);
-                int e_min = chn_end(a[j]) < chn_end(a[i])? chn_end(a[j]) : chn_end(a[i]);
+                int j = chains_v[k];
+                int b_max = cbeg[j] > bi? cbeg[j] : bi;
+                int e_min = cend[j] < ei? cend[j] : ei;
                 if (e_min > b_max && (!a[j].is_alt || a[i].is_alt)) { // have overlap; don't consider ovlp where the kept chain is ALT while the current chain is primary
-                    int li = chn_end(a[i]) - chn_beg(a[i]);
-                    int lj = chn_end(a[j]) - chn_beg(a[j]);
+                    int li = ei - bi;
+                    int lj = cend[j] - cbeg[j];
                     int min_l = li < lj? li : lj;
                     if (e_min - b_max >= min_l * opt->mask_level && min_l < opt->max_chain_gap) { // significant overlap
                         large_ovlp = 1;
                         if (a[j].first < 0) a[j].first = i; // keep the first shadowed hit s.t. mapq can be more accurate
-                        if (a[i].w < a[j].w * opt->drop_ratio && a[j].w - a[i].w >= opt->min_seed_len<<1)
+                        int wj = (int) a[j].w;
+                        if (wi < wj * opt->drop_ratio && wj - wi >= opt->min_seed_len<<1)
                             break;
                     }
                 }
             }
-            if (k == chains.n)
+            if (k == (int) nch)
             {
-                kv_push(int, chains, i);
+                chains_v.push_back(i);
                 a[i].kept = large_ovlp? 2 : 3;
             }
         }
+        struct { size_t n; int *a; } chains = { chains_v.size(), chains_v.data() };
         for (i = 0; i < chains.n; ++i)
         {
             mem_chain_t *c = &a[chains.a[i]];
             if (c->first >= 0) a[c->first].kept = 1;
         }
-        free(chains.a);
         for (i = k = 0; i < n_chn; ++i) { // don't extend more than opt->max_chain_extend .kept=1/2 chains
             if (a[i].kept == 0 || a[i].kept == 3) continue;
             if (++k >= opt->max_chain_extend) break;
@@ -1207,6 +1221,7 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
     int64_t *sa_coord = (int64_t *) scratch.sa.reserve_elements(
         mech_mul(size_t(opt->max_occ), size_t(6000)), sizeof(int64_t));
     int64_t seedBufCount = 0;
+    int rid_hint = 0;
 
     for (int l=0; l<nseq; l++)
         kv_init(chain_ar[l]);
@@ -1224,8 +1239,11 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
         if (seq_[l].l_seq < opt->min_seed_len) continue;
         assert(matchArray[smem_ptr].rid == l);
 
-        kbtree_t(chn) *tree;
-        tree = kb_init(chn, KB_DEFAULT_SIZE + 8); // +8, due to addition of counters in chain
+        // per-thread tree, emptied for each read (state identical to kb_init)
+        static thread_local kbtree_t(chn) *tls_tree = NULL;
+        if (tls_tree == NULL) tls_tree = kb_init(chn, KB_DEFAULT_SIZE + 8); // +8, due to addition of counters in chain
+        else tls_tree = kb_reset(chn, tls_tree, KB_DEFAULT_SIZE + 8);
+        kbtree_t(chn) *tree = tls_tree;
         mem_chain_v *chain = &chain_ar[l];
         size = 0;
 
@@ -1291,7 +1309,7 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
                     fprintf(stderr, "rbeg: %ld, slen: %d, cnt: %d, n: %d, m: %d, num_smem: %ld\n",
                             s.rbeg, s.len, cnt-1, p->n, p->m, num_smem);
 
-                rid = bns_intv2rid(bns, s.rbeg, s.rbeg + s.len);
+                rid = bns_intv2rid_hint(bns, s.rbeg, s.rbeg + s.len, &rid_hint);
                 // bridging multiple reference sequences or the
                 // forward-reverse boundary; TODO: split the seed;
                 // don't discard it!!!
@@ -1344,13 +1362,40 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
         for (i = 0; i < chain->n; ++i)
             chain->a[i].frac_rep = (float)l_rep / seq_[l].l_seq;
 
-        kb_destroy(chn, tree);
-
     } // iterations over input reads
     tprof[MEM_SA_BLOCK][tid] += __rdtsc() - tim;
 
     // sa_coord is retained by this worker.
 }
+
+#ifdef BWAOPT_CHAIN_DUMP
+// Test-only (compile with -DBWAOPT_CHAIN_DUMP; output path in $BWAOPT_CHAIN_DUMP_FILE):
+// per read, the chains before and after mem_chain_flt.
+#include <mutex>
+#include <string>
+static void chain_dump(const char *tag, const bseq1_t *seq, const mem_chain_v *chn)
+{
+    // one line per read and phase: FNV-1a over every chain/seed field, in order
+    static std::mutex mu;
+    static FILE *fp = NULL;
+    uint64_t h = 1469598103934665603ULL;
+    auto mix = [&](uint64_t v) { for (int b = 0; b < 8; ++b) { h ^= (v >> (8*b)) & 0xff; h *= 1099511628211ULL; } };
+    for (size_t i = 0; i < chn->n; ++i) {
+        const mem_chain_t *c = &chn->a[i];
+        float fr = c->frac_rep; uint32_t fb; memcpy(&fb, &fr, 4);
+        mix((uint64_t) c->pos); mix(c->rid); mix(c->n); mix(c->w); mix(c->kept); mix((uint64_t)(int64_t) c->first);
+        mix(c->is_alt); mix(c->seqid); mix(fb);
+        for (int j = 0; j < c->n; ++j) {
+            mix((uint64_t) c->seeds[j].rbeg); mix(c->seeds[j].qbeg); mix(c->seeds[j].len); mix(c->seeds[j].score);
+        }
+    }
+    char buf[512];
+    snprintf(buf, sizeof buf, "%s %s %ld %016lx\n", seq->name, tag, (long) chn->n, (unsigned long) h);
+    std::lock_guard<std::mutex> g(mu);
+    if (!fp) fp = fopen(getenv("BWAOPT_CHAIN_DUMP_FILE"), "w");
+    fputs(buf, fp);
+}
+#endif
 
 int mem_kernel1_core(FMI_search *fmi,
                      const mem_opt_t *opt,
@@ -1466,7 +1511,13 @@ int mem_kernel1_core(FMI_search *fmi,
     for (int l=0; l<nseq; l++)
     {
         chn = &chain_ar[l];
+#ifdef BWAOPT_CHAIN_DUMP
+        chain_dump("PRE", &seq_[l], chn);
+#endif
         chn->n = mem_chain_flt(opt, chn->n, chn->a, tid);
+#ifdef BWAOPT_CHAIN_DUMP
+        chain_dump("POST", &seq_[l], chn);
+#endif
     }
     printf_(VER, "7. Done mem_chain_flt..\n");
     // tprof[MEM_ALN_M1][tid] += __rdtsc() - tim;
