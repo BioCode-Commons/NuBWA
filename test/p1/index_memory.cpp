@@ -1,4 +1,18 @@
+#include <sys/mman.h>
+#include <cerrno>
+static int advice_mode = 0, huge_calls = 0, nohuge_calls = 0;
+static int test_madvise(void *p, size_t n, int advice) {
+    if (advice == MADV_HUGEPAGE) ++huge_calls;
+    else if (advice == MADV_NOHUGEPAGE) ++nohuge_calls;
+    if (advice_mode == 1 || (advice_mode == 2 && advice == MADV_NOHUGEPAGE)) {
+        errno = EINVAL;
+        return -1;
+    }
+    return madvise(p, n, advice);
+}
+#define madvise test_madvise
 #include "index_memory.h"
+#undef madvise
 #include <sys/wait.h>
 #include <vector>
 #include <cstring>
@@ -34,6 +48,25 @@ int main(int argc, char **argv)
         }
         fclose(fp);
     }
+    // Advice unsupported: threshold zero must not activate the guard. Failed
+    // fallback advice must still allow all bytes to be read with ordinary pages.
+    for (int mode : {1, 2}) {
+        setenv("BWAOPT_THP", "1", 1);
+        advice_mode = mode; huge_calls = nohuge_calls = 0;
+        const size_t n = 8 * huge + 7;
+        FILE *fp = fopen(argv[1], "rb");
+        void *p = index_malloc(n);
+        index_read(fp, p, n, 1, 0);
+        if (ftello(fp) != (off_t)n || huge_calls < 1) return 9;
+        const unsigned char *data = (const unsigned char *)p;
+        for (size_t i = 0; i < n; ++i)
+            if (data[i] != (i * 17 + 66) % 251) return 10;
+        if (mode == 1 && nohuge_calls) return 11;
+        free(p); fclose(fp);
+    }
+    advice_mode = 0;
+    unsetenv("BWAOPT_THP");
+    if (index_thp_enabled()) return 12;
     pid_t child = fork();
     if (!child) {
         FILE *fp = fopen(argv[1], "rb");

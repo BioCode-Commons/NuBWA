@@ -17,7 +17,7 @@
 static inline bool index_thp_enabled()
 {
     const char *value = std::getenv("BWAOPT_THP");
-    return !value || std::strcmp(value, "0") != 0;
+    return value && std::strcmp(value, "1") == 0;
 }
 
 static inline void *index_malloc(size_t bytes)
@@ -29,9 +29,6 @@ static inline void *index_malloc(size_t bytes)
         fprintf(stderr, "Index allocation failed (%zu bytes)\n", bytes);
         exit(EXIT_FAILURE);
     }
-    const int advice = index_thp_enabled() ? MADV_HUGEPAGE : MADV_NOHUGEPAGE;
-    if (madvise(p, rounded ? rounded : huge, advice))
-        perror("Index THP advice");
     return p; // compatible with free() and _mm_free()
 }
 
@@ -40,6 +37,13 @@ static inline void *index_malloc(size_t bytes)
 static inline void index_read(FILE *file, void *dst, size_t bytes, int nthreads, uint64_t max_fault_ns = 5000000)
 {
     const size_t huge = 2UL << 20;
+    // Record advice success before first touch. Unsupported advice is optional;
+    // it must neither enable the fault guard nor fail an otherwise valid read.
+    const size_t rounded = ((bytes + huge - 1) / huge) * huge;
+    const bool thp_requested = index_thp_enabled();
+    const bool advised = !madvise(dst, rounded ? rounded : huge,
+                                  thp_requested ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
+    const bool guard = thp_requested && advised;
     int nt = std::max(1, std::min(nthreads, 8));
     off_t start = ftello(file);
     if (start < 0) { perror("Index ftello"); exit(EXIT_FAILURE); }
@@ -61,6 +65,10 @@ static inline void index_read(FILE *file, void *dst, size_t bytes, int nthreads,
                 suffix = page;
                 break;
             }
+            if (!guard) {
+                ((volatile char *)dst)[page] = 0;
+                continue;
+            }
             timespec before, after;
             clock_gettime(CLOCK_MONOTONIC, &before);
             ((volatile char *)dst)[page] = 0;
@@ -68,7 +76,7 @@ static inline void index_read(FILE *file, void *dst, size_t bytes, int nthreads,
             uint64_t elapsed = (after.tv_sec - before.tv_sec) * 1000000000ULL
                              + after.tv_nsec - before.tv_nsec;
             worst = std::max(worst, elapsed);
-            if (index_thp_enabled() && elapsed > max_fault_ns) {
+            if (elapsed > max_fault_ns) {
                 slow_fault.store(true, std::memory_order_relaxed);
                 suffix = std::min(end, page + huge);
                 break;
@@ -79,8 +87,6 @@ static inline void index_read(FILE *file, void *dst, size_t bytes, int nthreads,
             size_t advised = ((end - suffix + huge - 1) / huge) * huge;
             if (madvise((char *)dst + suffix, advised, MADV_NOHUGEPAGE)) {
                 perror("Index MADV_NOHUGEPAGE fallback");
-                failed = true;
-                return;
             }
             ordinary_bytes[t] = end - suffix;
         }
@@ -102,7 +108,7 @@ static inline void index_read(FILE *file, void *dst, size_t bytes, int nthreads,
         ordinary += ordinary_bytes[t];
         worst = std::max(worst, worst_fault[t]);
     }
-    if (!failed && ordinary && index_thp_enabled()) {
+    if (!failed && ordinary && guard) {
         size_t rounded = ((bytes + huge - 1) / huge) * huge;
         if (madvise(dst, rounded, MADV_HUGEPAGE))
             perror("Index MADV_HUGEPAGE restore");
