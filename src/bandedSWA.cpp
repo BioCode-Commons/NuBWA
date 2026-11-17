@@ -45,6 +45,7 @@ extern uint64_t prof[10][112];
 #define DUMMY1 99
 #define DUMMY2 100
 
+
 //-----------------------------------------------------------------------------------
 // constructor
 BandedPairWiseSW::BandedPairWiseSW(const int o_del, const int e_del, const int o_ins,
@@ -85,6 +86,15 @@ BandedPairWiseSW::BandedPairWiseSW(const int o_del, const int e_del, const int o
     H16_ = (int16_t *)_mm_malloc(MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(int16_t), 64);
     H16__ = (int16_t *)_mm_malloc(MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(int16_t), 64);
 
+#if __AVX512BW__
+    soa1_ = (uint8_t *)_mm_malloc(MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(int16_t), 64);
+    soa2_ = (uint8_t *)_mm_malloc(MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(int16_t), 64);
+    if (soa1_ == NULL || soa2_ == NULL) {
+        printf("BSW SoA memory not alloacted!!!\n"); exit(EXIT_FAILURE);
+    }
+#else
+    soa1_ = soa2_ = NULL;   // only the AVX-512 wrappers use them
+#endif
     if (F8_ == NULL || H8_ == NULL || H8__ == NULL) {
         printf("BSW8 Memory not alloacted!!!\n"); exit(EXIT_FAILURE);
     }       
@@ -97,6 +107,8 @@ BandedPairWiseSW::BandedPairWiseSW(const int o_del, const int e_del, const int o
 BandedPairWiseSW::~BandedPairWiseSW() {
     _mm_free(F8_); _mm_free(H8_); _mm_free(H8__);
     _mm_free(F16_);_mm_free(H16_); _mm_free(H16__);
+    if (soa1_) _mm_free(soa1_);
+    if (soa2_) _mm_free(soa2_);
 }
 
 int64_t BandedPairWiseSW::getTicks()
@@ -2005,8 +2017,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
 #if RDT
     st1 = ___rdtsc();
 #endif
-    uint8_t *seq1SoA = (uint8_t *)_mm_malloc(MAX_SEQ_LEN8 * SIMD_WIDTH8 * numThreads * sizeof(uint8_t), 64);
-    uint8_t *seq2SoA = (uint8_t *)_mm_malloc(MAX_SEQ_LEN8 * SIMD_WIDTH8 * numThreads * sizeof(uint8_t), 64);
+    uint8_t *seq1SoA = soa1_;   // per-object buffers (stock: _mm_malloc per call)
+    uint8_t *seq2SoA = soa2_;
     
     int32_t ii;
     int32_t roundNumPairs = ((numPairs + SIMD_WIDTH8 - 1)/SIMD_WIDTH8 ) * SIMD_WIDTH8;
@@ -2015,6 +2027,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
         pairArray[ii].id = ii;
         pairArray[ii].len1 = 0;
         pairArray[ii].len2 = pairArray[numPairs - 1].len2;
+        if (zero_padding_h0) pairArray[ii].h0 = 0;
     }
 
 #if RDT
@@ -2109,11 +2122,10 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
                 h0[j] = sp.h0;
                 seq1 = seqBufRef + (int64_t)sp.idr;
 
+                // (the stock loop also zeroed H2 here; every such H2 entry is
+                // overwritten below before the kernel runs)
                 for(k = 0; k < sp.len1; k++)
-                {
                     mySeq1SoA[k * SIMD_WIDTH8 + j] = (seq1[k] == AMBIG?0xFF:seq1[k]);
-                    H2[k * SIMD_WIDTH8 + j] = 0;
-                }
                 qlen[j] = sp.len2 * max;
                 if(maxLen1 < sp.len1) maxLen1 = sp.len1;
             }
@@ -2122,11 +2134,11 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
             {
                 SeqPair sp = pairArray[i + j];
                 for(k = sp.len1; k <= maxLen1; k++)
-                {
                     mySeq1SoA[k * SIMD_WIDTH8 + j] = DUMMY1;
-                    H2[k * SIMD_WIDTH8 + j] = DUMMY1;
-                }
             }
+            // H2 rows 0 .. maxLen1-1 are written below; row maxLen1 keeps the
+            // DUMMY1 of the stock padding loop.
+            _mm512_store_si512((__m512i *)(H2 + maxLen1 * SIMD_WIDTH8), _mm512_set1_epi8(DUMMY1));
 //--------------------
             __m512i h0_512 = _mm512_load_si512((__m512i*) h0);
             _mm512_store_si512((__m512i *) H2, h0_512);
@@ -2149,10 +2161,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
                 SeqPair sp = pairArray[i + j];
                 seq2 = seqBufQer + (int64_t)sp.idq;
                 for(k = 0; k < sp.len2; k++)
-                {
                     mySeq2SoA[k * SIMD_WIDTH8 + j] = (seq2[k]==AMBIG?0xFF:seq2[k]);
-                    H1[k * SIMD_WIDTH8 + j] = 0;                    
-                }
                 if(maxLen2 < sp.len2) maxLen2 = sp.len2;
             }
             
@@ -2160,11 +2169,11 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
             {
                 SeqPair sp = pairArray[i + j];
                 for(k = sp.len2; k <= maxLen2; k++)
-                {
                     mySeq2SoA[k * SIMD_WIDTH8 + j] = DUMMY2;
-                    H1[k * SIMD_WIDTH8 + j] = 0;
-                }
             }
+            // H1 rows 0, 1 and 2 .. maxLen2-1 are written below; row maxLen2
+            // keeps the 0 of the stock loops (unless it is row 0 or 1).
+            _mm512_store_si512((__m512i *)(H1 + maxLen2 * SIMD_WIDTH8), _mm512_setzero_si512());
 //------------------------
             _mm512_store_si512((__m512i *) H1, h0_512);
             __mmask64 mask512 = _mm512_cmpgt_epi8_mask(h0_512, oe_ins512);
@@ -2254,10 +2263,109 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
 #endif
     
     // free mem
-    _mm_free(seq1SoA);
-    _mm_free(seq2SoA);
+    // (seq1SoA / seq2SoA belong to the object)
 
     return;
+}
+
+// 8-bit version of bsw16_cols / bsw16_row (smithWaterman512_8): same
+// transformations, int8 lanes.
+struct Bsw8Row {
+    __m512i s10, head, tail, qlen, i1;
+    __m512i match, mis, ambp;               // fast modes: +match, -mismatch, -ambig
+    __m512i match_s, mismatch_s, ambig_s;   // generic mode: signed scores
+    __m512i oe_ins, e_ins, oe_del, e_del;
+    __mmask64 ramb, mex0;
+    // carried state
+    __m512i jv, e11, h10m, maxRS1, y1, gscore, max_ie;
+    __mmask64 lehead, incur;
+};
+
+template <int SUB, bool GS, bool SAMEOE>
+static inline __attribute__((always_inline))
+void bsw8_cols(Bsw8Row &r, int8_t *H_h, int8_t *F, const uint8_t *seq2SoA, int jb, int je)
+{
+    const __m512i one = _mm512_set1_epi8(1);
+    const __m512i zero = _mm512_setzero_si512();
+    __m512i jv = r.jv, e11 = r.e11, h10m = r.h10m, maxRS1 = r.maxRS1, y1 = r.y1;
+    __m512i gscore = r.gscore, max_ie = r.max_ie;
+    __mmask64 lehead = r.lehead, incur = r.incur;
+    for (int j = jb; j < je; j++)
+    {
+        __m512i h00 = _mm512_load_si512((__m512i *)(H_h + j * SIMD_WIDTH8));
+        __m512i f11 = _mm512_load_si512((__m512i *)(F + j * SIMD_WIDTH8));
+        __m512i s2  = _mm512_load_si512((__m512i *)(seq2SoA + j * SIMD_WIDTH8));
+        __m512i j1  = _mm512_add_epi8(jv, one);
+        __mmask64 lehn   = _mm512_cmple_epi8_mask(r.head, j1);
+        __mmask64 innext = _mm512_mask_cmple_epi8_mask(lehn, j1, r.tail);
+        __mmask64 inb    = _mm512_mask_cmple_epi8_mask(lehead, j1, r.tail);
+        __mmask64 nz     = _mm512_test_epi8_mask(h00, h00);
+        __m512i m11, e_new, f21;
+        if (SUB == 2) {
+            __mmask64 c = _mm512_cmpeq_epi8_mask(r.s10, s2);
+            __m512i sbt = _mm512_mask_blend_epi8(c, r.mismatch_s, r.match_s);
+            c = _mm512_movepi8_mask(_mm512_max_epu8(r.s10, s2));
+            sbt = _mm512_mask_blend_epi8(c, sbt, r.ambig_s);
+            m11 = _mm512_maskz_add_epi8(nz, h00, sbt);
+            __m512i t = _mm512_max_epi8(m11, e11);
+            __m512i h11 = _mm512_maskz_max_epi8(innext, t, f11);
+            __m512i val = _mm512_max_epi8(_mm512_sub_epi8(m11, r.oe_ins), zero);
+            e_new = _mm512_max_epi8(val, _mm512_sub_epi8(e11, r.e_ins));
+            val = _mm512_max_epi8(_mm512_sub_epi8(m11, r.oe_del), zero);
+            f21 = _mm512_maskz_max_epi8(incur, val, _mm512_sub_epi8(f11, r.e_del));
+            m11 = h11;  // reuse the name below
+        } else {
+            __m512i a = _mm512_maskz_subs_epu8(nz, h00, r.mis);
+            __mmask64 eqm = nz;
+            if (SUB == 1) {
+                __mmask64 amb = r.ramb | _mm512_movepi8_mask(s2);
+                a = _mm512_mask_subs_epu8(a, nz & amb, h00, r.ambp);
+                eqm = nz & ~amb;
+            }
+            __mmask64 eq = _mm512_mask_cmpeq_epi8_mask(eqm, r.s10, s2);
+            __m512i mc = _mm512_mask_add_epi8(a, eq, h00, r.match);
+            __m512i t = _mm512_max_epi8(mc, e11);
+            m11 = _mm512_maskz_max_epi8(innext, t, f11);   // h11, zeroed outside in(j+1)
+            __m512i mo = _mm512_subs_epu8(mc, r.oe_ins);
+            e_new = _mm512_max_epu8(mo, _mm512_subs_epu8(e11, r.e_ins));
+            if (!SAMEOE) mo = _mm512_subs_epu8(mc, r.oe_del);
+            f21 = _mm512_maskz_max_epu8(incur, mo, _mm512_subs_epu8(f11, r.e_del));
+        }
+        __m512i h11 = m11;
+        e11 = e_new;
+        _mm512_store_si512((__m512i *)(F + j * SIMD_WIDTH8), f21);
+        _mm512_store_si512((__m512i *)(H_h + j * SIMD_WIDTH8), h10m);
+        // maxRS1 only through a masked max (short dependency chain); the
+        // compare that moves y1 uses the previous maxRS1.
+        __mmask64 upd = _mm512_mask_cmpge_epi8_mask(inb, h11, maxRS1);
+        y1 = _mm512_mask_mov_epi8(y1, upd, j1);
+        maxRS1 = _mm512_mask_max_epi8(maxRS1, inb, maxRS1, h11);
+        if (GS) {
+            __mmask64 g = _mm512_mask_cmpeq_epi8_mask(r.mex0, j1, r.qlen);
+            g = _mm512_mask_cmple_epi8_mask(g, j1, r.tail);
+            __mmask64 gt = _mm512_mask_cmpgt_epi8_mask(g, gscore, h11);
+            max_ie = _mm512_mask_mov_epi8(max_ie, g & ~gt, r.i1);
+            gscore = _mm512_mask_max_epi8(gscore, g, gscore, h11);
+        }
+        h10m = h11; lehead = lehn; incur = innext; jv = j1;
+    }
+    r.jv = jv; r.e11 = e11; r.h10m = h10m; r.maxRS1 = maxRS1; r.y1 = y1;
+    r.gscore = gscore; r.max_ie = max_ie; r.lehead = lehead; r.incur = incur;
+}
+
+template <int SUB, bool SAMEOE>
+static inline __attribute__((always_inline))
+void bsw8_row(Bsw8Row &r, int8_t *H_h, int8_t *F, const uint8_t *seq2SoA, int beg, int jg, int end)
+{
+    bsw8_cols<SUB, false, SAMEOE>(r, H_h, F, seq2SoA, beg, jg);
+    bsw8_cols<SUB, true, SAMEOE>(r, H_h, F, seq2SoA, jg, end);
+}
+
+// Lanes with F|H != 0 in one column (8-bit).
+static inline __attribute__((always_inline)) __mmask64 bsw8_nz(const int8_t *f, const int8_t *h)
+{
+    __m512i x = _mm512_or_si512(_mm512_load_si512((__m512i *)f), _mm512_load_si512((__m512i *)h));
+    return _mm512_test_epi8_mask(x, x);
 }
 
 void BandedPairWiseSW::smithWaterman512_8(uint8_t seq1SoA[],
@@ -2337,6 +2445,58 @@ void BandedPairWiseSW::smithWaterman512_8(uint8_t seq1SoA[],
     __m512i maxScore512 = hval;
     for(j = 0; j < ncol; j++)
         _mm512_store_si512((__m512i *)(F + j * SIMD_WIDTH8), zero512);
+
+    // Constants of the column loop (bsw8_cols).
+    Bsw8Row r;
+    r.qlen = qlen512;
+    r.match = _mm512_set1_epi8(this->w_match);
+    r.mis = _mm512_set1_epi8(-this->w_mismatch);
+    r.ambp = _mm512_set1_epi8(-this->w_ambig);
+    r.match_s = match512; r.mismatch_s = mismatch512; r.ambig_s = w_ambig_512;
+    r.oe_ins = oe_ins512; r.e_ins = e_ins512; r.oe_del = oe_del512; r.e_del = e_del512;
+    // The fast modes (unsigned saturating arithmetic, see bsw8_cols) equal the stock
+    // signed wrapping arithmetic only if no stock intermediate wraps.  The
+    // parameters must be non-negative and fit the lane type, and:
+    //  - m11 - (o+e) >= -128: m11 >= 1 - mismatch (or 1 - ambig) when h00 > 0;
+    //  - per lane, no value exceeds 127: every H/E/F value is at most the
+    //    largest boundary value that enters the arithmetic (H_h rows 0..ncol,
+    //    H_v rows 0..nrow-1; H_v[nrow] is only stored) plus match times the
+    //    number of matches on a path, at most min(len1, len2) (padding bases
+    //    and N never count as matches).  The boundary rows are taken from
+    //    memory, so a stock wrap during their initialisation is accounted for.
+    // Otherwise the group runs in generic mode, which is the stock arithmetic.
+    bool generic = !(this->w_match >= 0 && this->w_mismatch <= 0 && this->w_ambig <= 0 &&
+                     this->e_ins >= 0 && this->o_ins + this->e_ins >= 0 &&
+                     this->e_del >= 0 && this->o_del + this->e_del >= 0 &&
+                     this->w_match <= 127 && -this->w_mismatch <= 127 && -this->w_ambig <= 127 &&
+                     this->o_ins + this->e_ins <= 127 && this->o_del + this->e_del <= 127 &&
+                     this->e_ins <= 127 && this->e_del <= 127 &&
+                     1 - (-this->w_mismatch) - (this->o_ins + this->e_ins) >= -128 &&
+                     1 - (-this->w_mismatch) - (this->o_del + this->e_del) >= -128 &&
+                     1 - (-this->w_ambig) - (this->o_ins + this->e_ins) >= -128 &&
+                     1 - (-this->w_ambig) - (this->o_del + this->e_del) >= -128);
+    if (!generic)
+    {
+        __m512i m0 = zero512;
+        for (int rr = 0; rr <= ncol; rr++)
+            m0 = _mm512_max_epi8(m0, _mm512_load_si512((__m512i *)(H_h + rr * SIMD_WIDTH8)));
+        for (int rr = 0; rr < nrow; rr++)
+            m0 = _mm512_max_epi8(m0, _mm512_load_si512((__m512i *)(H_v + rr * SIMD_WIDTH8)));
+        int8_t m0a[SIMD_WIDTH8] __attribute__((aligned(64)));
+        _mm512_store_si512((__m512i *) m0a, m0);
+        for (int l = 0; l < SIMD_WIDTH8 && !generic; l++) {
+            int ml = p[l].len1 < p[l].len2 ? p[l].len1 : p[l].len2;
+            if (m0a[l] < 0 || (int64_t)m0a[l] + (int64_t)this->w_match * ml > 127) generic = true;
+        }
+    }
+    const bool sameoe = this->o_ins + this->e_ins == this->o_del + this->e_del;
+    bool qamb = false;  // any ambiguous query base in this group
+    {
+        __m512i acc = zero512;
+        for(j = 0; j < ncol; j++)
+            acc = _mm512_or_si512(acc, _mm512_load_si512((__m512i *)(seq2SoA + j * SIMD_WIDTH8)));
+        qamb = _mm512_movepi8_mask(acc) != 0;
+    }
     
     __m512i x512       = zero512;
     __m512i y512       = zero512;
@@ -2396,23 +2556,20 @@ void BandedPairWiseSW::smithWaterman512_8(uint8_t seq1SoA[],
         __mmask64 cmpt = _mm512_cmpeq_epi8_mask(tail512, ptail512);
         cmph &= cmpt;
         
-        for (int l=beg; l<end && cmph != dmask; l++)
+        // Same stores as the stock loop (see smithWaterman512_16).
+        if (cmph != dmask)
         {
-            __m512i h512 = _mm512_load_si512((__m512i *)(H_h + l * SIMD_WIDTH8));
-            __m512i f512 = _mm512_load_si512((__m512i *)(F + l * SIMD_WIDTH8));
-
-            __m512i pj512 = _mm512_set1_epi8(l);
-            __m512i j512 = _mm512_set1_epi8(l+1);
-            __mmask64 cmp1 = _mm512_cmpgt_epi8_mask(head512, pj512);
-            if (cmp1 == 0x00) break;
-            //__mmask64 cmp2 = _mm512_cmpgt_epi8_mask(pj512, tail512);
-            __mmask64 cmp2 = _mm512_cmpgt_epi8_mask(j512, tail512);
-            cmp1 = cmp1 | cmp2;
-            h512 = _mm512_mask_blend_epi8(cmp1, h512, zero512);
-            f512 = _mm512_mask_blend_epi8(cmp1, f512, zero512);
-
-            _mm512_store_si512((__m512i *)(F + l * SIMD_WIDTH8), f512);
-            _mm512_store_si512((__m512i *)(H_h + l * SIMD_WIDTH8), h512);
+            __m512i lv = _mm512_set1_epi8(beg);
+            for (int l = beg; l < end; l++)
+            {
+                __mmask64 le = _mm512_cmple_epi8_mask(head512, lv);
+                if (le == dmask) break;
+                __m512i l1 = _mm512_add_epi8(lv, one512);
+                __mmask64 clr = _knot_mask64(_mm512_mask_cmple_epi8_mask(le, l1, tail512));
+                _mm512_mask_storeu_epi8(F + l * SIMD_WIDTH8, clr, zero512);
+                _mm512_mask_storeu_epi8(H_h + l * SIMD_WIDTH8, clr, zero512);
+                lv = l1;
+            }
         }
 
 #if RDT
@@ -2436,75 +2593,32 @@ void BandedPairWiseSW::smithWaterman512_8(uint8_t seq1SoA[],
         tim1 = __rdtsc();
 #endif
         
-        j512 = _mm512_set1_epi8(beg);
-        for(j = beg; j < end; j++)
         {
-            __m512i f11, f21, f31, f41, f51, jj512, s2;
-            h00 = _mm512_load_si512((__m512i *)(H_h + j * SIMD_WIDTH8));
-            f11 = _mm512_load_si512((__m512i *)(F + j * SIMD_WIDTH8));
-
-            s2 = _mm512_load_si512((__m512i *)(seq2SoA + (j) * SIMD_WIDTH8));
-            
-            __m512i pj512 = j512;
-            j512 = _mm512_add_epi8(j512, one512);
-            
-            MAIN_CODE8(s10, s2, h00, h11, e11, f11, f21, zero512,
-                       maxScore512, e_ins512, oe_ins512,
-                       e_del512, oe_del512,
-                       y1_512, maxRS1); //i+1
-
-            // Masked writing
-            __mmask64 cmp2 = _mm512_cmpgt_epi8_mask(head512, pj512);
-            __mmask64 cmp1 = _mm512_cmpgt_epi8_mask(pj512, tail512);
-            cmp1 = cmp1 | cmp2;
-            h10 = _mm512_mask_blend_epi8(cmp1, h10, zero512);
-            f21 = _mm512_mask_blend_epi8(cmp1, f21, zero512);
-            
-            /* Part of main code MAIN_CODE */
-            __m512i bmaxRS = maxRS1, blend512;                                      
-            maxRS1 =_mm512_max_epi8(maxRS1, h11);                           
-            __mmask64 cmpA = _mm512_cmpgt_epi8_mask(maxRS1, bmaxRS);                    
-            __mmask64 cmpB =_mm512_cmpeq_epi8_mask(maxRS1, h11);                    
-            cmpA = cmpA | cmpB;
-            cmp1 = _mm512_cmpgt_epi8_mask(j512, tail512);
-            cmp1 = cmp1 | cmp2;
-            blend512 = _mm512_mask_blend_epi8(cmpA, y1_512, j512);
-            y1_512 = _mm512_mask_blend_epi8(cmp1, blend512, y1_512);
-            maxRS1 = _mm512_mask_blend_epi8(cmp1, maxRS1, bmaxRS);                      
-
-            _mm512_store_si512((__m512i *)(F + j * SIMD_WIDTH8), f21);
-            _mm512_store_si512((__m512i *)(H_h + j * SIMD_WIDTH8), h10);
-
-            h10 = h11;
-                        
-            /* gscore calculations */
-            if (j >= minq)
-            {
-                __mmask64 cmp = _mm512_cmpeq_epi8_mask(j512, qlen512);
-                __m512i max_gh = _mm512_max_epi8(gscore, h11);
-                __mmask64 cmp_gh = _mm512_cmpgt_epi8_mask(gscore, h11);
-                __m512i tmp512_1 = _mm512_mask_blend_epi8(cmp_gh, i1_512, max_ie512);
-
-                tmp512_1 = _mm512_mask_blend_epi8(cmp, max_ie512, tmp512_1);
-                __mmask64 mex0 = _mm512_movepi8_mask(exit0);
-                tmp512_1 = _mm512_mask_blend_epi8(mex0, max_ie512, tmp512_1);
-                
-                max_gh = _mm512_mask_blend_epi8(mex0, gscore, max_gh);
-                max_gh = _mm512_mask_blend_epi8(cmp, gscore, max_gh);               
-
-                cmp = _mm512_cmpgt_epi8_mask(j512, tail512); 
-                max_gh = _mm512_mask_blend_epi8(cmp, max_gh, gscore);
-                max_ie512 = _mm512_mask_blend_epi8(cmp, tmp512_1, max_ie512);
-                gscore = max_gh;
+            // Column loop: see bsw16_cols / bsw8_cols.
+            r.s10 = s10; r.head = head512; r.tail = tail512; r.i1 = i1_512;
+            r.ramb = _mm512_movepi8_mask(s10);
+            r.mex0 = _mm512_movepi8_mask(exit0);
+            r.jv = _mm512_set1_epi8(beg);
+            r.lehead = _mm512_cmple_epi8_mask(head512, r.jv);
+            r.incur = _mm512_mask_cmple_epi8_mask(r.lehead, r.jv, tail512);
+            r.h10m = _mm512_maskz_mov_epi8(r.incur, h10);
+            r.e11 = zero512; r.maxRS1 = maxRS1; r.y1 = y1_512;
+            r.gscore = gscore; r.max_ie = max_ie512;
+            int jg = minq < beg ? beg : (minq > end ? end : minq);
+            if (generic)
+                bsw8_row<2, false>(r, H_h, F, seq2SoA, beg, jg, end);
+            else if (qamb || r.ramb) {
+                if (sameoe) bsw8_row<1, true>(r, H_h, F, seq2SoA, beg, jg, end);
+                else bsw8_row<1, false>(r, H_h, F, seq2SoA, beg, jg, end);
+            } else {
+                if (sameoe) bsw8_row<0, true>(r, H_h, F, seq2SoA, beg, jg, end);
+                else bsw8_row<0, false>(r, H_h, F, seq2SoA, beg, jg, end);
             }
+            maxRS1 = r.maxRS1; y1_512 = r.y1; gscore = r.gscore; max_ie512 = r.max_ie;
+            j = beg < end ? end : beg;
+            _mm512_store_si512((__m512i *)(H_h + j * SIMD_WIDTH8), r.h10m);
+            _mm512_store_si512((__m512i *)(F + j * SIMD_WIDTH8), zero512);
         }
-        __mmask64 cmp2 = _mm512_cmpgt_epi8_mask(head512, j512);
-        __mmask64 cmp1 = _mm512_cmpgt_epi8_mask(j512, tail512);
-        cmp1 = cmp1 | cmp2;
-        h10 = _mm512_mask_blend_epi8(cmp1, h10, zero512);
-        
-        _mm512_store_si512((__m512i *)(H_h + j * SIMD_WIDTH8), h10);
-        _mm512_store_si512((__m512i *)(F + j * SIMD_WIDTH8), zero512);
                         
         /* exit due to zero score by a row */
         __mmask64 cval = dmask;
@@ -2569,53 +2683,37 @@ void BandedPairWiseSW::smithWaterman512_8(uint8_t seq1SoA[],
         tim1 = __rdtsc();
 #endif
         /* Setting of head and tail for each pair */
-        __m512i tail512_ = _mm512_sub_epi8(tail512, one512);
-        //__m512i tail512_ = _mm512_sub_epi8(tail512, zero512);
-        __m512i exit1 = _mm512_xor_si512(exit0, ff512);
-        __mmask64 tmpb = dmask;
-        __m512i l512 = _mm512_set1_epi8(beg);
-        
-        for (l = beg; l < end; l++)
+        // Per-lane zero runs from beg / from end, as in smithWaterman512_16
+        // (here over the row's own beg/end, like the stock 8-bit kernel).
+        __mmask64 live = _mm512_movepi8_mask(exit0);
         {
-            __m512i f512 = _mm512_load_si512((__m512i *)(F + l * SIMD_WIDTH8));
-            __m512i h512 = _mm512_load_si512((__m512i *)(H_h + l * SIMD_WIDTH8));   
-            __m512i tmp_ = _mm512_or_si512(f512, h512);
-            tmp_ = _mm512_or_si512(tmp_, exit1);            
-            __mmask64 tmp = _mm512_cmpeq_epi8_mask(tmp_, zero512);
-            if (tmp == 0x00) {
-                break;
+            __m512i fn = _mm512_set1_epi8(end);
+            __m512i lv = _mm512_set1_epi8(beg);
+            __mmask64 need = live;
+            for (l = beg; l < end && need; l++)
+            {
+                __mmask64 n0 = bsw8_nz(F + l * SIMD_WIDTH8, H_h + l * SIMD_WIDTH8);
+                fn = _mm512_mask_min_epi8(fn, n0, fn, lv);
+                need &= ~n0;
+                lv = _mm512_add_epi8(lv, one512);
             }
-            
-            tmp = tmp & tmpb;
-            l512 = _mm512_add_epi8(l512, one512);
-            // NEW
-            head512 = _mm512_mask_blend_epi8(tmp, head512, l512);
-
-            tmpb = tmp;         
+            __mmask64 m = _mm512_mask_cmpgt_epi8_mask(live, fn, _mm512_set1_epi8(beg));
+            head512 = _mm512_mask_mov_epi8(head512, m, fn);
         }
-        
         __m512i  index512 = tail512;
-        tmpb = dmask;
-        l512 = _mm512_set1_epi8(end);
-        
-        for (l = end; l >= beg; l--)
         {
-            __m512i f512 = _mm512_load_si512((__m512i *)(F + l * SIMD_WIDTH8));
-            __m512i h512 = _mm512_load_si512((__m512i *)(H_h + l * SIMD_WIDTH8));           
-            __m512i tmp_ = _mm512_or_si512(f512, h512);
-            tmp_ = _mm512_or_si512(tmp_, exit1);
-            __mmask64 tmp = _mm512_cmpeq_epi8_mask(tmp_, zero512);          
-            if (tmp == 0x00)  {
-                break;
+            __m512i ln = _mm512_set1_epi8(beg - 1);
+            __m512i lv = _mm512_set1_epi8(end);
+            __mmask64 need = live;
+            for (l = end; l >= beg && need; l--)
+            {
+                __mmask64 n0 = bsw8_nz(F + l * SIMD_WIDTH8, H_h + l * SIMD_WIDTH8);
+                ln = _mm512_mask_max_epi8(ln, n0, ln, lv);
+                need &= ~n0;
+                lv = _mm512_sub_epi8(lv, one512);
             }
-
-            tmp = tmp & tmpb;
-            l512 = _mm512_sub_epi8(l512, one512);
-            // NEW
-            index512 = _mm512_mask_blend_epi8(tmp, index512, l512);
-
-            //l512 = _mm512_sub_epi8(l512, one512);
-            tmpb = tmp;
+            __mmask64 m = _mm512_mask_cmplt_epi8_mask(live, ln, _mm512_set1_epi8(end));
+            index512 = _mm512_mask_mov_epi8(index512, m, ln);
         }
         index512 = _mm512_add_epi8(index512, two512);
         tail512 = _mm512_min_epi8(index512, qlen512);
@@ -2699,8 +2797,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
     st1 = ___rdtsc();
 #endif
     
-    uint16_t *seq1SoA = (uint16_t *)_mm_malloc(MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
-    uint16_t *seq2SoA = (uint16_t *)_mm_malloc(MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
+    uint16_t *seq1SoA = (uint16_t *) soa1_;   // per-object buffers (stock: _mm_malloc per call)
+    uint16_t *seq2SoA = (uint16_t *) soa2_;
 
     if (seq1SoA == NULL || seq2SoA == NULL) {
         fprintf(stderr, "Error! Mem not allocated!!!\n");
@@ -2714,6 +2812,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
         pairArray[ii].id = ii;
         pairArray[ii].len1 = 0;
         pairArray[ii].len2 = 0;
+        if (zero_padding_h0) pairArray[ii].h0 = 0;
     }
 
 #if RDT
@@ -2805,11 +2904,10 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
 
                 seq1 = seqBufRef + (int64_t)sp.idr;
 
+                // (the stock loop also zeroed H2 here; every such H2 entry is
+                // overwritten below before the kernel runs)
                 for(k = 0; k < sp.len1; k++)
-                {
                     mySeq1SoA[k * SIMD_WIDTH16 + j] = (seq1[k] == AMBIG ? dmask4:seq1[k]);
-                    H2[k * SIMD_WIDTH16 + j] = 0;
-                }
                 
                 qlen[j] = sp.len2 * max;
                 if(maxLen1 < sp.len1) maxLen1 = sp.len1;
@@ -2819,11 +2917,11 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
             {
                 SeqPair sp = pairArray[i + j];
                 for(k = sp.len1; k <= maxLen1; k++)
-                {
                     mySeq1SoA[k * SIMD_WIDTH16 + j] = DUMMY1;
-                    H2[k * SIMD_WIDTH16 + j] = DUMMY1;
-                }
             }
+            // H2 rows 0 .. maxLen1-1 are written below; row maxLen1 keeps the
+            // DUMMY1 of the stock padding loop.
+            _mm512_store_si512((__m512i *)(H2 + maxLen1 * SIMD_WIDTH16), _mm512_set1_epi16(DUMMY1));
 //--------------------
             __m512i h0_512 = _mm512_load_si512((__m512i*) h0);
             _mm512_store_si512((__m512i *) H2, h0_512);
@@ -2847,10 +2945,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
                 SeqPair sp = pairArray[i + j];
                 seq2 = seqBufQer + (int64_t)sp.idq;
                 for(k = 0; k < sp.len2; k++)
-                {
                     mySeq2SoA[k * SIMD_WIDTH16 + j] = (seq2[k]==AMBIG?dmask4:seq2[k]);
-                    H1[k * SIMD_WIDTH16 + j] = 0;                   
-                }
                 if(maxLen2 < sp.len2) maxLen2 = sp.len2;
             }
             
@@ -2858,11 +2953,11 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
             {
                 SeqPair sp = pairArray[i + j];
                 for(k = sp.len2; k <= maxLen2; k++)
-                {
                     mySeq2SoA[k * SIMD_WIDTH16 + j] = DUMMY2;
-                    H1[k * SIMD_WIDTH16 + j] = 0;
-                }
             }
+            // H1 rows 0, 1 and 2 .. maxLen2-1 are written below; row maxLen2
+            // keeps the 0 of the stock loops (unless it is row 0 or 1).
+            _mm512_store_si512((__m512i *)(H1 + maxLen2 * SIMD_WIDTH16), _mm512_setzero_si512());
 //------------------------
             _mm512_store_si512((__m512i *) H1, h0_512);
             __mmask32 mask512 = _mm512_cmpgt_epi16_mask(h0_512, oe_ins512);
@@ -2953,10 +3048,156 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
 #endif
     
     // free mem
-    _mm_free(seq1SoA);
-    _mm_free(seq2SoA);
+    // (seq1SoA / seq2SoA belong to the object)
     
     return;
+}
+
+// ---------------------------------------------------------------------------
+// Column loop of smithWaterman512_16 (one DP row), restructured for fewer
+// vector operations per cell.  It computes exactly the values of the stock
+// loop and performs the same stores (H_h[j], F[j] for j in [jb, je)):
+//  - band masks: in(j) = head <= j <= tail is what the stock code tests when
+//    it zeroes h10/f21 before storing; the row-maximum update uses
+//    (head <= j) & (j+1 <= tail).  in(j+1) and head <= j+1 are carried to the
+//    next column instead of being recomputed.
+//  - h11 is zeroed outside in(j+1) when computed; that is the value the stock
+//    loop stores one column later.  Where the row maximum or gscore use h11,
+//    in(j+1) holds, so the zeroed copy is equal there.
+//  - m11 = h00 ? h00 + sbt : 0 is replaced by max(m11, 0): h11 = max(m11, e, f)
+//    and max(m11 - oe, 0) do not change because e, f >= 0.  With
+//    m11 >= 0 and e, f >= 0, max(m11 - oe, 0, e - e_ext) is computed with
+//    unsigned saturating subtractions (fast modes only, see below).
+//  - SUB 0: no ambiguous base in the row nor in the columns of this group;
+//    SUB 1: ambiguous bases possible; SUB 2: generic scoring parameters, stock
+//    arithmetic.  SUB 0/1 need match >= 0, mismatch <= 0, ambig <= 0 and
+//    non-negative gap penalties (checked by the caller).
+//  - GS: the gscore/max_ie update, which the stock loop runs for j >= minq.
+// ---------------------------------------------------------------------------
+#ifdef BSW_STATS
+#include <mutex>
+// Opt-in (compile with -DBSW_STATS) work counters of smithWaterman512_16, for
+// test/bsw/bsw_test stats: see BSW16_STAT_* below.
+// Counted per thread; a thread's counts are added to bsw16_stat when it exits
+// or calls bsw16_stat_flush().
+uint64_t bsw16_stat[16];
+static std::mutex bsw16_stat_mu;
+struct Bsw16StatTL {
+    uint64_t cnt[16] = {0};
+    void flush() {
+        std::lock_guard<std::mutex> g(bsw16_stat_mu);
+        for (int k = 0; k < 16; k++) { bsw16_stat[k] += cnt[k]; cnt[k] = 0; }
+    }
+    ~Bsw16StatTL() { flush(); }
+};
+static thread_local Bsw16StatTL bsw16_tl;
+void bsw16_stat_flush() { bsw16_tl.flush(); }
+enum { BSW16_STAT_GROUPS, BSW16_STAT_ROWS, BSW16_STAT_ROWS_DEAD, BSW16_STAT_COLS,
+       BSW16_STAT_COLS_DEAD, BSW16_STAT_TRIM, BSW16_STAT_NARROW, BSW16_STAT_HEADTAIL,
+       BSW16_STAT_LANE_LIVE, BSW16_STAT_ROWS_MAX };
+#define BSW16_STAT(k, v) (bsw16_tl.cnt[k] += (v))
+#else
+#define BSW16_STAT(k, v) ((void)0)
+#endif
+
+struct Bsw16Row {
+    __m512i s10, head, tail, qlen, i1;
+    __m512i match, mis, ambp;               // fast modes: +match, -mismatch, -ambig
+    __m512i match_s, mismatch_s, ambig_s;   // generic mode: signed scores
+    __m512i oe_ins, e_ins, oe_del, e_del;
+    __mmask32 ramb, mex0;
+    // carried state
+    __m512i jv, e11, h10m, maxRS1, y1, gscore, max_ie;
+    __mmask32 lehead, incur;
+};
+
+template <int SUB, bool GS, bool SAMEOE>
+static inline __attribute__((always_inline))
+void bsw16_cols(Bsw16Row &r, int16_t *H_h, int16_t *F, const uint16_t *seq2SoA, int jb, int je)
+{
+    const __m512i one = _mm512_set1_epi16(1);
+    const __m512i zero = _mm512_setzero_si512();
+    __m512i jv = r.jv, e11 = r.e11, h10m = r.h10m, maxRS1 = r.maxRS1, y1 = r.y1;
+    __m512i gscore = r.gscore, max_ie = r.max_ie;
+    __mmask32 lehead = r.lehead, incur = r.incur;
+    for (int j = jb; j < je; j++)
+    {
+        __m512i h00 = _mm512_load_si512((__m512i *)(H_h + j * SIMD_WIDTH16));
+        __m512i f11 = _mm512_load_si512((__m512i *)(F + j * SIMD_WIDTH16));
+        __m512i s2  = _mm512_load_si512((__m512i *)(seq2SoA + j * SIMD_WIDTH16));
+        __m512i j1  = _mm512_add_epi16(jv, one);
+        __mmask32 lehn   = _mm512_cmple_epi16_mask(r.head, j1);
+        __mmask32 innext = _mm512_mask_cmple_epi16_mask(lehn, j1, r.tail);
+        __mmask32 inb    = _mm512_mask_cmple_epi16_mask(lehead, j1, r.tail);
+        __mmask32 nz     = _mm512_test_epi16_mask(h00, h00);
+        __m512i m11, e_new, f21;
+        if (SUB == 2) {
+            __mmask32 c = _mm512_cmpeq_epi16_mask(r.s10, s2);
+            __m512i sbt = _mm512_mask_blend_epi16(c, r.mismatch_s, r.match_s);
+            c = _mm512_movepi16_mask(_mm512_max_epu16(r.s10, s2));
+            sbt = _mm512_mask_blend_epi16(c, sbt, r.ambig_s);
+            m11 = _mm512_maskz_add_epi16(nz, h00, sbt);
+            __m512i t = _mm512_max_epi16(m11, e11);
+            __m512i h11 = _mm512_maskz_max_epi16(innext, t, f11);
+            __m512i val = _mm512_max_epi16(_mm512_sub_epi16(m11, r.oe_ins), zero);
+            e_new = _mm512_max_epi16(val, _mm512_sub_epi16(e11, r.e_ins));
+            val = _mm512_max_epi16(_mm512_sub_epi16(m11, r.oe_del), zero);
+            f21 = _mm512_maskz_max_epi16(incur, val, _mm512_sub_epi16(f11, r.e_del));
+            m11 = h11;  // reuse the name below
+        } else {
+            __m512i a = _mm512_maskz_subs_epu16(nz, h00, r.mis);
+            __mmask32 eqm = nz;
+            if (SUB == 1) {
+                __mmask32 amb = r.ramb | _mm512_movepi16_mask(s2);
+                a = _mm512_mask_subs_epu16(a, nz & amb, h00, r.ambp);
+                eqm = nz & ~amb;
+            }
+            __mmask32 eq = _mm512_mask_cmpeq_epi16_mask(eqm, r.s10, s2);
+            __m512i mc = _mm512_mask_add_epi16(a, eq, h00, r.match);
+            __m512i t = _mm512_max_epi16(mc, e11);
+            m11 = _mm512_maskz_max_epi16(innext, t, f11);   // h11, zeroed outside in(j+1)
+            __m512i mo = _mm512_subs_epu16(mc, r.oe_ins);
+            e_new = _mm512_max_epu16(mo, _mm512_subs_epu16(e11, r.e_ins));
+            if (!SAMEOE) mo = _mm512_subs_epu16(mc, r.oe_del);
+            f21 = _mm512_maskz_max_epu16(incur, mo, _mm512_subs_epu16(f11, r.e_del));
+        }
+        __m512i h11 = m11;
+        e11 = e_new;
+        _mm512_store_si512((__m512i *)(F + j * SIMD_WIDTH16), f21);
+        _mm512_store_si512((__m512i *)(H_h + j * SIMD_WIDTH16), h10m);
+        // maxRS1 only through a masked max (short dependency chain); the
+        // compare that moves y1 uses the previous maxRS1.
+        __mmask32 upd = _mm512_mask_cmpge_epi16_mask(inb, h11, maxRS1);
+        y1 = _mm512_mask_mov_epi16(y1, upd, j1);
+        maxRS1 = _mm512_mask_max_epi16(maxRS1, inb, maxRS1, h11);
+        if (GS) {
+            __mmask32 g = _mm512_mask_cmpeq_epi16_mask(r.mex0, j1, r.qlen);
+            g = _mm512_mask_cmple_epi16_mask(g, j1, r.tail);
+            __mmask32 gt = _mm512_mask_cmpgt_epi16_mask(g, gscore, h11);
+            max_ie = _mm512_mask_mov_epi16(max_ie, g & ~gt, r.i1);
+            gscore = _mm512_mask_max_epi16(gscore, g, gscore, h11);
+        }
+        h10m = h11; lehead = lehn; incur = innext; jv = j1;
+        BSW16_STAT(BSW16_STAT_LANE_LIVE, __builtin_popcount(inb & r.mex0));
+    }
+    r.jv = jv; r.e11 = e11; r.h10m = h10m; r.maxRS1 = maxRS1; r.y1 = y1;
+    r.gscore = gscore; r.max_ie = max_ie; r.lehead = lehead; r.incur = incur;
+}
+
+// Lanes with F|H != 0 in one column.
+static inline __attribute__((always_inline)) __mmask32 bsw16_nz(const int16_t *f, const int16_t *h)
+{
+    __m512i x = _mm512_or_si512(_mm512_load_si512((__m512i *)f), _mm512_load_si512((__m512i *)h));
+    return _mm512_test_epi16_mask(x, x);
+}
+
+// SAMEOE: o_ins + e_ins == o_del + e_del, so m11 - (o + e) is computed once.
+template <int SUB, bool SAMEOE>
+static inline __attribute__((always_inline))
+void bsw16_row(Bsw16Row &r, int16_t *H_h, int16_t *F, const uint16_t *seq2SoA, int beg, int jg, int end)
+{
+    bsw16_cols<SUB, false, SAMEOE>(r, H_h, F, seq2SoA, beg, jg);
+    bsw16_cols<SUB, true, SAMEOE>(r, H_h, F, seq2SoA, jg, end);
 }
 
 void BandedPairWiseSW::smithWaterman512_16(uint16_t seq1SoA[],
@@ -3011,6 +3252,8 @@ void BandedPairWiseSW::smithWaterman512_16(uint16_t seq1SoA[],
     __m512i zero512   = _mm512_setzero_si512();
     __m512i one512    = _mm512_set1_epi16(1);
     __m512i two512    = _mm512_set1_epi16(2);
+    __m512i three512  = _mm512_set1_epi16(3);
+    __m512i four512   = _mm512_set1_epi16(4);
     __m512i i512_1    = _mm512_set1_epi16(1);
     __m512i max_ie512 = zero512;
     __mmask16 dmask4 = 0xFFFF;
@@ -3032,8 +3275,66 @@ void BandedPairWiseSW::smithWaterman512_16(uint16_t seq1SoA[],
     
 ///////
     __m512i maxScore512 = hval;
+    // F[ncol] is zeroed too.  Stock does not initialise it, but the head/tail
+    // update can read it (end = nend = ncol) before any row writes it, so the
+    // stock result depends on what earlier groups or allocations left there.
+    // Zeroing it is the project's reference semantics (bench/FNCOL0_EVIDENCE.md,
+    // build/stock-z); results then depend only on the task.
     for(j = 0; j < ncol; j++)
         _mm512_store_si512((__m512i *)(F + j * SIMD_WIDTH16), zero512);
+    _mm512_store_si512((__m512i *)(F + (int32_t) ncol * SIMD_WIDTH16), zero512);
+
+    // Constants of the column loop (bsw16_cols).
+    Bsw16Row r;
+    r.qlen = qlen512;
+    r.match = _mm512_set1_epi16(this->w_match);
+    r.mis = _mm512_set1_epi16(-this->w_mismatch);
+    r.ambp = _mm512_set1_epi16(-this->w_ambig);
+    r.match_s = match512; r.mismatch_s = mismatch512; r.ambig_s = w_ambig_512;
+    r.oe_ins = oe_ins512; r.e_ins = e_ins512; r.oe_del = oe_del512; r.e_del = e_del512;
+    // The fast modes (unsigned saturating arithmetic, see bsw16_cols) equal the stock
+    // signed wrapping arithmetic only if no stock intermediate wraps.  The
+    // parameters must be non-negative and fit the lane type, and:
+    //  - m11 - (o+e) >= -32768: m11 >= 1 - mismatch (or 1 - ambig) when h00 > 0;
+    //  - per lane, no value exceeds 32767: every H/E/F value is at most the
+    //    largest boundary value that enters the arithmetic (H_h rows 0..ncol,
+    //    H_v rows 0..nrow-1; H_v[nrow] is only stored) plus match times the
+    //    number of matches on a path, at most min(len1, len2) (padding bases
+    //    and N never count as matches).  The boundary rows are taken from
+    //    memory, so a stock wrap during their initialisation is accounted for.
+    // Otherwise the group runs in generic mode, which is the stock arithmetic.
+    bool generic = !(this->w_match >= 0 && this->w_mismatch <= 0 && this->w_ambig <= 0 &&
+                     this->e_ins >= 0 && this->o_ins + this->e_ins >= 0 &&
+                     this->e_del >= 0 && this->o_del + this->e_del >= 0 &&
+                     this->w_match <= 32767 && -this->w_mismatch <= 32767 && -this->w_ambig <= 32767 &&
+                     this->o_ins + this->e_ins <= 32767 && this->o_del + this->e_del <= 32767 &&
+                     this->e_ins <= 32767 && this->e_del <= 32767 &&
+                     1 - (-this->w_mismatch) - (this->o_ins + this->e_ins) >= -32768 &&
+                     1 - (-this->w_mismatch) - (this->o_del + this->e_del) >= -32768 &&
+                     1 - (-this->w_ambig) - (this->o_ins + this->e_ins) >= -32768 &&
+                     1 - (-this->w_ambig) - (this->o_del + this->e_del) >= -32768);
+    if (!generic)
+    {
+        __m512i m0 = zero512;
+        for (int rr = 0; rr <= ncol; rr++)
+            m0 = _mm512_max_epi16(m0, _mm512_load_si512((__m512i *)(H_h + rr * SIMD_WIDTH16)));
+        for (int rr = 0; rr < nrow; rr++)
+            m0 = _mm512_max_epi16(m0, _mm512_load_si512((__m512i *)(H_v + rr * SIMD_WIDTH16)));
+        int16_t m0a[SIMD_WIDTH16] __attribute__((aligned(64)));
+        _mm512_store_si512((__m512i *) m0a, m0);
+        for (int l = 0; l < SIMD_WIDTH16 && !generic; l++) {
+            int ml = p[l].len1 < p[l].len2 ? p[l].len1 : p[l].len2;
+            if (m0a[l] < 0 || (int64_t)m0a[l] + (int64_t)this->w_match * ml > 32767) generic = true;
+        }
+    }
+    const bool sameoe = this->o_ins + this->e_ins == this->o_del + this->e_del;
+    bool qamb = false;  // any ambiguous query base in this group
+    {
+        __m512i acc = zero512;
+        for(j = 0; j < ncol; j++)
+            acc = _mm512_or_si512(acc, _mm512_load_si512((__m512i *)(seq2SoA + j * SIMD_WIDTH16)));
+        qamb = _mm512_movepi16_mask(acc) != 0;
+    }
     
     __m512i x512       = zero512;
     __m512i y512       = zero512;
@@ -3050,6 +3351,8 @@ void BandedPairWiseSW::smithWaterman512_16(uint16_t seq1SoA[],
     uint64_t tim = __rdtsc();
 #endif
 
+    BSW16_STAT(BSW16_STAT_GROUPS, 1);
+    BSW16_STAT(BSW16_STAT_ROWS_MAX, nrow);
     for(i = 0; i < nrow; i++)
     {
         __m512i e11 = zero512;
@@ -3092,23 +3395,23 @@ void BandedPairWiseSW::smithWaterman512_16(uint16_t seq1SoA[],
         __mmask32 cmph = _mm512_cmpeq_epi16_mask(head512, phead512);
         __mmask32 cmpt = _mm512_cmpeq_epi16_mask(tail512, ptail512);
         cmph &= cmpt;
-        for (int l=beg; l<end && cmph != dmask; l++)
+        // Zero H/F left of the new head (and right of tail) for l < max(head);
+        // same stores as the stock loop, which zeroes where
+        // head > l || l+1 > tail and stops at the first l with no head > l.
+        if (cmph != dmask)
         {
-            __m512i h512 = _mm512_load_si512((__m512i *)(H_h + l * SIMD_WIDTH16));
-            __m512i f512 = _mm512_load_si512((__m512i *)(F + l * SIMD_WIDTH16));
-
-            __m512i pj512 = _mm512_set1_epi16(l);
-            __m512i j512 = _mm512_set1_epi16(l+1);
-            __mmask32 cmp1 = _mm512_cmpgt_epi16_mask(head512, pj512);
-            if (cmp1 == 0x00) break;
-            // __mmask32 cmp2 = _mm512_cmpgt_epi16_mask(pj512, tail512);
-            __mmask32 cmp2 = _mm512_cmpgt_epi16_mask(j512, tail512);
-            cmp1 = cmp1 | cmp2;
-            h512 = _mm512_mask_blend_epi16(cmp1, h512, zero512);
-            f512 = _mm512_mask_blend_epi16(cmp1, f512, zero512);
-
-            _mm512_store_si512((__m512i *)(F + l * SIMD_WIDTH16), f512);
-            _mm512_store_si512((__m512i *)(H_h + l * SIMD_WIDTH16), h512);
+            __m512i lv = _mm512_set1_epi16(beg);
+            for (int l = beg; l < end; l++)
+            {
+                __mmask32 le = _mm512_cmple_epi16_mask(head512, lv);
+                if (le == dmask) break;
+                BSW16_STAT(BSW16_STAT_TRIM, 1);
+                __m512i l1 = _mm512_add_epi16(lv, one512);
+                __mmask32 clr = _knot_mask32(_mm512_mask_cmple_epi16_mask(le, l1, tail512));
+                _mm512_mask_storeu_epi16(F + l * SIMD_WIDTH16, clr, zero512);
+                _mm512_mask_storeu_epi16(H_h + l * SIMD_WIDTH16, clr, zero512);
+                lv = l1;
+            }
         }
 
 #if RDT
@@ -3127,80 +3430,43 @@ void BandedPairWiseSW::smithWaterman512_16(uint16_t seq1SoA[],
         cmpim = cmpim |  cmpht;
 
         exit0 = _mm512_mask_blend_epi16(cmpim, exit0, zero512);
+        BSW16_STAT(BSW16_STAT_ROWS, 1);
+        BSW16_STAT(BSW16_STAT_COLS, end > beg ? end - beg : 0);
+        if (_mm512_movepi16_mask(exit0) == 0) {
+            BSW16_STAT(BSW16_STAT_ROWS_DEAD, 1);
+            BSW16_STAT(BSW16_STAT_COLS_DEAD, end > beg ? end - beg : 0);
+        }
         
 #if RDT
         tim1 = __rdtsc();
 #endif
         
-        j512 = _mm512_set1_epi16(beg);
-        for(j = beg; j < end; j++)
         {
-            __m512i f11, f21, f31, f41, f51, jj512, s2;
-            h00 = _mm512_load_si512((__m512i *)(H_h + j * SIMD_WIDTH16));
-            f11 = _mm512_load_si512((__m512i *)(F + j * SIMD_WIDTH16));
-
-            s2 = _mm512_load_si512((__m512i *)(seq2SoA + (j) * SIMD_WIDTH16));
-            
-            __m512i pj512 = j512;
-            j512 = _mm512_add_epi16(j512, one512);
-
-            MAIN_CODE16(s10, s2, h00, h11, e11, f11, f21, zero512,
-                       maxScore512, e_ins512, oe_ins512,
-                       e_del512, oe_del512,
-                       y1_512, maxRS1); //i+1
-
-            // Masked writing
-            __mmask32 cmp2 = _mm512_cmpgt_epi16_mask(head512, pj512);
-            __mmask32 cmp1 = _mm512_cmpgt_epi16_mask(pj512, tail512);
-            cmp1 = cmp1 | cmp2;
-            h10 = _mm512_mask_blend_epi16(cmp1, h10, zero512);
-            f21 = _mm512_mask_blend_epi16(cmp1, f21, zero512);
-            
-            /* Part of main code MAIN_CODE */
-            __m512i bmaxRS = maxRS1, blend512;                                      
-            maxRS1 =_mm512_max_epi16(maxRS1, h11);                          
-            __mmask32 cmpA = _mm512_cmpgt_epi16_mask(maxRS1, bmaxRS);                   
-            __mmask32 cmpB =_mm512_cmpeq_epi16_mask(maxRS1, h11);                   
-            cmpA = cmpA | cmpB;
-            cmp1 = _mm512_cmpgt_epi16_mask(j512, tail512);
-            cmp1 = cmp1 | cmp2;         
-            blend512 = _mm512_mask_blend_epi16(cmpA, y1_512, j512);
-            y1_512 = _mm512_mask_blend_epi16(cmp1, blend512, y1_512);
-            maxRS1 = _mm512_mask_blend_epi16(cmp1, maxRS1, bmaxRS);                     
-
-            _mm512_store_si512((__m512i *)(F + j * SIMD_WIDTH16), f21);
-            _mm512_store_si512((__m512i *)(H_h + j * SIMD_WIDTH16), h10);
-
-            h10 = h11;
-                        
-            /* gscore calculations */
-            if (j >= minq)
-            {
-                __mmask32 cmp = _mm512_cmpeq_epi16_mask(j512, qlen512);
-                __m512i max_gh = _mm512_max_epi16(gscore, h11);
-                __mmask32 cmp_gh = _mm512_cmpgt_epi16_mask(gscore, h11);
-                __m512i tmp512_1 = _mm512_mask_blend_epi16(cmp_gh, i1_512, max_ie512);
-
-                tmp512_1 = _mm512_mask_blend_epi16(cmp, max_ie512, tmp512_1);
-                __mmask32 mex0 = _mm512_movepi16_mask(exit0);
-                tmp512_1 = _mm512_mask_blend_epi16(mex0, max_ie512, tmp512_1);
-                
-                max_gh = _mm512_mask_blend_epi16(mex0, gscore, max_gh);
-                max_gh = _mm512_mask_blend_epi16(cmp, gscore, max_gh);              
-
-                cmp = _mm512_cmpgt_epi16_mask(j512, tail512); 
-                max_gh = _mm512_mask_blend_epi16(cmp, max_gh, gscore);
-                max_ie512 = _mm512_mask_blend_epi16(cmp, tmp512_1, max_ie512);
-                gscore = max_gh;
+            // Column loop: see bsw16_cols.
+            r.s10 = s10; r.head = head512; r.tail = tail512; r.i1 = i1_512;
+            r.ramb = _mm512_movepi16_mask(s10);
+            r.mex0 = _mm512_movepi16_mask(exit0);
+            r.jv = _mm512_set1_epi16(beg);
+            r.lehead = _mm512_cmple_epi16_mask(head512, r.jv);
+            r.incur = _mm512_mask_cmple_epi16_mask(r.lehead, r.jv, tail512);
+            r.h10m = _mm512_maskz_mov_epi16(r.incur, h10);
+            r.e11 = zero512; r.maxRS1 = maxRS1; r.y1 = y1_512;
+            r.gscore = gscore; r.max_ie = max_ie512;
+            int jg = minq < beg ? beg : (minq > end ? end : minq);
+            if (generic)
+                bsw16_row<2, false>(r, H_h, F, seq2SoA, beg, jg, end);
+            else if (qamb || r.ramb) {
+                if (sameoe) bsw16_row<1, true>(r, H_h, F, seq2SoA, beg, jg, end);
+                else bsw16_row<1, false>(r, H_h, F, seq2SoA, beg, jg, end);
+            } else {
+                if (sameoe) bsw16_row<0, true>(r, H_h, F, seq2SoA, beg, jg, end);
+                else bsw16_row<0, false>(r, H_h, F, seq2SoA, beg, jg, end);
             }
-        }        
-        __mmask32 cmp2 = _mm512_cmpgt_epi16_mask(head512, j512);
-        __mmask32 cmp1 = _mm512_cmpgt_epi16_mask(j512, tail512);
-        cmp1 = cmp1 | cmp2;
-        h10 = _mm512_mask_blend_epi16(cmp1, h10, zero512);
-        
-        _mm512_store_si512((__m512i *)(H_h + j * SIMD_WIDTH16), h10);
-        _mm512_store_si512((__m512i *)(F + j * SIMD_WIDTH16), zero512);
+            maxRS1 = r.maxRS1; y1_512 = r.y1; gscore = r.gscore; max_ie512 = r.max_ie;
+            j = beg < end ? end : beg;
+            _mm512_store_si512((__m512i *)(H_h + j * SIMD_WIDTH16), r.h10m);
+            _mm512_store_si512((__m512i *)(F + j * SIMD_WIDTH16), zero512);
+        }
                         
         /* exit due to zero score by a row */
         __mmask32 cval = dmask;
@@ -3242,6 +3508,7 @@ void BandedPairWiseSW::smithWaterman512_16(uint16_t seq1SoA[],
             __m512i h512 = _mm512_load_si512((__m512i *)(H_h + l * SIMD_WIDTH16));
             __m512i tmp = _mm512_or_si512(f512, h512);
             __mmask32 val = _mm512_cmpeq_epi16_mask(tmp, zero512);
+            BSW16_STAT(BSW16_STAT_NARROW, 1);
             if (cval == val) nbeg = l;
             else
                 break;
@@ -3254,6 +3521,7 @@ void BandedPairWiseSW::smithWaterman512_16(uint16_t seq1SoA[],
             __m512i h512 = _mm512_load_si512((__m512i *)(H_h + l * SIMD_WIDTH16));
             __m512i tmp = _mm512_or_si512(f512, h512);
             __mmask32 val = _mm512_cmpeq_epi16_mask(tmp, zero512);
+            BSW16_STAT(BSW16_STAT_NARROW, 1);
             if (val != cval && flg)  
                 break;
         }
@@ -3266,51 +3534,73 @@ void BandedPairWiseSW::smithWaterman512_16(uint16_t seq1SoA[],
         // beg = nbeg; end = l; // keep check on this!!
         beg = nbeg; end = nend; 
         
-        __m512i tail512_ = _mm512_sub_epi16(tail512, one512);
-        __m512i exit1 = _mm512_xor_si512(exit0, ff512);
-        __mmask32 tmpb = dmask;
-        __m512i l512 = _mm512_set1_epi16(beg);
-        
-        for (l = beg; l < end; l++)
+        // Per-lane run of zero columns (F|H == 0, live lanes only) from beg
+        // (new head) and from end down (new tail).  The stock loops keep
+        // scanning until a column where no lane is zero, but a lane stops
+        // changing once its run ends, so stopping when no run is still open
+        // gives the same head/index.
+        __mmask32 live = _mm512_movepi16_mask(exit0);
         {
-            __m512i f512 = _mm512_load_si512((__m512i *)(F + l * SIMD_WIDTH16));
-            __m512i h512 = _mm512_load_si512((__m512i *)(H_h + l * SIMD_WIDTH16));  
-            __m512i tmp_ = _mm512_or_si512(f512, h512);
-            tmp_ = _mm512_or_si512(tmp_, exit1);            
-            __mmask32 tmp = _mm512_cmpeq_epi16_mask(tmp_, zero512);
-            if (tmp == 0x00) {
-                break;
+            // head: first column >= beg with F|H != 0 (end if none) per live lane
+            __m512i fn = _mm512_set1_epi16(end);
+            __m512i lv = _mm512_set1_epi16(beg);
+            __mmask32 need = live;
+#define BSW16_NZ(c) bsw16_nz(F + (c) * SIMD_WIDTH16, H_h + (c) * SIMD_WIDTH16)
+            l = beg;
+            for (; l + 3 < end && need; l += 4)
+            {
+                __mmask32 n0 = BSW16_NZ(l), n1 = BSW16_NZ(l + 1), n2 = BSW16_NZ(l + 2), n3 = BSW16_NZ(l + 3);
+                fn = _mm512_mask_min_epi16(fn, n3, fn, _mm512_add_epi16(lv, three512));
+                fn = _mm512_mask_min_epi16(fn, n2, fn, _mm512_add_epi16(lv, two512));
+                fn = _mm512_mask_min_epi16(fn, n1, fn, _mm512_add_epi16(lv, one512));
+                fn = _mm512_mask_min_epi16(fn, n0, fn, lv);
+                need &= ~(n0 | n1 | n2 | n3);
+                lv = _mm512_add_epi16(lv, four512);
+                BSW16_STAT(BSW16_STAT_HEADTAIL, 4);
             }
-            
-            tmp = tmp & tmpb;
-            l512 = _mm512_add_epi16(l512, one512);
-            // NEW
-            head512 = _mm512_mask_blend_epi16(tmp, head512, l512);
-
-            tmpb = tmp;         
+            for (; l < end && need; l++)
+            {
+                __mmask32 n0 = BSW16_NZ(l);
+                fn = _mm512_mask_min_epi16(fn, n0, fn, lv);
+                need &= ~n0;
+                lv = _mm512_add_epi16(lv, one512);
+                BSW16_STAT(BSW16_STAT_HEADTAIL, 1);
+            }
+            // stock: head = beg + (length of the zero run from beg), if > 0
+            __mmask32 m = _mm512_mask_cmpgt_epi16_mask(live, fn, _mm512_set1_epi16(beg));
+            head512 = _mm512_mask_mov_epi16(head512, m, fn);
         }
-        
+
         __m512i  index512 = tail512;
-        tmpb = dmask;
-        l512 = _mm512_set1_epi16(end);
-        
-        for (l = end; l >= beg; l--)
         {
-            __m512i f512 = _mm512_load_si512((__m512i *)(F + l * SIMD_WIDTH16));
-            __m512i h512 = _mm512_load_si512((__m512i *)(H_h + l * SIMD_WIDTH16));          
-            __m512i tmp_ = _mm512_or_si512(f512, h512);
-            tmp_ = _mm512_or_si512(tmp_, exit1);
-            __mmask32 tmp = _mm512_cmpeq_epi16_mask(tmp_, zero512);         
-            if (tmp == 0x00)  {
-                break;
+            // tail: last column <= end with F|H != 0 (beg-1 if none) per live lane
+            __m512i ln = _mm512_set1_epi16(beg - 1);
+            __m512i lv = _mm512_set1_epi16(end);
+            __mmask32 need = live;
+            l = end;
+            for (; l - 3 >= beg && need; l -= 4)
+            {
+                __mmask32 n0 = BSW16_NZ(l), n1 = BSW16_NZ(l - 1), n2 = BSW16_NZ(l - 2), n3 = BSW16_NZ(l - 3);
+                ln = _mm512_mask_max_epi16(ln, n3, ln, _mm512_sub_epi16(lv, three512));
+                ln = _mm512_mask_max_epi16(ln, n2, ln, _mm512_sub_epi16(lv, two512));
+                ln = _mm512_mask_max_epi16(ln, n1, ln, _mm512_sub_epi16(lv, one512));
+                ln = _mm512_mask_max_epi16(ln, n0, ln, lv);
+                need &= ~(n0 | n1 | n2 | n3);
+                lv = _mm512_sub_epi16(lv, four512);
+                BSW16_STAT(BSW16_STAT_HEADTAIL, 4);
             }
-
-            tmp = tmp & tmpb;
-            l512 = _mm512_sub_epi16(l512, one512);
-            // NEW
-            index512 = _mm512_mask_blend_epi16(tmp, index512, l512);
-
-            tmpb = tmp;
+            for (; l >= beg && need; l--)
+            {
+                __mmask32 n0 = BSW16_NZ(l);
+                ln = _mm512_mask_max_epi16(ln, n0, ln, lv);
+                need &= ~n0;
+                lv = _mm512_sub_epi16(lv, one512);
+                BSW16_STAT(BSW16_STAT_HEADTAIL, 1);
+            }
+#undef BSW16_NZ
+            // stock: index = end - (length of the zero run from end), if > 0
+            __mmask32 m = _mm512_mask_cmplt_epi16_mask(live, ln, _mm512_set1_epi16(end));
+            index512 = _mm512_mask_mov_epi16(index512, m, ln);
         }
         index512 = _mm512_add_epi16(index512, two512);
         tail512 = _mm512_min_epi16(index512, qlen512);

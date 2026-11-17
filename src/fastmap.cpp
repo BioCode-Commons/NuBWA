@@ -155,6 +155,7 @@ void memoryAlloc(ktp_aux_t *aux, worker_t &w, int32_t nreads, int32_t nthreads)
         w.mmc.seqPairArrayRight128[l] = (SeqPair *) malloc((wsize + MAX_LINE_LEN)* sizeof(SeqPair));
         w.mmc.wsize[l] = wsize;
         w.mmc.scratch[l] = new mech_scratch;
+        w.mmc.bsw[l] = NULL;
 
         assert(w.mmc.seqPairArrayAux[l] != NULL);
         assert(w.mmc.seqPairArrayLeft128[l] != NULL);
@@ -555,6 +556,8 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads, int 
 
     for(int l=0; l<nthreads; l++) {
         delete w.mmc.scratch[l];
+        bsw_cache_free(w.mmc.bsw[l]);   // after the workers have joined
+        w.mmc.bsw[l] = NULL;
         free(w.mmc.seqPairArrayAux[l]);
         free(w.mmc.seqPairArrayLeft128[l]);
         free(w.mmc.seqPairArrayRight128[l]);

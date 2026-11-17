@@ -114,6 +114,9 @@ class BandedPairWiseSW {
     
 public:
     uint64_t SW_cells;
+    // Set by bwamem.cpp in grouped mode: padding lanes of the AVX-512
+    // wrappers get h0 = 0 instead of a stale value from the task array.
+    bool zero_padding_h0 = false;
 
     BandedPairWiseSW(const int o_del, const int e_del, const int o_ins,
                      const int e_ins, const int zdrop,
@@ -328,6 +331,10 @@ private:
     
     int16_t *F16_;
     int16_t *H16_, *H16__;
+
+    // SoA sequence buffers of the AVX-512 wrappers (allocated once per object;
+    // every row a kernel reads is written for each group).
+    uint8_t *soa1_, *soa2_;
 
     int64_t sort1Ticks;
     int64_t setupTicks;

@@ -37,6 +37,9 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "kstring.h"
 #include <pthread.h>
 #include "mech_scratch.h"
+#include <atomic>
+#include <optional>
+#include <vector>
 
 //----------------
 extern tprof_row tprof[LIM_R];
@@ -2487,6 +2490,475 @@ inline void sortPairsLen(SeqPair *pairArray, int32_t count, SeqPair *tempArray, 
     }
 }
 
+// The purge loop's containment test of seed s against kept alignment p.
+static inline bool b6_cond(const mem_opt_t *opt, const mem_seed_t *s, const mem_alnreg_t *p, int l_query)
+{
+    int64_t rd;
+    int qd, w, max_gap;
+    if (s->rbeg < p->rb || s->rbeg + s->len > p->re || s->qbeg < p->qb
+        || s->qbeg + s->len > p->qe) return false;
+    if (s->len - p->seedlen0 > .1 * l_query) return false;
+    qd = s->qbeg - p->qb; rd = s->rbeg - p->rb;
+    max_gap = cal_max_gap(opt, qd < rd? qd : rd);
+    w = max_gap < p->w? max_gap : p->w;
+    if (qd - rd < w && rd - qd < w) return true;
+    qd = p->qe - (s->qbeg + s->len); rd = p->re - (s->rbeg + s->len);
+    max_gap = cal_max_gap(opt, qd < rd? qd : rd);
+    w = max_gap < p->w? max_gap : p->w;
+    if (qd - rd < w && rd - qd < w) return true;
+    return false;
+}
+
+struct B6Seed { mem_chain_t *c; int k; mem_seed_t *s; int64_t w0, w1; int st, wave; };
+enum { B6_UND = 0, B6_KEEP = 1, B6_PURGE = 2, B6_BLOCKED = 3 };
+
+#ifdef BWAOPT_EXPERIMENTAL
+/* Experimental BSW tools, compiled only with -DBWAOPT_EXPERIMENTAL: a default
+ * build ignores BWAOPT_BSW_DUMP, BWAOPT_B6_SIM and BWAOPT_BSW_TICKS. */
+/* ---- BSW task dump (opt-in, test only) ----
+ * BWAOPT_BSW_DUMP=<path>: append every banded-SW batch (one getScores8/16 or
+ * scalar wrapper call) with its inputs and outputs; read by test/bsw_test.
+ * File header: "BSWD" u32 version, i32 o_del e_del o_ins e_ins zdrop
+ *              pen_clip5 pen_clip3 a b w.
+ * Batch:       "BSWB" i32 side(0 left, 1 right) bits(8, 16, 0 = scalar) w n,
+ *              n x {i32 len1 len2 h0 score tle gtle qle gscore max_off},
+ *              then for each pair len1 reference bytes, len2 query bytes. */
+static pthread_mutex_t bsw_dump_lock = PTHREAD_MUTEX_INITIALIZER;
+static FILE *bsw_dump_fp(const mem_opt_t *opt)
+{
+    static FILE *fp = [opt]() -> FILE * {
+        const char *e = getenv("BWAOPT_BSW_DUMP");
+        if (e == NULL || *e == 0) return (FILE *)NULL;
+        FILE *f = fopen(e, "wb");
+        if (f == NULL) { fprintf(stderr, "Cannot open BWAOPT_BSW_DUMP file %s\n", e); exit(EXIT_FAILURE); }
+        int32_t hdr[11] = {1, opt->o_del, opt->e_del, opt->o_ins, opt->e_ins, opt->zdrop,
+                           opt->pen_clip5, opt->pen_clip3, opt->a, opt->b, opt->w};
+        fwrite("BSWD", 1, 4, f);
+        fwrite(hdr, sizeof(int32_t), 11, f);
+        return f;
+    }();
+    return fp;
+}
+
+static void bsw_dump(const mem_opt_t *opt, int side, int bits, int w,
+                     const SeqPair *p, int n, const uint8_t *ref, const uint8_t *qer)
+{
+    FILE *fp = bsw_dump_fp(opt);
+    if (fp == NULL || n <= 0) return;
+    pthread_mutex_lock(&bsw_dump_lock);
+    int32_t h[4] = {side, bits, w, n};
+    fwrite("BSWB", 1, 4, fp);
+    fwrite(h, sizeof(int32_t), 4, fp);
+    for (int i = 0; i < n; i++) {
+        int32_t r[9] = {p[i].len1, p[i].len2, p[i].h0, p[i].score, p[i].tle,
+                        p[i].gtle, p[i].qle, p[i].gscore, p[i].max_off};
+        fwrite(r, sizeof(int32_t), 9, fp);
+    }
+    for (int i = 0; i < n; i++) {
+        fwrite(ref + p[i].idr, 1, p[i].len1, fp);
+        fwrite(qer + p[i].idq, 1, p[i].len2, fp);
+    }
+    pthread_mutex_unlock(&bsw_dump_lock);
+}
+
+/* ---- B6 lazy-extension simulation (opt-in diagnostic) ----
+ * BWAOPT_B6_SIM=<max waves>: after all extensions of a block, replay the
+ * containment purge in waves, deciding each seed as soon as the alignments
+ * it depends on are final, and count the extension tasks a lazy schedule
+ * would run.  The decisions are checked against the real purge loop.  Output
+ * does not change; totals are printed at exit ("[B6SIM]").
+ * A seed s is decided when either
+ *  - some kept, finished alignment p satisfies the purge test (cond) -- then
+ *    only the overlap test against earlier seeds of the same chain remains, or
+ *  - no earlier seed that is kept-but-unfinished or undecided can contain s:
+ *    an alignment never leaves its chain's reference window [rmax0, rmax1).
+ */
+static int b6_sim_waves()
+{
+    static int v = []() { const char *e = getenv("BWAOPT_B6_SIM"); return e ? atoi(e) : 0; }();
+    return v;
+}
+static std::atomic<long> b6_cnt[16];
+enum { B6_SEEDS, B6_TASKS, B6_TASKS_LAZY, B6_PURGED, B6_PURGED_LAZY, B6_SPEC, B6_MISMATCH,
+       B6_WAVE0_TASKS, B6_WAVE1_TASKS, B6_WAVE2_TASKS, B6_WAVE3P_TASKS, B6_READS, B6_MAXWAVE_SUM };
+static void b6_report()
+{
+    if (!b6_sim_waves()) return;
+    long t = b6_cnt[B6_TASKS], tl = b6_cnt[B6_TASKS_LAZY];
+    fprintf(stderr, "[B6SIM] waves<=%d reads %ld seeds %ld purged %ld (decided lazily %ld, by fallback %ld)\n",
+            b6_sim_waves(), (long)b6_cnt[B6_READS], (long)b6_cnt[B6_SEEDS], (long)b6_cnt[B6_PURGED],
+            (long)b6_cnt[B6_PURGED_LAZY], (long)b6_cnt[B6_PURGED] - (long)b6_cnt[B6_PURGED_LAZY]);
+    fprintf(stderr, "[B6SIM] tasks stock %ld lazy %ld (%.2f%% saved); per wave 0/1/2/3+ %ld %ld %ld %ld; "
+            "speculative seeds %ld; mean max wave %.3f; decision mismatches %ld\n",
+            t, tl, 100.0 * (t - tl) / (t ? t : 1), (long)b6_cnt[B6_WAVE0_TASKS], (long)b6_cnt[B6_WAVE1_TASKS],
+            (long)b6_cnt[B6_WAVE2_TASKS], (long)b6_cnt[B6_WAVE3P_TASKS], (long)b6_cnt[B6_SPEC],
+            (double)b6_cnt[B6_MAXWAVE_SUM] / (b6_cnt[B6_READS] ? (long)b6_cnt[B6_READS] : 1),
+            (long)b6_cnt[B6_MISMATCH]);
+}
+
+// Decide seed q (index in the processing order) in wave `wave`.
+static int b6_decide(const mem_opt_t *opt, std::vector<B6Seed> &o, int q, const uint32_t *srt2,
+                     int chain_first, const mem_alnreg_v *av, int l_query, int wave)
+{
+    const mem_seed_t *s = o[q].s;
+    bool contained = false, blocked = false;
+    // Nearest seeds first: the previous seed of the same chain usually decides.
+    for (int e = q - 1; e >= 0; e--) {
+        if (o[e].st == B6_PURGE) continue;
+        if (o[e].st == B6_KEEP && o[e].wave < wave) {
+            if (b6_cond(opt, s, &av->a[o[e].s->aln], l_query)) { contained = true; break; }
+        } else if (s->rbeg >= o[e].w0 && s->rbeg + s->len <= o[e].w1) {
+            blocked = true;
+            if (wave == 0) return B6_BLOCKED;   // no finished alignment exists yet
+        }
+    }
+    if (!contained) return blocked ? B6_BLOCKED : B6_KEEP;
+    // overlap test against the earlier (higher-ranked) seeds of the same chain
+    mem_chain_t *c = o[q].c;
+    int k = o[q].k;
+    for (int v = k + 1; v < c->n; ++v) {
+        int e = chain_first + (c->n - 1 - v);   // processing index of rank v
+        if (o[e].st == B6_PURGE) continue;
+        const mem_seed_t *t = &c->seeds[srt2[v]];
+        if (t->len < s->len * .95) continue;
+        bool hit = (s->qbeg <= t->qbeg && s->qbeg + s->len - t->qbeg >= s->len>>2 &&
+                    t->qbeg - s->qbeg != t->rbeg - s->rbeg) ||
+                   (t->qbeg <= s->qbeg && t->qbeg + t->len - s->qbeg >= s->len>>2 &&
+                    s->qbeg - t->qbeg != s->rbeg - t->rbeg);
+        if (hit) return o[e].st == B6_UND ? B6_BLOCKED : B6_KEEP;
+    }
+    return B6_PURGE;
+}
+
+// Simulate one read; returns per-seed decisions in o[].st (KEEP/PURGE, or
+// UND = extended speculatively in the fallback wave).
+static void b6_simulate_read(const mem_opt_t *opt, std::vector<B6Seed> &o, const uint32_t *srtg,
+                             const mem_chain_v *chn, const mem_alnreg_v *av, int l_query, int maxw)
+{
+    std::vector<int> chain_first(chn->n);
+    for (int j = 0, q = 0; j < chn->n; j++) { chain_first[j] = q; q += chn->a[j].n; }
+    int wave = 0;
+    for (; wave < maxw; wave++) {
+        bool undecided = false;
+        int s_start = 0;
+        for (int j = 0, q = 0; j < chn->n; j++) {
+            const uint32_t *srt2 = srtg + s_start;
+            s_start += chn->a[j].n;
+            for (int kk = 0; kk < chn->a[j].n; kk++, q++) {
+                if (o[q].st != B6_UND) continue;
+                int d = b6_decide(opt, o, q, srt2, chain_first[j], av, l_query, wave);
+                if (d == B6_KEEP) { o[q].st = B6_KEEP; o[q].wave = wave; }
+                else if (d == B6_PURGE) o[q].st = B6_PURGE;
+                else undecided = true;
+            }
+        }
+        if (!undecided) { wave++; break; }
+    }
+    for (auto &x : o) if (x.st == B6_UND) x.wave = wave;   // fallback wave: extend
+}
+
+
+// Timing of the extension (BWAOPT_BSW_TICKS) and of the lazy waves.
+static std::atomic<uint64_t> bsw_lazy_ticks[12];
+static std::atomic<uint64_t> bsw_full_ticks;
+static void bsw_full_report() { if (getenv("BWAOPT_BSW_TICKS")) fprintf(stderr, "[BSW] extension %.2f Gticks\n", bsw_full_ticks / 1e9); }
+static int bsw_full_report_once = atexit(bsw_full_report);
+static void bsw_lazy_report()
+{
+    fprintf(stderr, "[BSW] lazy: decisions %.2f Gticks, extension %.2f Gticks (per wave %.2f %.2f %.2f), tasks per wave %lu %lu %lu %lu\n",
+            bsw_lazy_ticks[0] / 1e9, bsw_lazy_ticks[1] / 1e9, bsw_lazy_ticks[8] / 1e9, bsw_lazy_ticks[9] / 1e9,
+            bsw_lazy_ticks[10] / 1e9, (unsigned long)bsw_lazy_ticks[2],
+            (unsigned long)bsw_lazy_ticks[3], (unsigned long)bsw_lazy_ticks[4], (unsigned long)bsw_lazy_ticks[5]);
+}
+
+#else
+static inline int b6_sim_waves() { return 0; }
+#define bsw_dump(...) ((void)0)
+#endif  // BWAOPT_EXPERIMENTAL
+
+/* ---- B6 lazy extension (default; BWAOPT_BSW_LAZY=<decision waves>, 0 = off) ----
+ * Extends only the seeds the containment purge keeps, in waves: in each wave
+ * every undecided seed is decided where possible (using the finished
+ * alignments of earlier waves) and the kept ones are extended; after the last
+ * decision wave all still undecided seeds are extended.  The purge loop then
+ * runs unchanged and purges exactly the seeds that were skipped (checked
+ * below; a violation aborts).  Exact because the extension result of a task
+ * does not depend on the other tasks in its batch (F[ncol] is zeroed, see
+ * smithWaterman512_16).
+ */
+// Tests (test/bsw/lazy_test) set this >= 0 to override the number of waves.
+int bsw_lazy_test_waves = -1;
+// BWAOPT_BSW_REGROUP=1 enables lazy extension and the (len2/4, len1) task
+// order (AVX-512 builds, parameters permitting).  Off by default: the stock
+// 16-bit kernel's per-lane tail update depends on the group's column range,
+// so a task's gscore/gtle can, rarely, depend on its group even without
+// signed wraps (P5_BSW_REPORT.md).  Tests set bsw_regroup_test >= 0.
+int bsw_regroup_test = -1;
+static bool bsw_regroup_enabled()
+{
+    if (bsw_regroup_test >= 0) return bsw_regroup_test != 0;
+    static bool v = []() {
+        const char *e = getenv("BWAOPT_BSW_REGROUP");
+        bool r = e && atoi(e) > 0;
+#if !__AVX512BW__
+        if (r) fprintf(stderr, "[BSW] BWAOPT_BSW_REGROUP ignored: not an AVX-512 build\n");
+        r = false;
+#endif
+        if (r) fprintf(stderr, "[BSW] regrouped BSW batches (lazy extension, task order)\n");
+        return r;
+    }();
+    return v;
+}
+
+static int bsw_lazy_waves()
+{
+    if (bsw_lazy_test_waves >= 0) return bsw_lazy_test_waves;
+    static int v = []() {
+        const char *e = getenv("BWAOPT_BSW_LAZY");
+#if __AVX512BW__
+        int r = e ? atoi(e) : 2;
+#else
+        // Other ISAs keep the stock kernels and the stock schedule (their
+        // 16-bit kernels were not checked for batch independence).
+        if (e && atoi(e) > 0) fprintf(stderr, "[BSW] BWAOPT_BSW_LAZY ignored: not an AVX-512 build\n");
+        int r = 0;
+#endif
+        if (r != 2) fprintf(stderr, "[BSW] lazy extension: %d decision wave(s)%s\n", r, r <= 0 ? " (off)" : "");
+        return r;
+    }();
+    return v;
+}
+
+// Returns, per alignment slot (reads concatenated), whether it was extended.
+template <typename F>
+static std::vector<char> bsw_lazy_extend(const mem_opt_t *opt, bseq1_t *seq_, int nseq, mem_chain_v *chain_ar,
+                            mem_alnreg_v *av_v, const uint32_t *srtgg, const int32_t *lim_g,
+                            const std::vector<int64_t> &win,
+                            SeqPair *arL, int numL, SeqPair *arR, int numR, F &&extend)
+{
+    const int W = bsw_lazy_waves();
+#ifdef BWAOPT_EXPERIMENTAL
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, []() { atexit(bsw_lazy_report); });
+#endif
+    std::vector<SeqPair> allL(arL, arL + numL), allR(arR, arR + numR);
+    std::vector<int> aoff(nseq + 1, 0), soff(nseq + 1, 0);
+    for (int l = 0; l < nseq; l++) {
+        aoff[l + 1] = aoff[l] + av_v[l].n;
+        soff[l + 1] = soff[l] + lim_g[l + 1];      // lim_g[l+1]: seeds of read l
+    }
+    std::vector<int> tl(aoff[nseq], -1), tr(aoff[nseq], -1);
+    std::vector<char> extended(aoff[nseq], 0);
+    for (int k = 0; k < numL; k++) tl[aoff[allL[k].seqid] + allL[k].regid] = k;
+    for (int k = 0; k < numR; k++) tr[aoff[allR[k].seqid] + allR[k].regid] = k;
+
+    std::vector<std::vector<B6Seed>> ord(nseq);
+    std::vector<std::vector<int>> cfirst(nseq);
+    size_t wi = 0;
+    for (int l = 0; l < nseq; l++) {
+        const uint32_t *srtg = srtgg + soff[l];
+        mem_chain_v *chn = &chain_ar[l];
+        for (int j = 0, s_start = 0; j < chn->n; j++) {
+            mem_chain_t *c = &chn->a[j];
+            cfirst[l].push_back(ord[l].size());
+            int64_t w0 = 0, w1 = 0;
+            if (c->n > 0) { w0 = win[wi]; w1 = win[wi + 1]; wi += 2; }
+            for (int k = c->n - 1; k >= 0; k--)
+                ord[l].push_back(B6Seed{c, k, &c->seeds[srtg[s_start + k]], w0, w1, B6_UND, 0});
+            s_start += c->n;
+        }
+    }
+    // Same decisions as b6_decide (which BWAOPT_B6_SIM checks against the
+    // purge loop), organised per chain: seeds of one chain share a window, so
+    // "blocked" needs one window test per chain with open (undecided or
+    // pending) seeds, and "contained" only looks at the finished alignments.
+    std::vector<int> open, fin;
+    for (int wave = 0; wave <= W; wave++) {
+        int nL = 0, nR = 0;
+#ifdef BWAOPT_EXPERIMENTAL
+        uint64_t t0 = __rdtsc();
+#endif
+        for (int l = 0; l < nseq; l++) {
+            std::vector<B6Seed> &o = ord[l];
+            const uint32_t *srtg = srtgg + soff[l];
+            mem_chain_v *chn = &chain_ar[l];
+            const mem_alnreg_v *av = &av_v[l];
+            const int l_query = seq_[l].l_seq;
+            fin.clear();
+            for (int q = 0; q < (int)o.size(); q++)
+                if (o[q].st == B6_KEEP && o[q].wave < wave) fin.push_back(q);
+            open.assign(chn->n, 0);
+            for (int j = 0, q = 0, s_start = 0; j < chn->n; j++) {
+                mem_chain_t *c = &chn->a[j];
+                const uint32_t *srt2 = srtg + s_start;
+                s_start += c->n;
+                int open_before = 0;   // open seeds of this chain before q
+                for (int kk = 0; kk < c->n; kk++, q++) {
+                    if (o[q].st == B6_PURGE) continue;
+                    if (o[q].st == B6_KEEP) continue;   // finished in an earlier wave
+                    int d = B6_KEEP;
+                    if (wave < W) {
+                        const mem_seed_t *sd = o[q].s;
+                        bool contained = false;
+                        for (int f : fin) {
+                            if (f >= q) break;
+                            if (b6_cond(opt, sd, &av->a[o[f].s->aln], l_query)) { contained = true; break; }
+                        }
+                        if (!contained) {
+                            bool in_own = sd->rbeg >= o[q].w0 && sd->rbeg + sd->len <= o[q].w1;
+                            bool blocked = open_before > 0 && in_own;
+                            for (int j2 = 0; j2 < j && !blocked; j2++) {
+                                if (open[j2] == 0) continue;
+                                const B6Seed &h = o[cfirst[l][j2]];
+                                if (sd->rbeg >= h.w0 && sd->rbeg + sd->len <= h.w1) blocked = true;
+                            }
+                            d = blocked ? B6_BLOCKED : B6_KEEP;
+                        } else {
+                            d = B6_PURGE;
+                            int k = o[q].k;
+                            for (int v = k + 1; v < c->n; ++v) {
+                                int e = cfirst[l][j] + (c->n - 1 - v);
+                                if (o[e].st == B6_PURGE) continue;
+                                const mem_seed_t *t = &c->seeds[srt2[v]];
+                                if (t->len < sd->len * .95) continue;
+                                bool hit = (sd->qbeg <= t->qbeg && sd->qbeg + sd->len - t->qbeg >= sd->len>>2 &&
+                                            t->qbeg - sd->qbeg != t->rbeg - sd->rbeg) ||
+                                           (t->qbeg <= sd->qbeg && t->qbeg + t->len - sd->qbeg >= sd->len>>2 &&
+                                            sd->qbeg - t->qbeg != sd->rbeg - t->rbeg);
+                                if (hit) { d = o[e].st == B6_UND ? B6_BLOCKED : B6_KEEP; break; }
+                            }
+                        }
+                    }
+                    if (d == B6_PURGE) { o[q].st = B6_PURGE; continue; }
+                    open_before++;                   // undecided or pending
+                    if (d != B6_KEEP) continue;
+                    o[q].st = B6_KEEP; o[q].wave = wave;
+                    int a = aoff[l] + o[q].s->aln;
+                    extended[a] = 1;
+                    if (tl[a] >= 0) arL[nL++] = allL[tl[a]];
+                    if (tr[a] >= 0) arR[nR++] = allR[tr[a]];
+                }
+                open[j] = open_before;
+            }
+        }
+#ifdef BWAOPT_EXPERIMENTAL
+        uint64_t t1 = __rdtsc();
+#endif
+        if (nL + nR > 0) extend(nL, nR);
+#ifdef BWAOPT_EXPERIMENTAL
+        uint64_t t2 = __rdtsc();
+        bsw_lazy_ticks[0] += t1 - t0; bsw_lazy_ticks[1] += t2 - t1;
+        bsw_lazy_ticks[2 + (wave < 3 ? wave : 3)] += nL + nR;
+        bsw_lazy_ticks[8 + (wave < 3 ? wave : 3)] += t2 - t1;
+#endif
+    }
+    return extended;
+}
+
+
+// Per-thread BandedPairWiseSW objects for the left and right extensions,
+// owned by the run's mem_cache (mmc->bsw[tid]; fastmap.cpp frees them after
+// the workers have joined).  The scoring matrix is copied into the cache and
+// the key covers all constructor arguments including the matrix contents, so
+// a different or reallocated mem_opt_t gets fresh objects.  The DP and SoA
+// buffers carry no state that matters between groups (F[ncol] is zeroed).
+struct bsw_cache {
+    BandedPairWiseSW *obj[2] = {NULL, NULL};
+    int key[2][9];
+    int8_t mat[2][25];
+};
+void bsw_cache_free(bsw_cache *c)
+{
+    if (c == NULL) return;
+    delete c->obj[0]; delete c->obj[1];
+    delete c;
+}
+static BandedPairWiseSW &bsw_get(mem_cache *mmc, int tid, int side, const mem_opt_t *opt)
+{
+    if (mmc->bsw[tid] == NULL) mmc->bsw[tid] = new bsw_cache;
+    bsw_cache *c = mmc->bsw[tid];
+    int key[9] = {opt->o_del, opt->e_del, opt->o_ins, opt->e_ins, opt->zdrop,
+                  side ? opt->pen_clip3 : opt->pen_clip5, opt->a, opt->b, 1};
+    BandedPairWiseSW *&o = c->obj[side];
+    if (o == NULL || memcmp(c->key[side], key, sizeof(key)) || memcmp(c->mat[side], opt->mat, 25)) {
+        delete o;
+        memcpy(c->key[side], key, sizeof(key));
+        memcpy(c->mat[side], opt->mat, 25);
+        o = new BandedPairWiseSW(opt->o_del, opt->e_del, opt->o_ins, opt->e_ins, opt->zdrop,
+                                 side ? opt->pen_clip3 : opt->pen_clip5, c->mat[side], opt->a, opt->b, 1);
+    }
+    return *o;
+}
+
+/* ---- When may BSW batches be regrouped? ----
+ * Lazy extension and the (len2/4, len1) task order change which tasks share
+ * a SIMD group.  With F[ncol] zeroed a task's result is independent of its
+ * group as long as the stock kernel arithmetic does not wrap (a wrapped value
+ * can survive in a column that only a group with a longer query computes).
+ * A run uses them only if, for its scoring parameters, no routable 8/16-bit
+ * task can wrap (T = 127 / 32767, B = -128 / -32768; sequences shorter than
+ * T + 1):
+ *  - a, b, o >= 0, e >= 1, and a, b, o+e <= T;
+ *  - m11 - (o+e) >= 1 - b - (o+e) >= B, and for N 1 - 1 - (o+e) >= B;
+ *  - the stock wrappers' first-column values h0 - o_del - k*e_del for
+ *    k <= T-1, computed without clamping, are >= B for every h0 >= hmin =
+ *    min_seed_len * a: every seed is at least min_seed_len long (checked per
+ *    block in mem_chain2aln) and a right extension starts from at least its
+ *    seed's score;
+ *  - every other value lies in [0, h0 + a*min(len1, len2)] <= T (routing),
+ *    or, for E/F/m11 - (o+e), in [1 - b - (o+e), T].
+ * Otherwise (or on non-AVX-512 builds) the stock schedule and order are used
+ * for the whole run. */
+int bsw_params_batch_independent(const mem_opt_t *opt)
+{
+#if !__AVX512BW__
+    return 0;
+#else
+    const int64_t a = opt->a, b = opt->b, amb = 1;
+    const int64_t oi = opt->o_ins, ei = opt->e_ins, od = opt->o_del, ed = opt->e_del;
+    if (a < 0 || b < 0 || oi < 0 || od < 0 || ei < 1 || ed < 1) return 0;
+    if (opt->min_seed_len < 1) return 0;
+    const int64_t hmin = (int64_t) opt->min_seed_len * a;
+    const int64_t T[2] = {127, 32767}, B[2] = {-128, -32768};
+    for (int k = 0; k < 2; k++) {
+        if (a > T[k] || b > T[k] || oi + ei > T[k] || od + ed > T[k]) return 0;
+        if (1 - b - (oi + ei) < B[k] || 1 - b - (od + ed) < B[k]) return 0;
+        if (1 - amb - (oi + ei) < B[k] || 1 - amb - (od + ed) < B[k]) return 0;
+        if (hmin - od - (T[k] - 1) * ed < B[k]) return 0;
+    }
+    return 1;
+#endif
+}
+
+
+// Order of the tasks given to the 8/16-bit kernels: by (len2 / 4, len1)
+// instead of stock's len1 alone.  Lanes of one SIMD group then have similar
+// query lengths and therefore similar bands, so fewer computed lane-cells are
+// outside a lane's band (about 14% less kernel time on GRCh38 tasks).  Exact:
+// a task's result does not depend on the other tasks of its group (F[ncol]
+// is zeroed, see smithWaterman512_16), and the post-processing of each task
+// only touches that task's alignment.
+// On the second band try, stock passes pairArray == tempArray (the retries
+// are collected in seqPairArrayAux).  Stock's len1 sort is harmless there
+// because the retries are already in len1 order; here they are not, so a
+// separate scratch array is used.
+int bsw_sort_stock_order = 0;   // tests (test/bsw/lazy_test): 1 = stock order and schedule
+std::atomic<long> bsw_second_try_tasks(0);   // tasks extended again with w << 1 (tests)
+inline void sortPairsQlen(SeqPair *pairArray, int32_t count, SeqPair *tempArray, int32_t *hist,
+                          bool regroup)
+{
+    if (!regroup) { sortPairsLen(pairArray, count, tempArray, hist); return; }   // stock
+    std::vector<SeqPair> scratch;
+    if (tempArray == pairArray) { scratch.resize(count); tempArray = scratch.data(); }
+    sortPairsLen(pairArray, count, tempArray, hist);        // by len1 (stable)
+    const int nb = (MAX_SEQ_LEN16 >> 2) + 1;                // hist has >= nb + 1 entries
+    for (int i = 0; i <= nb; i++) hist[i] = 0;
+    for (int i = 0; i < count; i++) hist[(pairArray[i].len2 >> 2) + 1]++;
+    for (int i = 1; i <= nb; i++) hist[i] += hist[i - 1];
+    for (int i = 0; i < count; i++) tempArray[hist[pairArray[i].len2 >> 2]++] = pairArray[i];
+    for (int i = 0; i < count; i++) pairArray[i] = tempArray[i];
+}
+
 /* Restructured BSW parent function */
 #define FAC 8
 #define PFD 2
@@ -2529,6 +3001,8 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
         mech_mul(mech_mul(size_t(nseq), size_t(SEEDS_PER_READ)), size_t(FAC)), sizeof(uint32_t));
 
     size_t spos = 0;
+    int seed_len_min = INT_MAX;    // shortest seed of the block (bsw_params_batch_independent)
+    std::vector<int64_t> b6_win;   // lazy extension / B6_SIM: reference window of every chain
 
     // uint64_t timUP = __rdtsc();
     for (int l=0; l<nseq; l++)
@@ -2601,6 +3075,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                                         (uint8_t*) seqPairArrayAux);
                 assert(c->rid == rid);
             }
+            if (b6_sim_waves() || bsw_lazy_waves() > 0) { b6_win.push_back(rmax[0]); b6_win.push_back(rmax[1]); }
 
             _mm_prefetch((const char*) rseq, _MM_HINT_NTA);
             // _mm_prefetch((const char*) rseq + 64, _MM_HINT_NTA);
@@ -2632,6 +3107,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
             for (int k=c->n-1; k >= 0; k--)
             {
                 s = &c->seeds[(uint32_t)srt[k]];
+                if (s->len < seed_len_min) seed_len_min = s->len;
 
                 mem_alnreg_t *a;
                 // a = kv_pushp(mem_alnreg_t, *av);
@@ -2865,6 +3341,17 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
     // tprof[MEM_ALN2_UP][tid] += __rdtsc() - timUP;
 
 
+    // Regrouping (lazy waves, task order) only where every task is proven
+    // free of signed wraps (bsw_params_batch_independent); otherwise this
+    // block runs the stock schedule and order.
+    const bool indep = bsw_regroup_enabled() && !bsw_sort_stock_order &&
+                       bsw_params_batch_independent(opt) && seed_len_min >= opt->min_seed_len;
+    // Left and right extension of the tasks in seqPairArrayLeft128[0, numPairsLeft)
+    // and seqPairArrayRight128[0, numPairsRight) (the stock code, unchanged).
+#if !__AVX512BW__
+    std::optional<BandedPairWiseSW> bswStockL, bswStockR;
+#endif
+    auto bsw_extend = [&](int numPairsLeft, int numPairsRight) {
     int32_t *hist = (int32_t *)_mm_malloc((MAX_SEQ_LEN8 + MAX_SEQ_LEN16 + 32) *
                                           sizeof(int32_t), 64);
 
@@ -2880,13 +3367,23 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
 
     // Now, process all the collected seq-pairs
     // First, left alignment, move out these calls
-    BandedPairWiseSW bswLeft(opt->o_del, opt->e_del, opt->o_ins,
-                             opt->e_ins, opt->zdrop, opt->pen_clip5,
-                             opt->mat, opt->a, opt->b, nthreads);
-
-    BandedPairWiseSW bswRight(opt->o_del, opt->e_del, opt->o_ins,
-                              opt->e_ins, opt->zdrop, opt->pen_clip3,
-                              opt->mat, opt->a, opt->b, nthreads);
+#if __AVX512BW__
+    BandedPairWiseSW &bswLeft = bsw_get(mmc, tid, 0, opt);    // stock: constructed here per call
+    BandedPairWiseSW &bswRight = bsw_get(mmc, tid, 1, opt);
+    // Grouped (not stock) mode: padding lanes start from h0 = 0 instead of a
+    // stale value left in the task array.
+    bswLeft.zero_padding_h0 = bswRight.zero_padding_h0 = indep;
+#else
+    // Other ISAs: stock construction point; the objects live until the
+    // function returns, as stock's locals (bsw_stock_objs below).
+    bswStockL.reset(); bswStockR.reset();
+    bswStockL.emplace(opt->o_del, opt->e_del, opt->o_ins, opt->e_ins, opt->zdrop,
+                      opt->pen_clip5, opt->mat, opt->a, opt->b, nthreads);
+    bswStockR.emplace(opt->o_del, opt->e_del, opt->o_ins, opt->e_ins, opt->zdrop,
+                      opt->pen_clip3, opt->mat, opt->a, opt->b, nthreads);
+    BandedPairWiseSW &bswLeft = *bswStockL;
+    BandedPairWiseSW &bswRight = *bswStockR;
+#endif
 
     int i;
     // Left
@@ -2905,6 +3402,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                                        nump,
                                        nthreads,
                                        w);
+        bsw_dump(opt, 0, 0, w, pair_ar, nump, seqBufLeftRef, seqBufLeftQer);
         // tprof[PE5][tid] += nump;
         // tprof[PE6][tid] ++;
         // tprof[MEM_ALN2_B][tid] += __rdtsc() - tim;
@@ -2966,7 +3464,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
 #if ((!__AVX512BW__) && (!__AVX2__) && (!__SSE2__))
         bswLeft.scalarBandedSWAWrapper(pair_ar, seqBufLeftRef, seqBufLeftQer, nump, nthreads, w);
 #else
-        sortPairsLen(pair_ar, nump, seqPairArrayAux, hist);
+        sortPairsQlen(pair_ar, nump, seqPairArrayAux, hist, indep);
         bswLeft.getScores16(pair_ar,
                             seqBufLeftRef,
                             seqBufLeftQer,
@@ -2974,8 +3472,10 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                             nthreads,
                             w);
 #endif
+        bsw_dump(opt, 0, 16, w, pair_ar, nump, seqBufLeftRef, seqBufLeftQer);
 
         tprof[PE5][tid] += nump;
+        if (i > 0) bsw_second_try_tasks.fetch_add(nump, std::memory_order_relaxed);
         tprof[PE6][tid] ++;
         // tprof[MEM_ALN2_B][tid] += __rdtsc() - tim;
 
@@ -3035,7 +3535,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
 #if ((!__AVX512BW__) && (!__AVX2__) && (!__SSE2__))
         bswLeft.scalarBandedSWAWrapper(pair_ar, seqBufLeftRef, seqBufLeftQer, nump, nthreads, w);
 #else
-        sortPairsLen(pair_ar, nump, seqPairArrayAux, hist);
+        sortPairsQlen(pair_ar, nump, seqPairArrayAux, hist, indep);
         bswLeft.getScores8(pair_ar,
                            seqBufLeftRef,
                            seqBufLeftQer,
@@ -3043,8 +3543,10 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                            nthreads,
                            w);
 #endif
+        bsw_dump(opt, 0, 8, w, pair_ar, nump, seqBufLeftRef, seqBufLeftQer);
 
         tprof[PE1][tid] += nump;
+        if (i > 0) bsw_second_try_tasks.fetch_add(nump, std::memory_order_relaxed);
         tprof[PE2][tid] ++;
         // tprof[MEM_ALN2_D][tid] += __rdtsc() - tim;
 
@@ -3121,6 +3623,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                         nump,
                         nthreads,
                         w);
+        bsw_dump(opt, 1, 0, w, pair_ar, nump, seqBufRightRef, seqBufRightQer);
         // tprof[PE7][tid] += nump;
         // tprof[PE8][tid] ++;
         // tprof[MEM_ALN2_C][tid] += __rdtsc() - tim;
@@ -3179,7 +3682,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
 #if ((!__AVX512BW__) && (!__AVX2__) && (!__SSE2__))
         bswRight.scalarBandedSWAWrapper(pair_ar, seqBufRightRef, seqBufRightQer, nump, nthreads, w);
 #else
-        sortPairsLen(pair_ar, nump, seqPairArrayAux, hist);
+        sortPairsQlen(pair_ar, nump, seqPairArrayAux, hist, indep);
         bswRight.getScores16(pair_ar,
                              seqBufRightRef,
                              seqBufRightQer,
@@ -3187,8 +3690,10 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                              nthreads,
                              w);
 #endif
+        bsw_dump(opt, 1, 16, w, pair_ar, nump, seqBufRightRef, seqBufRightQer);
 
         tprof[PE7][tid] += nump;
+        if (i > 0) bsw_second_try_tasks.fetch_add(nump, std::memory_order_relaxed);
         tprof[PE8][tid] ++;
         // tprof[MEM_ALN2_C][tid] += __rdtsc() - tim;
 
@@ -3250,7 +3755,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
 #if ((!__AVX512BW__) && (!__AVX2__) && (!__SSE2__))
         bswRight.scalarBandedSWAWrapper(pair_ar, seqBufRightRef, seqBufRightQer, nump, nthreads, w);
 #else
-        sortPairsLen(pair_ar, nump, seqPairArrayAux, hist);
+        sortPairsQlen(pair_ar, nump, seqPairArrayAux, hist, indep);
         bswRight.getScores8(pair_ar,
                             seqBufRightRef,
                             seqBufRightQer,
@@ -3258,8 +3763,10 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                             nthreads,
                             w);
 #endif
+        bsw_dump(opt, 1, 8, w, pair_ar, nump, seqBufRightRef, seqBufRightQer);
 
         tprof[PE3][tid] += nump;
+        if (i > 0) bsw_second_try_tasks.fetch_add(nump, std::memory_order_relaxed);
         tprof[PE4][tid] ++;
         // tprof[MEM_ALN2_E][tid] += __rdtsc() - tim;
         int num = 0;
@@ -3306,6 +3813,22 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
     }
 
     _mm_free(hist);
+    };
+
+    std::vector<char> lazy_ext;   // lazy extension: extended alignment slots
+    if (!indep || bsw_lazy_waves() <= 0 || b6_sim_waves()) {   // B6_SIM needs every extension
+#ifdef BWAOPT_EXPERIMENTAL
+        uint64_t t0 = __rdtsc();
+#endif
+        bsw_extend(numPairsLeft, numPairsRight);
+#ifdef BWAOPT_EXPERIMENTAL
+        bsw_full_ticks += __rdtsc() - t0;
+#endif
+    }
+    else
+        lazy_ext = bsw_lazy_extend(opt, seq_, nseq, chain_ar, av_v, srtgg, lim_g, b6_win,
+                        seqPairArrayLeft128, numPairsLeft, seqPairArrayRight128, numPairsRight,
+                        bsw_extend);
     // tprof[CRIGHT][tid] += __rdtsc() - timR;
 
     if (numPairsLeft >= *wsize_pair || numPairsRight >= *wsize_pair)
@@ -3321,6 +3844,29 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
     lim_g[0] = 0;
     for (int l=1; l<nseq; l++)
         lim_g[l] += lim_g[l-1];
+
+#ifdef BWAOPT_EXPERIMENTAL
+    // BWAOPT_B6_SIM: simulate the lazy schedule on the finished extensions.
+    std::vector<std::vector<B6Seed>> b6_dec;
+    if (b6_sim_waves()) {
+        b6_dec.resize(nseq);
+        size_t wi = 0;
+        for (int l = 0; l < nseq; l++) {
+            uint32_t *srtg = srtgg + lim_g[l];
+            mem_chain_v *chn = &chain_ar[l];
+            std::vector<B6Seed> &o = b6_dec[l];
+            for (int j = 0, s_start = 0; j < chn->n; j++) {
+                mem_chain_t *c = &chn->a[j];
+                int64_t w0 = 0, w1 = 0;
+                if (c->n > 0) { w0 = b6_win[wi]; w1 = b6_win[wi + 1]; wi += 2; }
+                for (int k = c->n - 1; k >= 0; k--)
+                    o.push_back(B6Seed{c, k, &c->seeds[srtg[s_start + k]], w0, w1, B6_UND, 0});
+                s_start += c->n;
+            }
+            b6_simulate_read(opt, o, srtg, chn, &av_v[l], seq_[l].l_seq, b6_sim_waves());
+        }
+    }
+#endif
 
     // uint64_t tim = __rdtsc();
     int *lim = (int *) calloc(BATCH_SIZE, sizeof(int));
@@ -3413,6 +3959,41 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
             }
         }
     }
+    if (!lazy_ext.empty()) {
+        // Lazy extension skipped only seeds the purge loop has now purged.
+        for (int l = 0, a = 0; l < nseq; l++)
+            for (size_t i = 0; i < av_v[l].n; i++, a++)
+                if (!lazy_ext[a] && !(av_v[l].a[i].qb == -1 && av_v[l].a[i].qe == -1)) {
+                    fprintf(stderr, "[BSW] lazy extension: unextended seed kept (read %d, slot %zu)\n", l, i);
+                    exit(EXIT_FAILURE);
+                }
+    }
+#ifdef BWAOPT_EXPERIMENTAL
+    if (b6_sim_waves()) {
+        static pthread_once_t once = PTHREAD_ONCE_INIT;
+        pthread_once(&once, []() { atexit(b6_report); });
+        long n[16] = {0};
+        for (int l = 0; l < nseq; l++) {
+            int l_query = seq_[l].l_seq, maxwave = 0;
+            for (auto &x : b6_dec[l]) {
+                const mem_alnreg_t *ar = &av_v[l].a[x.s->aln];
+                bool purged = ar->qb == -1 && ar->qe == -1;
+                int tasks = (x.s->qbeg > 0) + (x.s->qbeg + x.s->len != l_query);
+                n[B6_SEEDS]++; n[B6_TASKS] += tasks;
+                if (purged) n[B6_PURGED]++;
+                if (x.st == B6_PURGE) { n[B6_PURGED_LAZY]++; if (!purged) n[B6_MISMATCH]++; continue; }
+                if (x.st == B6_KEEP && purged) n[B6_MISMATCH]++;
+                if (x.st == B6_UND) n[B6_SPEC]++;
+                n[B6_TASKS_LAZY] += tasks;
+                n[x.wave == 0 ? B6_WAVE0_TASKS : x.wave == 1 ? B6_WAVE1_TASKS :
+                  x.wave == 2 ? B6_WAVE2_TASKS : B6_WAVE3P_TASKS] += tasks;
+                if (x.wave > maxwave) maxwave = x.wave;
+            }
+            n[B6_READS]++; n[B6_MAXWAVE_SUM] += maxwave;
+        }
+        for (int k = 0; k < 16; k++) b6_cnt[k] += n[k];
+    }
+#endif
     // Sorting buffers are retained by this worker.
     // srt is retained by this worker.
     free(lim);

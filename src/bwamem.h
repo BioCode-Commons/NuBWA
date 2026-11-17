@@ -183,10 +183,12 @@ typedef struct {
 } smem_aux_t;
 
 struct mech_scratch;
+struct bsw_cache;   // bwamem.cpp: per-thread BandedPairWiseSW objects of one run
 
 typedef struct
 {
     mech_scratch *scratch[MAX_THREADS];
+    bsw_cache *bsw[MAX_THREADS];   // created on first use, freed by bsw_cache_free
     SeqPair *seqPairArrayAux[MAX_THREADS];
     SeqPair *seqPairArrayLeft128[MAX_THREADS];
     SeqPair *seqPairArrayRight128[MAX_THREADS];
@@ -305,6 +307,9 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                           const mem_alnreg_t *a, int l_ms, const uint8_t *ms,
                           mem_alnreg_v *ma, kswr_t **myaln, int32_t gcnt,
                           int32_t *gar, mem_cache *mmc, int tid);
+
+void bsw_cache_free(bsw_cache *c);
+int bsw_params_batch_independent(const mem_opt_t *opt);
 
 int mem_sam_pe(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
                const mem_pestat_t pes[4], uint64_t id, bseq1_t s[2],
