@@ -160,6 +160,10 @@ public:
                            bool sw, int tid);
 
 	kswq_t* ksw_qinit(int size, int qlen, uint8_t *query, int m, const int8_t *mat);
+	// true if this object's buffers can hold batches up to these lengths
+	bool fits(int32_t refLen, int32_t qerLen) const {
+		return refLen + 16 <= maxRefLen && qerLen + 16 <= maxQerLen;
+	}
 	
 private:
 #if __AVX512BW__
@@ -229,6 +233,8 @@ private:
 	int16_t *H16_0, *H16_max, *H16_1;
 	int16_t *rowMax16;
 	int32_t maxRefLen, maxQerLen;
+	uint8_t *soa1, *soa2;  // SoA staging buffers reused by every batch
+	int soaThreads;
 	
 	int g_qmax;
 	int64_t sort1Ticks;

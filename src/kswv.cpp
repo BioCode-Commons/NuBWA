@@ -147,6 +147,13 @@ kswv::kswv(const int o_del, const int e_del, const int o_ins,
     H16_max = (int16_t *)_mm_malloc(this->maxQerLen * SIMD_WIDTH16 * numThreads * sizeof(int16_t), 64);
     rowMax16 = (int16_t *)_mm_malloc(this->maxRefLen * SIMD_WIDTH16 * numThreads * sizeof(int16_t), 64);
 
+    // SoA staging buffers for the batch wrappers: 64 bytes per row/column
+    // (SIMD_WIDTH8 x uint8 == SIMD_WIDTH16 x int16).
+    this->soaThreads = numThreads;
+    soa1 = (uint8_t *)_mm_malloc((size_t)this->maxRefLen * 64 * numThreads, 64);
+    soa2 = (uint8_t *)_mm_malloc((size_t)this->maxQerLen * 64 * numThreads, 64);
+    assert(soa1 != NULL && soa2 != NULL);
+
     F8 = (uint8_t*) F16;
     H8_0 = (uint8_t*) H16_0;
     H8_1 = (uint8_t*) H16_1;
@@ -158,6 +165,7 @@ kswv::kswv(const int o_del, const int e_del, const int o_ins,
 kswv::~kswv() {
     _mm_free(F16); _mm_free(H16_0); _mm_free(H16_max); _mm_free(H16_1);
     _mm_free(rowMax16);
+    _mm_free(soa1); _mm_free(soa2);
 }
 
 
@@ -187,11 +195,10 @@ void kswv::kswvBatchWrapper8(SeqPair *pairArray,
 #if RDT
     st1 = __rdtsc();
 #endif
-    uint8_t *seq1SoA = NULL;
-    seq1SoA = (uint8_t *)_mm_malloc(this->maxRefLen * SIMD_WIDTH8 * numThreads * sizeof(uint8_t), 64);
-    
-    uint8_t *seq2SoA = NULL;
-    seq2SoA = (uint8_t *)_mm_malloc(this->maxQerLen * SIMD_WIDTH8 * numThreads * sizeof(uint8_t), 64);
+    // per-object SoA buffers (allocated once in the constructor)
+    assert(numThreads <= this->soaThreads);
+    uint8_t *seq1SoA = this->soa1;
+    uint8_t *seq2SoA = this->soa2;
     
     assert(seq1SoA != NULL);
     assert(seq2SoA != NULL);
@@ -366,8 +373,6 @@ void kswv::kswvBatchWrapper8(SeqPair *pairArray,
 #endif
     
     // free mem
-    _mm_free(seq1SoA);
-    _mm_free(seq2SoA);
     
     return;
 }
@@ -739,11 +744,10 @@ void kswv::kswvBatchWrapper16(SeqPair *pairArray,
     st1 = __rdtsc();
 #endif
     
-    int16_t *seq1SoA = NULL;
-    seq1SoA = (int16_t *)_mm_malloc(this->maxRefLen * SIMD_WIDTH16 * numThreads * sizeof(int16_t), 64);
-    
-    int16_t *seq2SoA = NULL;
-    seq2SoA = (int16_t *)_mm_malloc(this->maxQerLen * SIMD_WIDTH16 * numThreads * sizeof(int16_t), 64);
+    // per-object SoA buffers (allocated once in the constructor)
+    assert(numThreads <= this->soaThreads);
+    int16_t *seq1SoA = (int16_t *) this->soa1;
+    int16_t *seq2SoA = (int16_t *) this->soa2;
 
     assert(seq1SoA != NULL);
     assert(seq2SoA != NULL);    
@@ -930,8 +934,6 @@ void kswv::kswvBatchWrapper16(SeqPair *pairArray,
     sort2Ticks = st5 - st4;
 #endif
     // free mem
-    _mm_free(seq1SoA);
-    _mm_free(seq2SoA);
     return; 
 }
 
