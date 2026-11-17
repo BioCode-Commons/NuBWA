@@ -2729,6 +2729,11 @@ static std::vector<char> bsw_lazy_extend(const mem_opt_t *opt, bseq1_t *seq_, in
             s_start += c->n;
         }
     }
+    // Same decisions as b6_decide (which BWAOPT_B6_SIM checks against the
+    // purge loop), organised per chain: seeds of one chain share a window, so
+    // "blocked" needs one window test per chain with open (undecided or
+    // pending) seeds, and "contained" only looks at the finished alignments.
+    std::vector<int> open, fin;
     for (int wave = 0; wave <= W; wave++) {
         int nL = 0, nR = 0;
         uint64_t t0 = __rdtsc();
@@ -2736,22 +2741,63 @@ static std::vector<char> bsw_lazy_extend(const mem_opt_t *opt, bseq1_t *seq_, in
             std::vector<B6Seed> &o = ord[l];
             const uint32_t *srtg = srtgg + soff[l];
             mem_chain_v *chn = &chain_ar[l];
+            const mem_alnreg_v *av = &av_v[l];
+            const int l_query = seq_[l].l_seq;
+            fin.clear();
+            for (int q = 0; q < (int)o.size(); q++)
+                if (o[q].st == B6_KEEP && o[q].wave < wave) fin.push_back(q);
+            open.assign(chn->n, 0);
             for (int j = 0, q = 0, s_start = 0; j < chn->n; j++) {
+                mem_chain_t *c = &chn->a[j];
                 const uint32_t *srt2 = srtg + s_start;
-                s_start += chn->a[j].n;
-                for (int kk = 0; kk < chn->a[j].n; kk++, q++) {
-                    if (o[q].st != B6_UND) continue;
+                s_start += c->n;
+                int open_before = 0;   // open seeds of this chain before q
+                for (int kk = 0; kk < c->n; kk++, q++) {
+                    if (o[q].st == B6_PURGE) continue;
+                    if (o[q].st == B6_KEEP) continue;   // finished in an earlier wave
+                    int d = B6_KEEP;
                     if (wave < W) {
-                        int d = b6_decide(opt, o, q, srt2, cfirst[l][j], &av_v[l], seq_[l].l_seq, wave);
-                        if (d == B6_PURGE) { o[q].st = B6_PURGE; continue; }
-                        if (d != B6_KEEP) continue;
+                        const mem_seed_t *sd = o[q].s;
+                        bool contained = false;
+                        for (int f : fin) {
+                            if (f >= q) break;
+                            if (b6_cond(opt, sd, &av->a[o[f].s->aln], l_query)) { contained = true; break; }
+                        }
+                        if (!contained) {
+                            bool in_own = sd->rbeg >= o[q].w0 && sd->rbeg + sd->len <= o[q].w1;
+                            bool blocked = open_before > 0 && in_own;
+                            for (int j2 = 0; j2 < j && !blocked; j2++) {
+                                if (open[j2] == 0) continue;
+                                const B6Seed &h = o[cfirst[l][j2]];
+                                if (sd->rbeg >= h.w0 && sd->rbeg + sd->len <= h.w1) blocked = true;
+                            }
+                            d = blocked ? B6_BLOCKED : B6_KEEP;
+                        } else {
+                            d = B6_PURGE;
+                            int k = o[q].k;
+                            for (int v = k + 1; v < c->n; ++v) {
+                                int e = cfirst[l][j] + (c->n - 1 - v);
+                                if (o[e].st == B6_PURGE) continue;
+                                const mem_seed_t *t = &c->seeds[srt2[v]];
+                                if (t->len < sd->len * .95) continue;
+                                bool hit = (sd->qbeg <= t->qbeg && sd->qbeg + sd->len - t->qbeg >= sd->len>>2 &&
+                                            t->qbeg - sd->qbeg != t->rbeg - sd->rbeg) ||
+                                           (t->qbeg <= sd->qbeg && t->qbeg + t->len - sd->qbeg >= sd->len>>2 &&
+                                            sd->qbeg - t->qbeg != sd->rbeg - t->rbeg);
+                                if (hit) { d = o[e].st == B6_UND ? B6_BLOCKED : B6_KEEP; break; }
+                            }
+                        }
                     }
+                    if (d == B6_PURGE) { o[q].st = B6_PURGE; continue; }
+                    open_before++;                   // undecided or pending
+                    if (d != B6_KEEP) continue;
                     o[q].st = B6_KEEP; o[q].wave = wave;
                     int a = aoff[l] + o[q].s->aln;
                     extended[a] = 1;
                     if (tl[a] >= 0) arL[nL++] = allL[tl[a]];
                     if (tr[a] >= 0) arR[nR++] = allR[tr[a]];
                 }
+                open[j] = open_before;
             }
         }
         uint64_t t1 = __rdtsc();
