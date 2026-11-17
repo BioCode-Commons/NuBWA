@@ -1,5 +1,5 @@
 #!/bin/bash
-# P5 SAM-stage equivalence tests. Usage: test/p5/run_tests.sh [build_dir]
+# P5 SAM-stage and P6 kswv equivalence tests. Usage: test/p5/run_tests.sh [build_dir]
 # Needs libbwa.a from a normal `make arch=avx512` in the repository root.
 set -euo pipefail
 T=$(cd "$(dirname "$0")" && pwd); R=$(cd "$T/../.." && pwd)
@@ -17,6 +17,7 @@ for v in plain asan; do
   $CXX $F $X -I"$B" -Dkswv=kswv_stock -c "$B/kswv_stock.cpp" -o "$B/kswv_stock.$v.o"
   $CXX $F $X -c "$R/src/kswv.cpp" -o "$B/kswv_p5.$v.o"
   $CXX $F $X -I"$B" "$T/kswv_test.cpp" "$B/kswv_stock.$v.o" "$B/kswv_p5.$v.o" -o "$B/kswv_test.$v"
+  $CXX $F $X -I"$B" "$T/kswv8_test.cpp" "$B/kswv_stock.$v.o" "$B/kswv_p5.$v.o" -o "$B/kswv8_test.$v"
 done
 "$B/sort_exact_test"
 "$B/rescue_util_test"
@@ -25,4 +26,8 @@ done
 ASAN_OPTIONS=detect_leaks=0 "$B/kswv_test.asan" > "$B/kswv_test.asan.log" 2>&1 || { cat "$B/kswv_test.asan.log"; echo "FAIL kswv_test (ASan)"; exit 1; }
 grep -q "kswv_test OK" "$B/kswv_test.asan.log" && ! grep -q "Sanitizer" "$B/kswv_test.asan.log" || { cat "$B/kswv_test.asan.log"; exit 1; }
 echo "kswv_test (ASan) OK"
+"$B/kswv8_test.plain" ${KSWV8_ITERS:-12000}
+ASAN_OPTIONS=detect_leaks=0 "$B/kswv8_test.asan" ${KSWV8_ASAN_ITERS:-2000} > "$B/kswv8_test.asan.log" 2>&1 || { cat "$B/kswv8_test.asan.log"; echo "FAIL kswv8_test (ASan)"; exit 1; }
+grep -q "kswv8_test OK" "$B/kswv8_test.asan.log" && ! grep -q "Sanitizer" "$B/kswv8_test.asan.log" || { cat "$B/kswv8_test.asan.log"; exit 1; }
+echo "kswv8_test (ASan) OK: $(tail -1 "$B/kswv8_test.asan.log")"
 echo "ALL P5 TESTS PASSED"

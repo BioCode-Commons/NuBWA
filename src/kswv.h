@@ -123,6 +123,71 @@ const kswr_t g_defr = { 0, -1, -1, -1, -1, -1, -1 };
 
 #endif
 
+#if __AVX512BW__
+#include <immintrin.h>
+/* Row-major SoA staging for the 8-bit batch kernel: 64 byte sequences
+ * (lanes) are transposed into rows of 64 bytes, row k at dst + 64 k, written
+ * for k = 0 .. nrows-1 (dst 64-byte aligned). Lane j of row k is
+ *   src[j][k]  (byte 4 replaced by ambN when mapN)   for k < len[j],
+ *   5 (DUMMY5)                                         for len[j] <= k < dend[j] (dend may be NULL),
+ *   0xFF                                               otherwise.
+ * Only src[j][0 .. len[j]-1] is read (masked loads). Same bytes as the
+ * scalar per-element fill it replaces, 64x64 tiles transposed in registers. */
+namespace kswv_soa {
+static inline uint64_t lowmask(long n) {
+    return n <= 0 ? 0 : n >= 64 ? ~(uint64_t)0 : (((uint64_t)1 << n) - 1);
+}
+static inline void fill64(uint8_t *dst, int nrows, const uint8_t *const src[64],
+                          const int32_t len[64], const int32_t *dend, int mapN, uint8_t ambN)
+{
+    const __m512i ff = _mm512_set1_epi8((char)0xFF), four = _mm512_set1_epi8(4);
+    const __m512i amb = _mm512_set1_epi8((char)ambN), five = _mm512_set1_epi8(5);
+    for (int k0 = 0; k0 < nrows; k0 += 64) {
+        __m512i T[64];
+        for (int g = 0; g < 4; g++) {
+            __m512i r[16], o[16];
+            for (int jj = 0; jj < 16; jj++) {
+                const int j = 16 * g + jj;
+                const uint64_t m = lowmask((long)len[j] - k0);
+                __m512i v = ff;
+                if (m) {
+                    v = _mm512_mask_loadu_epi8(ff, m, src[j] + k0);
+                    if (mapN) v = _mm512_mask_mov_epi8(v, _mm512_cmpeq_epi8_mask(v, four), amb);
+                }
+                if (dend) v = _mm512_mask_mov_epi8(v, lowmask((long)dend[j] - k0) & ~m, five);
+                r[jj] = v;
+            }
+            // 16x16 byte transpose inside each 128-bit chunk: each stage maps
+            // (register R, byte B) to (R<<1 | B>>3, (B&7)<<1 | R>>3), i.e. rotates
+            // the 8-bit index (R:B) left by one; four stages swap R and B.
+            for (int st = 0; st < 4; st++) {
+                for (int q = 0; q < 8; q++) {
+                    o[2 * q]     = _mm512_unpacklo_epi8(r[q], r[q + 8]);
+                    o[2 * q + 1] = _mm512_unpackhi_epi8(r[q], r[q + 8]);
+                }
+                for (int q = 0; q < 16; q++) r[q] = o[q];
+            }
+            for (int x = 0; x < 16; x++) T[16 * g + x] = r[x];
+        }
+        // T[16g + x], chunk c = row k0 + 16c + x, lanes 16g .. 16g+15:
+        // transpose the 4x4 grid of 128-bit chunks of T[x], T[16+x], T[32+x], T[48+x]
+        for (int x = 0; x < 16; x++) {
+            __m512i u0 = _mm512_shuffle_i64x2(T[x], T[16 + x], 0x44);
+            __m512i u1 = _mm512_shuffle_i64x2(T[x], T[16 + x], 0xEE);
+            __m512i u2 = _mm512_shuffle_i64x2(T[32 + x], T[48 + x], 0x44);
+            __m512i u3 = _mm512_shuffle_i64x2(T[32 + x], T[48 + x], 0xEE);
+            __m512i row[4] = { _mm512_shuffle_i64x2(u0, u2, 0x88), _mm512_shuffle_i64x2(u0, u2, 0xDD),
+                               _mm512_shuffle_i64x2(u1, u3, 0x88), _mm512_shuffle_i64x2(u1, u3, 0xDD) };
+            for (int c = 0; c < 4; c++) {
+                const int k = k0 + 16 * c + x;
+                if (k < nrows) _mm512_store_si512((__m512i *)(dst + (size_t)k * 64), row[c]);
+            }
+        }
+    }
+}
+}  // namespace kswv_soa
+#endif
+
 class kswv {
 public:
 
@@ -161,6 +226,9 @@ public:
 	bool fits(int32_t refLen, int32_t qerLen) const {
 		return refLen + 16 <= maxRefLen && qerLen + 16 <= maxQerLen;
 	}
+	// 8-bit blocks recomputed by the exact DP after the fast DP (tests/stats)
+	uint64_t exactReruns8;
+	bool fast8;            // fast 8-bit DP usable with these penalties
 	
 private:
 #if __AVX512BW__
@@ -232,6 +300,7 @@ private:
 	int32_t maxRefLen, maxQerLen;
 	uint8_t *soa1, *soa2;  // SoA staging buffers reused by every batch
 	uint64_t *colMask8;    // per-column masks for kswv512_u8
+	uint64_t *qslot8;      // kswv512_u8 fast DP: per-row column masks (qe)
 	int soaThreads;
 	
 	int g_qmax;
