@@ -234,7 +234,7 @@ static inline SMEM bwd_ext_simd(const CP_OCC *, const uint64_t *, const int64_t 
 
 template<int KIND, int SIMD>
 void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
-                                   int16_t *query_pos_array,
+                                   int32_t *query_pos_array,
                                    const int32_t *intv_array,
                                    const int32_t *rid_array,
                                    int32_t numItems,
@@ -504,7 +504,7 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             S.roundArena.insert(S.roundArena.end(), t.rounds->begin(), t.rounds->end());
         }
         if (KIND == KIND_ONEPOS)
-            query_pos_array[it] = (int16_t)t.nextX;
+            query_pos_array[it] = t.nextX;
     };
     // Begin item `it` in slot t; returns true if it completed immediately.
     auto begin = [&](SmemSlot &t, int32_t it) -> bool {
@@ -649,7 +649,7 @@ void FMI_search::getSMEMsAllPosBatched(const uint8_t *enc_qdb,
 }
 
 void FMI_search::getSMEMsOnePosBatched(const uint8_t *enc_qdb,
-                                       int16_t *query_pos_array,
+                                       int32_t *query_pos_array,
                                        const int32_t *min_intv_array,
                                        const int32_t *rid_array,
                                        int32_t numItems,

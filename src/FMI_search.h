@@ -104,7 +104,7 @@ class FMI_search: public indexEle
                   int64_t *numTotalSmem);
     
     void getSMEMsOnePosOneThread(uint8_t *enc_qdb,
-                                 int16_t *query_pos_array,
+                                 int32_t *query_pos_array,
                                  int32_t *min_intv_array,
                                  int32_t *rid_array,
                                  int32_t numReads,
@@ -152,7 +152,7 @@ class FMI_search: public indexEle
                                int64_t *__numTotalSmem);
 
     void getSMEMsOnePosBatched(const uint8_t *enc_qdb,
-                               int16_t *query_pos_array,
+                               int32_t *query_pos_array,
                                const int32_t *min_intv_array,
                                const int32_t *rid_array,
                                int32_t numItems,
@@ -223,7 +223,7 @@ private:
                                int64_t *count);
         SMEM backwardExt(SMEM smem, uint8_t a);
         template<int KIND, int SIMD> void smemBatchedDriver(const uint8_t *enc_qdb,
-                                                  int16_t *query_pos_array,
+                                                  int32_t *query_pos_array,
                                                   const int32_t *intv_array,
                                                   const int32_t *rid_array,
                                                   int32_t numItems,

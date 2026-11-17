@@ -674,7 +674,7 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
                        int nseq,
                        SMEM *matchArray,
                        int32_t *min_intv_ar,
-                       int16_t *query_pos_ar,
+                       int32_t *query_pos_ar,
                        uint8_t *enc_qdb,
                        int32_t *rid,
                        mem_cache *mmc,
@@ -757,6 +757,7 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
 
         rid[pos] = p->rid;
 
+        // pass-2 midpoint; int32 (stock int16 wrapped for reads >= 32768 bp)
         query_pos_ar[pos] = (end + start)>>1;
 
         assert(query_pos_ar[pos] < len);
@@ -1105,8 +1106,8 @@ int mem_kernel1_core(FMI_search *fmi,
         mmc->wsize_mem_r[tid] = mmc->wsize_mem[tid] > nseq ? mmc->wsize_mem[tid] : nseq;
         mmc->min_intv_ar[tid]  = (int32_t *) realloc(mmc->min_intv_ar[tid],
                                                      mmc->wsize_mem_r[tid] *  sizeof(int32_t));
-        mmc->query_pos_ar[tid] = (int16_t *) realloc(mmc->query_pos_ar[tid],
-                                                     mmc->wsize_mem_r[tid] *  sizeof(int16_t));
+        mmc->query_pos_ar[tid] = (int32_t *) realloc(mmc->query_pos_ar[tid],
+                                                     mmc->wsize_mem_r[tid] *  sizeof(int32_t));
         mmc->rid[tid]          = (int32_t *) realloc(mmc->rid[tid],
                                                       mmc->wsize_mem_r[tid] * sizeof(int32_t));
         assert(mmc->min_intv_ar[tid] != NULL && mmc->query_pos_ar[tid] != NULL && mmc->rid[tid] != NULL);
@@ -1114,7 +1115,7 @@ int mem_kernel1_core(FMI_search *fmi,
 
     SMEM    *matchArray   = mmc->matchArray[tid];
     int32_t *min_intv_ar  = mmc->min_intv_ar[tid];
-    int16_t *query_pos_ar = mmc->query_pos_ar[tid];
+    int32_t *query_pos_ar = mmc->query_pos_ar[tid];
     uint8_t *enc_qdb      = mmc->enc_qdb[tid];
     int32_t *rid          = mmc->rid[tid];
     int64_t  *wsize_mem   = &mmc->wsize_mem[tid];
