@@ -2,6 +2,9 @@
 # Strict identity gate: byte-for-byte equality after removing ONLY @PG header lines.
 # Exit 0 = identical, 1 = different, 2 = error (missing/empty/malformed input or a failed filter).
 # Sanity checks: file ends with a newline; no header line after the first alignment record.
+# Implementation: two filter processes write to FIFOs read by cmp; every helper is reaped
+# (on a difference, cmp exits early and the filters are killed), so nothing is left holding
+# inherited file descriptors such as the heavy lock.
 set -u
 a=$1; b=$2
 for f in "$a" "$b"; do
@@ -11,15 +14,19 @@ for f in "$a" "$b"; do
     || { echo "ERROR malformed $f"; exit 2; }
 done
 d=$(mktemp -d "${TMPDIR:-/home/wxedward/bwa-opt/tmp}/cmpstrict.XXXXXX") || exit 2
-trap 'rm -rf "$d"' EXIT
+pa=; pb=
+cleanup() { [ -n "$pa" ] && kill "$pa" 2>/dev/null; [ -n "$pb" ] && kill "$pb" 2>/dev/null; rm -rf "$d"; }
+trap cleanup EXIT
 mkfifo "$d/a" "$d/b" || exit 2
 grep -v '^@PG' "$a" > "$d/a" & pa=$!
 grep -v '^@PG' "$b" > "$d/b" & pb=$!
 cmp "$d/a" "$d/b" > "$d/cmp.out" 2>&1; rc=$?
-# Unblock any filter still writing after cmp stopped early (difference found).
-( exec 3<"$d/a"; cat <&3 >/dev/null ) 2>/dev/null & ( exec 3<"$d/b"; cat <&3 >/dev/null ) 2>/dev/null &
-wait $pa; sa=$?; wait $pb; sb=$?
-# grep: 0 = lines selected, 1 = none selected (impossible for a valid SAM), >1 = error; 141 = SIGPIPE after cmp exit.
+if [ $rc -ne 0 ]; then
+  # cmp stopped early; filters may be blocked writing to a FIFO with no reader. Kill them.
+  kill "$pa" "$pb" 2>/dev/null
+fi
+wait "$pa"; sa=$?; wait "$pb"; sb=$?; pa=; pb=
+# grep: 0 = lines selected, 1 = none selected (impossible for a valid SAM), >1 = error.
 if [ $rc -eq 0 ]; then
   if [ $sa -eq 0 ] && [ $sb -eq 0 ]; then echo "STRICT_IDENTICAL"; exit 0; fi
   echo "ERROR filter failed (grep status $sa/$sb)"; exit 2
