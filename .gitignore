@@ -3,3 +3,6 @@
 *.dSYM
 .*.swp
 a.out
+bwa-mem2*
+!bwa-mem2*/
+*.o
