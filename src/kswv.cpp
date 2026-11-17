@@ -56,6 +56,9 @@ extern uint64_t prof[10][112];
 #define AMBRQ 0xFF
 #define AMBR 4
 #define AMBQ 8
+#if AMBIG_ != AMBR
+#error "the 8-bit SoA fill copies reference bytes unmapped (AMBIG_ == AMBR)"
+#endif
 
 
 // kswv512_u8 fast DP: rows per pass, and mask slots (64 lanes + one pass)
@@ -434,31 +437,29 @@ void kswv::kswvBatchWrapper8(SeqPair *pairArray,
             int maxLen2 = 0;
 
 #if !MAINY
-            // Row-major fill (same bytes as the per-lane column fill below, which
-            // strides 64 B per base and thrashes L1 for ~1 kb windows):
-            // row k, lane j = ref[k] (AMBIG_ -> AMBR) for k < len1, else 0xFF, k <= maxLen1.
+            // Row-major SoA fill by 64x64 register transposes (kswv_soa::fill64,
+            // kswv.h). Same bytes as the per-lane column fill below (AMBIG_ is
+            // AMBR, so the reference needs no mapping): row k, lane j =
+            // ref[k] for k < len1, else 0xFF; the query rows as below.
             {
-                const uint8_t *src1[SIMD_WIDTH8];
-                int32_t len1v[SIMD_WIDTH8];
+                const uint8_t *src1[SIMD_WIDTH8], *src2[SIMD_WIDTH8];
+                int32_t len1v[SIMD_WIDTH8], len2v[SIMD_WIDTH8], quantav[SIMD_WIDTH8];
                 for(j = 0; j < SIMD_WIDTH8; j++)
                 {
                     SeqPair &sp = pairArray[i + j];
                     src1[j] = seqBufRef + sp.idr;
+                    src2[j] = seqBufQer + sp.idq;
                     len1v[j] = sp.len1;
+                    len2v[j] = sp.len2;
+                    quantav[j] = (sp.len2 + 16 - 1) / 16 * 16;  // SSE quanta (DUMMY5 up to here)
                     if(maxLen1 < sp.len1) maxLen1 = sp.len1;
+                    if(maxLen2 < quantav[j]) maxLen2 = quantav[j];
                 }
                 // rows past maxLen1 (up to KSWV8_NR - 1 of them) are read by
                 // the last multi-row pass of the fast DP and must be defined
-                for(k = 0; k <= maxLen1 + KSWV8_NR - 1; k++)
-                {
-                    uint8_t *row = mySeq1SoA + k * SIMD_WIDTH8;
-                    for(j = 0; j < SIMD_WIDTH8; j++)
-                    {
-                        uint8_t c = 0xFF;
-                        if (k < len1v[j]) { c = src1[j][k]; c = (c == AMBIG_? AMBR : c); }
-                        row[j] = c;
-                    }
-                }
+                kswv_soa::fill64(mySeq1SoA, maxLen1 + KSWV8_NR, src1, len1v, NULL, 0, 0);
+                // query: rows 0 .. maxLen2 (AMBIG_ -> AMBQ, DUMMY5 up to the quanta, then 0xFF)
+                kswv_soa::fill64(mySeq2SoA, maxLen2 + 1, src2, len2v, quantav, 1, AMBQ);
             }
 #else
             for(j = 0; j < SIMD_WIDTH8; j++)
@@ -485,6 +486,7 @@ void kswv::kswvBatchWrapper8(SeqPair *pairArray,
             }
 #endif
             
+#if MAINY
             for(j = 0; j < SIMD_WIDTH8; j++)
             {               
                 SeqPair sp = pairArray[i + j];
@@ -517,6 +519,7 @@ void kswv::kswvBatchWrapper8(SeqPair *pairArray,
                     mySeq2SoA[k * SIMD_WIDTH8 + j] = 0xFF;
                 }
             }
+#endif
 
             kswv512_u8(mySeq1SoA, mySeq2SoA,
                        maxLen1, maxLen2,
