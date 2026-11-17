@@ -39,6 +39,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "fastmap.h"
 #include "FMI_search.h"
 #include "index_memory.h"
+#include <cerrno>
 #include "mech_scratch.h"
 
 #if AFF && (__linux__)
@@ -682,8 +683,17 @@ int main_mem(int argc, char *argv[])
         else if (c == 'T') opt->T = atoi(optarg), opt0.T = 1, assert(opt->T >= INT_MIN && opt->T <= INT_MAX);
         else if (c == 'U')
             opt->pen_unpaired = atoi(optarg), opt0.pen_unpaired = 1, assert(opt->pen_unpaired >= INT_MIN && opt->pen_unpaired <= INT_MAX);
-        else if (c == 't')
-            opt->n_threads = atoi(optarg), opt->n_threads = opt->n_threads > 1? opt->n_threads : 1, assert(opt->n_threads >= INT_MIN && opt->n_threads <= INT_MAX);
+        else if (c == 't') {
+            // Stock has no upper cap despite its fixed profiling arrays.
+            char *end = nullptr;
+            errno = 0;
+            long threads = strtol(optarg, &end, 10);
+            if (errno == ERANGE || threads > MAX_THREADS) {
+                fprintf(stderr, "Error: number of threads must not exceed %d\n", MAX_THREADS);
+                exit(EXIT_FAILURE);
+            }
+            opt->n_threads = threads > 1 ? int(threads) : 1;
+        }
         else if (c == 'o' || c == 'f')
         {
             is_o = 1;
