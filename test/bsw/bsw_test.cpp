@@ -30,7 +30,6 @@ extern "C" void stock_run(const int *par, int bits, int w, SeqPair *p, int n, ui
 extern "C" void new_run(const int *par, int bits, int w, SeqPair *p, int n, uint8_t *ref, uint8_t *qer);
 extern "C" size_t stock_run_bufs(int bits, const void **f, const void **h, const void **hv);
 extern "C" size_t new_run_bufs(int bits, const void **f, const void **h, const void **hv);
-extern int bsw_fncol_zero;            // src/bandedSWA.cpp (new kernels only)
 void bsw16_stat_flush() __attribute__((weak));
 typedef void (*run_fn)(const int *, int, int, SeqPair *, int, uint8_t *, uint8_t *);
 
@@ -154,12 +153,12 @@ static long run_check(run_fn fn, const char *name, int side, int bits, int w,
     return pk.n;
 }
 
-// Run stock and new on the same batch (same buffer fill when BSW_TEST_FILL is
+// Run reference (stock-z) and new on the same batch (same buffer fill when BSW_TEST_FILL is
 // set) and compare all outputs and the F buffer left behind.
 static long bad_direct = 0, nbatch_direct = 0;
 static void run_direct(int side, int bits, int w, const std::vector<const Task *> &ts)
 {
-    if (bits == 0 || bsw_fncol_zero) return;
+    if (bits == 0) return;
     int par[8]; params(side, par);
     Packed a, b; a.build(ts); b.build(ts);
     stock_run(par, bits, w, a.p.data(), a.n, a.ref.data(), a.qer.data());
@@ -180,10 +179,8 @@ static void run_direct(int side, int bits, int w, const std::vector<const Task *
 
 static int verify(const char *path, bool indep)
 {
-    // BSW_TEST_INDEP=new (implied by BSW_TEST_FNCOL0): run the re-batching
-    // checks with the src/ kernel.
-    run_fn indep_fn = (bsw_fncol_zero || (getenv("BSW_TEST_INDEP") && !strcmp(getenv("BSW_TEST_INDEP"), "new")))
-                      ? new_run : stock_run;
+    // BSW_TEST_INDEP=stock: run the re-batching checks with the reference kernel.
+    run_fn indep_fn = (getenv("BSW_TEST_INDEP") && !strcmp(getenv("BSW_TEST_INDEP"), "stock")) ? stock_run : new_run;
     FILE *f = open_dump(path);
     Batch b;
     long nb = 0, nt[3] = {0, 0, 0}, bad_stock = 0, bad_new = 0, bad_single = 0, bad_shuf = 0, nsingle = 0, nshuf = 0;
@@ -243,7 +240,7 @@ static int verify(const char *path, bool indep)
     printf("replay vs dumped outputs: stock %ld, new %ld mismatches (%ld not explained by the stale F[ncol] read)%s\n",
            bad_stock, bad_new, unexplained,
            (bad_stock || bad_new) && allow && !unexplained ? " [allowed: BSW_TEST_ALLOW_STALE]" : "");
-    if (!bsw_fncol_zero && !indep)
+    if (!indep)
         printf("direct new-vs-stock: output mismatches %ld, DP-state (F, H_h, H_v) mismatches %ld\n", bad_direct, bad_state);
     if (indep) printf("%s single-lane mismatches %ld / %ld\n%s shuffled mismatches %ld / %ld\n",
                       indep_fn == new_run ? "new" : "stock", bad_single, nsingle,
@@ -468,8 +465,8 @@ static int regress()
                oa[0], oa[1], oa[3], oa[4], oa[2], oa[5], ok ? "identical (outputs and DP state)" : "DIFFERENT");
         if (!ok) bad++;
     }
-    // F[ncol] = 0 at ncol = 32767 (bsw_fncol_zero): no overrun; with the stock
-    // buffers refilled with 0 before the call the stock result is the same.
+    // F[ncol] = 0 at ncol = 32767: no overrun, the row is zero afterwards
+    // (only the stale cell's row; filled with 0x55 before the call).
     {
         hdr[1] = 6; hdr[2] = 1; hdr[3] = 6; hdr[4] = 1; hdr[8] = 1; hdr[9] = 4;
         Task t; t.h0 = 30;
@@ -482,16 +479,16 @@ static int regress()
         const void *f[2], *h[2], *hv[2];
         size_t n = stock_run_bufs(16, &f[0], &h[0], &hv[0]);   // last objects: same parameters as above
         new_run_bufs(16, &f[1], &h[1], &hv[1]);
-        memset((void *)f[0], 0, n);
+        memset((void *)f[0], 0x55, n);
         memset((void *)f[1], 0x55, n);
-        bsw_fncol_zero = 1;
         stock_run(par, 16, 100, a.p.data(), 1, a.ref.data(), a.qer.data());
         new_run(par, 16, 100, b.p.data(), 1, b.ref.data(), b.qer.data());
-        bsw_fncol_zero = 0;
         int oa[6], ob[6]; a.out(0, oa); b.out(0, ob);
+        long sb = bad_state;
+        compare_state(16, "F[ncol] at 32767", 0);
         new_run_bufs(16, &f[1], &h[1], &hv[1]);
         const int16_t *F = (const int16_t *)f[1];
-        bool ok = !memcmp(oa, ob, sizeof(oa)) && F[32767 * 32] == 0 && F[32767 * 32 + 31] == 0;
+        bool ok = !memcmp(oa, ob, sizeof(oa)) && sb == bad_state && F[32767 * 32] == 0 && F[32767 * 32 + 31] == 0;
         printf("%-44s %s\n", "F[ncol] = 0 at ncol 32767", ok ? "ok" : "FAILED");
         if (!ok) bad++;
     }
@@ -545,8 +542,7 @@ static int stats(const char *path)
 
 int main(int argc, char **argv)
 {
-    // BSW_TEST_FNCOL0=1: the src/ 16-bit kernel zeroes F[ncol] (bsw_fncol_zero).
-    if (getenv("BSW_TEST_FNCOL0") && atoi(getenv("BSW_TEST_FNCOL0"))) bsw_fncol_zero = 1;
+
     if (argc >= 3 && !strcmp(argv[1], "stats")) return stats(argv[2]);
     if (argc >= 2 && !strcmp(argv[1], "regress")) return regress();
     if (argc >= 3 && !strcmp(argv[1], "verify")) return verify(argv[2], argc > 3 && !strcmp(argv[3], "indep"));

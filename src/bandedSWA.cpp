@@ -45,9 +45,6 @@ extern uint64_t prof[10][112];
 #define DUMMY1 99
 #define DUMMY2 100
 
-// 1: the AVX-512 16-bit kernel zeroes F[ncol] of every group (see there).  Set by
-// bwamem.cpp from BWAOPT_BSW_FNCOL0 / BWAOPT_BSW_LAZY; 0 = stock behaviour.
-int bsw_fncol_zero = 0;
 
 //-----------------------------------------------------------------------------------
 // constructor
@@ -89,6 +86,11 @@ BandedPairWiseSW::BandedPairWiseSW(const int o_del, const int e_del, const int o
     H16_ = (int16_t *)_mm_malloc(MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(int16_t), 64);
     H16__ = (int16_t *)_mm_malloc(MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(int16_t), 64);
 
+    soa1_ = (uint8_t *)_mm_malloc(MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(int16_t), 64);
+    soa2_ = (uint8_t *)_mm_malloc(MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(int16_t), 64);
+    if (soa1_ == NULL || soa2_ == NULL) {
+        printf("BSW SoA memory not alloacted!!!\n"); exit(EXIT_FAILURE);
+    }
     if (F8_ == NULL || H8_ == NULL || H8__ == NULL) {
         printf("BSW8 Memory not alloacted!!!\n"); exit(EXIT_FAILURE);
     }       
@@ -101,6 +103,7 @@ BandedPairWiseSW::BandedPairWiseSW(const int o_del, const int e_del, const int o
 BandedPairWiseSW::~BandedPairWiseSW() {
     _mm_free(F8_); _mm_free(H8_); _mm_free(H8__);
     _mm_free(F16_);_mm_free(H16_); _mm_free(H16__);
+    _mm_free(soa1_); _mm_free(soa2_);
 }
 
 int64_t BandedPairWiseSW::getTicks()
@@ -2009,8 +2012,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
 #if RDT
     st1 = ___rdtsc();
 #endif
-    uint8_t *seq1SoA = (uint8_t *)_mm_malloc(MAX_SEQ_LEN8 * SIMD_WIDTH8 * numThreads * sizeof(uint8_t), 64);
-    uint8_t *seq2SoA = (uint8_t *)_mm_malloc(MAX_SEQ_LEN8 * SIMD_WIDTH8 * numThreads * sizeof(uint8_t), 64);
+    uint8_t *seq1SoA = soa1_;   // per-object buffers (stock: _mm_malloc per call)
+    uint8_t *seq2SoA = soa2_;
     
     int32_t ii;
     int32_t roundNumPairs = ((numPairs + SIMD_WIDTH8 - 1)/SIMD_WIDTH8 ) * SIMD_WIDTH8;
@@ -2254,8 +2257,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
 #endif
     
     // free mem
-    _mm_free(seq1SoA);
-    _mm_free(seq2SoA);
+    // (seq1SoA / seq2SoA belong to the object)
 
     return;
 }
@@ -2789,8 +2791,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
     st1 = ___rdtsc();
 #endif
     
-    uint16_t *seq1SoA = (uint16_t *)_mm_malloc(MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
-    uint16_t *seq2SoA = (uint16_t *)_mm_malloc(MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
+    uint16_t *seq1SoA = (uint16_t *) soa1_;   // per-object buffers (stock: _mm_malloc per call)
+    uint16_t *seq2SoA = (uint16_t *) soa2_;
 
     if (seq1SoA == NULL || seq2SoA == NULL) {
         fprintf(stderr, "Error! Mem not allocated!!!\n");
@@ -3039,8 +3041,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
 #endif
     
     // free mem
-    _mm_free(seq1SoA);
-    _mm_free(seq2SoA);
+    // (seq1SoA / seq2SoA belong to the object)
     
     return;
 }
@@ -3267,14 +3268,14 @@ void BandedPairWiseSW::smithWaterman512_16(uint16_t seq1SoA[],
     
 ///////
     __m512i maxScore512 = hval;
-    // F[ncol] is not initialised by the stock kernel but can be read (head/tail
-    // update with end = nend = ncol) before any row writes it, so the result
-    // depends on what an earlier group or allocation left there.
-    // bsw_fncol_zero = 1 zeroes it: results then depend only on the task.
+    // F[ncol] is zeroed too.  Stock does not initialise it, but the head/tail
+    // update can read it (end = nend = ncol) before any row writes it, so the
+    // stock result depends on what earlier groups or allocations left there.
+    // Zeroing it is the project's reference semantics (bench/FNCOL0_EVIDENCE.md,
+    // build/stock-z); results then depend only on the task.
     for(j = 0; j < ncol; j++)
         _mm512_store_si512((__m512i *)(F + j * SIMD_WIDTH16), zero512);
-    if (bsw_fncol_zero)
-        _mm512_store_si512((__m512i *)(F + (int32_t) ncol * SIMD_WIDTH16), zero512);
+    _mm512_store_si512((__m512i *)(F + (int32_t) ncol * SIMD_WIDTH16), zero512);
 
     // Constants of the column loop (bsw16_cols).
     Bsw16Row r;

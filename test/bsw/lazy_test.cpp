@@ -2,8 +2,8 @@
 // mem_chain2aln_across_reads_V2 is run on synthetic chains, once on the
 // default path and once per number of decision waves, and the alignment
 // regions it returns (including which ones the stock purge loop dropped)
-// must be identical.  The kernel runs with F[ncol] = 0 (bsw_fncol_zero) so
-// that extension results do not depend on how the tasks are batched.
+// must be identical.  (The kernel zeroes F[ncol], so extension results do not
+// depend on how the tasks are batched.)
 //
 // Chains are built to stress the purge decisions: seeds along a true
 // diagonal and on shifted diagonals (overlap test), equal seed scores (ties),
@@ -22,7 +22,6 @@
 #include "bntseq.h"
 
 uint64_t proc_freq, tprof[LIM_R][LIM_C], prof[LIM_R];
-extern int bsw_fncol_zero;
 extern int bsw_lazy_test_waves;
 
 int main(int argc, char **argv)
@@ -57,7 +56,6 @@ int main(int argc, char **argv)
     mmc.wsize[0] = wsize;
     mmc.lim[0] = (int32_t *)_mm_malloc((BATCH_SIZE + 32) * sizeof(int32_t), 64);
 
-    bsw_fncol_zero = 1;
     const int waves[] = {0, 1, 2, 3, 5};   // 0 = default path
     long nreads = 0, nseeds = 0, npurged = 0, bad = 0, nregs = 0;
     for (long bi = 0; bi < nbatches; bi++) {
