@@ -954,8 +954,8 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
 
     int num[nseq];
     memset(num, 0, nseq*sizeof(int));
-    int smem_buf_size = 6000;
-    int64_t *sa_coord = (int64_t *) scratch.sa.reserve(sizeof(int64_t) * opt->max_occ * smem_buf_size);
+    int64_t *sa_coord = (int64_t *) scratch.sa.reserve_elements(
+        mech_mul(size_t(opt->max_occ), size_t(6000)), sizeof(int64_t));
     int64_t seedBufCount = 0;
 
     for (int l=0; l<nseq; l++)
@@ -995,12 +995,10 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
 
         // bwt_sa
         // assert(pos - smem_ptr + 1 < 6000);
-        if (pos - smem_ptr + 1 >= smem_buf_size)
-        {
-            smem_buf_size *= 2;
-            sa_coord = (int64_t *) scratch.sa.reserve(sizeof(int64_t) * opt->max_occ * smem_buf_size);
-            assert(sa_coord != NULL);
-        }
+        // Coordinates from the previous read are dead. Reserve the entire
+        // requirement, including jumps larger than twice the initial capacity.
+        sa_coord = (int64_t *) scratch.sa.reserve_elements(
+            mech_mul(size_t(pos - smem_ptr + 1), size_t(opt->max_occ)), sizeof(int64_t));
         int64_t id = 0, cnt_ = 0, mypos = 0;
         #if SA_COMPRESSION
         uint64_t tim = __rdtsc();
@@ -2245,12 +2243,13 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
     int64_t leftRefOffset = 0, rightRefOffset = 0;
     int64_t leftQerOffset = 0, rightQerOffset = 0;
 
-    int srt_size = MAX_SEEDS_PER_READ, fac = FAC;
+    size_t srt_size = MAX_SEEDS_PER_READ;
     mech_scratch &scratch = *mmc->scratch[tid];
-    uint64_t *srt = (uint64_t *) scratch.sort_one.reserve(srt_size * 8);
-    uint32_t *srtgg = (uint32_t*) scratch.sorted.reserve(nseq * SEEDS_PER_READ * fac * sizeof(uint32_t));
+    uint64_t *srt = (uint64_t *) scratch.sort_one.reserve_elements(srt_size, sizeof(uint64_t));
+    uint32_t *srtgg = (uint32_t*) scratch.sorted.reserve_elements(
+        mech_mul(mech_mul(size_t(nseq), size_t(SEEDS_PER_READ)), size_t(FAC)), sizeof(uint32_t));
 
-    int spos = 0;
+    size_t spos = 0;
 
     // uint64_t timUP = __rdtsc();
     for (int l=0; l<nseq; l++)
@@ -2329,8 +2328,8 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
 
             // assert(c->n < MAX_SEEDS_PER_READ);  // temp
             if (c->n > srt_size) {
-                srt_size = c->n + 10;
-                srt = (uint64_t *) scratch.sort_one.reserve(srt_size * 8);
+                srt_size = mech_add(size_t(c->n), 10);
+                srt = (uint64_t *) scratch.sort_one.reserve_elements(srt_size, sizeof(uint64_t));
             }
 
             for (int i = 0; i < c->n; ++i)
@@ -2339,12 +2338,11 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
             if (c->n > 1)
                 ks_introsort_64(c->n, srt);
 
-            // assert((spos + c->n) < SEEDS_PER_READ * FAC * nseq);
-            if ((spos + c->n) > SEEDS_PER_READ * fac * nseq) {
-                fac <<= 1;
-                srtgg = (uint32_t *) scratch.sorted.reserve(nseq * SEEDS_PER_READ * fac * sizeof(uint32_t), spos * sizeof(uint32_t));
-                srtg = srtgg;
-            }
+            // Preserve every seed collected earlier in this block. Capacity
+            // belongs to the worker and can exceed this block's initial size.
+            srtgg = (uint32_t *) scratch.sorted.reserve_elements(
+                mech_add(spos, size_t(c->n)), sizeof(uint32_t), spos);
+            srtg = srtgg;
 
             for (int i = 0; i < c->n; ++i)
                 srtg[spos++] = srt[i];
