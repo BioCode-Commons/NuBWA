@@ -827,7 +827,9 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
 		    mmc->matchArray[tid]    = (SMEM *) _mm_malloc(mmc->wsize_mem[tid] * sizeof(SMEM), 64);
 		    assert(mmc->matchArray[tid] != NULL);
 		    matchArray = mmc->matchArray[tid];
-		    for (int i=0; i<num_smem1; i++) {
+		    // keep the pass-1 AND pass-2 SMEMs (stock copied only num_smem1,
+		    // leaving the pass-2 part of the new array uninitialized)
+		    for (int64_t i=0; i<num_smem1 + num_smem2; i++) {
 		        mmc->matchArray[tid][i] = ptr1[i];
 		    }
 		    _mm_free(ptr1);
