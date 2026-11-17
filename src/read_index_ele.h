@@ -59,7 +59,7 @@ public:
 	
 	indexEle();
 	~indexEle();
-	void bwa_idx_load_ele(const char *hint, int which);
+	void bwa_idx_load_ele(const char *hint, int which, int nthreads = 1);
 	char *bwa_idx_infer_prefix(const char *hint);	
 };
 #endif

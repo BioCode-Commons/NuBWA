@@ -37,7 +37,8 @@ Contacts: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@
 
 
 // ----------------------------------
-uint64_t proc_freq, tprof[LIM_R][LIM_C], prof[LIM_R];
+uint64_t proc_freq, prof[LIM_R];
+tprof_row tprof[LIM_R];
 // ----------------------------------
 
 int usage()

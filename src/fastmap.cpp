@@ -38,6 +38,9 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <sstream>
 #include "fastmap.h"
 #include "FMI_search.h"
+#include "index_memory.h"
+#include <cerrno>
+#include "mech_scratch.h"
 
 #if AFF && (__linux__)
 #include <sys/sysinfo.h>
@@ -45,7 +48,7 @@ int affy[256];
 #endif
 
 // --------------
-extern uint64_t tprof[LIM_R][LIM_C];
+extern tprof_row tprof[LIM_R];
 // ---------------
 
 void __cpuid(unsigned int i, unsigned int cpuid[4]) {
@@ -151,6 +154,7 @@ void memoryAlloc(ktp_aux_t *aux, worker_t &w, int32_t nreads, int32_t nthreads)
         w.mmc.seqPairArrayLeft128[l]  = (SeqPair *) malloc((wsize + MAX_LINE_LEN)* sizeof(SeqPair));
         w.mmc.seqPairArrayRight128[l] = (SeqPair *) malloc((wsize + MAX_LINE_LEN)* sizeof(SeqPair));
         w.mmc.wsize[l] = wsize;
+        w.mmc.scratch[l] = new mech_scratch;
 
         assert(w.mmc.seqPairArrayAux[l] != NULL);
         assert(w.mmc.seqPairArrayLeft128[l] != NULL);
@@ -550,6 +554,7 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads, int 
     }
 
     for(int l=0; l<nthreads; l++) {
+        delete w.mmc.scratch[l];
         free(w.mmc.seqPairArrayAux[l]);
         free(w.mmc.seqPairArrayLeft128[l]);
         free(w.mmc.seqPairArrayRight128[l]);
@@ -674,8 +679,16 @@ int main_mem(int argc, char *argv[])
         else if (c == 'T') opt->T = atoi(optarg), opt0.T = 1, assert(opt->T >= INT_MIN && opt->T <= INT_MAX);
         else if (c == 'U')
             opt->pen_unpaired = atoi(optarg), opt0.pen_unpaired = 1, assert(opt->pen_unpaired >= INT_MIN && opt->pen_unpaired <= INT_MAX);
-        else if (c == 't')
-            opt->n_threads = atoi(optarg), opt->n_threads = opt->n_threads > 1? opt->n_threads : 1, assert(opt->n_threads >= INT_MIN && opt->n_threads <= INT_MAX);
+        else if (c == 't') {
+            // Stock has no upper cap despite its fixed profiling arrays.
+            errno = 0;
+            long threads = strtol(optarg, nullptr, 10);
+            if (errno == ERANGE || threads > MAX_THREADS) {
+                fprintf(stderr, "Error: number of threads must not exceed %d\n", MAX_THREADS);
+                exit(EXIT_FAILURE);
+            }
+            opt->n_threads = threads > 1 ? int(threads) : 1;
+        }
         else if (c == 'o' || c == 'f')
         {
             is_o = 1;
@@ -873,7 +886,7 @@ int main_mem(int argc, char *argv[])
 
     fprintf(stderr, "* Ref file: %s\n", argv[optind]);
     aux.fmi = new FMI_search(argv[optind]);
-    aux.fmi->load_index();
+    aux.fmi->load_index(opt->n_threads);
     tprof[FMI][0] += __rdtsc() - tim;
 
     // reading ref string from the file
@@ -896,12 +909,12 @@ int main_mem(int argc, char *argv[])
     int64_t rlen = 0;
     fseek(fr, 0, SEEK_END);
     rlen = ftell(fr);
-    ref_string = (uint8_t*) _mm_malloc(rlen, 64);
+    ref_string = (uint8_t*) index_malloc(rlen);
     aux.ref_string = ref_string;
     rewind(fr);
 
     /* Reading ref. sequence */
-    err_fread_noeof(ref_string, 1, rlen, fr);
+    index_read(fr, ref_string, rlen, opt->n_threads);
 
     uint64_t timer  = __rdtsc();
     tprof[REF_IO][0] += timer - tim;

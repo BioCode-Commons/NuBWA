@@ -92,7 +92,7 @@ class FMI_search: public indexEle
     //int64_t beCalls;
     
     int build_index();
-    void load_index();
+    void load_index(int nthreads = 1);
 
     void getSMEMs(uint8_t *enc_qdb,
                   int32_t numReads,

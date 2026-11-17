@@ -32,6 +32,7 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
 #include "FMI_search.h"
 #include "memcpy_bwamem.h"
 #include "profiling.h"
+#include "index_memory.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -381,7 +382,7 @@ int FMI_search::build_index() {
     return 0;
 }
 
-void FMI_search::load_index()
+void FMI_search::load_index(int nthreads)
 {
     one_hot_mask_array = (uint64_t *)_mm_malloc(64 * sizeof(uint64_t), 64);
     one_hot_mask_array[0] = 0;
@@ -423,12 +424,12 @@ void FMI_search::load_index()
     cp_occ = NULL;
 
     err_fread_noeof(&count[0], sizeof(int64_t), 5, cpstream);
-    if ((cp_occ = (CP_OCC *)_mm_malloc(cp_occ_size * sizeof(CP_OCC), 64)) == NULL) {
+    if ((cp_occ = (CP_OCC *)index_malloc(cp_occ_size * sizeof(CP_OCC))) == NULL) {
         fprintf(stderr, "ERROR! unable to allocated cp_occ memory\n");
         exit(EXIT_FAILURE);
     }
 
-    err_fread_noeof(cp_occ, sizeof(CP_OCC), cp_occ_size, cpstream);
+    index_read(cpstream, cp_occ, sizeof(CP_OCC) * cp_occ_size, nthreads);
     int64_t ii = 0;
     for(ii = 0; ii < 5; ii++)// update read count structure
     {
@@ -438,17 +439,17 @@ void FMI_search::load_index()
     #if SA_COMPRESSION
 
     int64_t reference_seq_len_ = (reference_seq_len >> SA_COMPX) + 1;
-    sa_ms_byte = (int8_t *)_mm_malloc(reference_seq_len_ * sizeof(int8_t), 64);
-    sa_ls_word = (uint32_t *)_mm_malloc(reference_seq_len_ * sizeof(uint32_t), 64);
-    err_fread_noeof(sa_ms_byte, sizeof(int8_t), reference_seq_len_, cpstream);
-    err_fread_noeof(sa_ls_word, sizeof(uint32_t), reference_seq_len_, cpstream);
+    sa_ms_byte = (int8_t *)index_malloc(reference_seq_len_ * sizeof(int8_t));
+    sa_ls_word = (uint32_t *)index_malloc(reference_seq_len_ * sizeof(uint32_t));
+    index_read(cpstream, sa_ms_byte, sizeof(int8_t) * reference_seq_len_, nthreads);
+    index_read(cpstream, sa_ls_word, sizeof(uint32_t) * reference_seq_len_, nthreads);
     
     #else
     
-    sa_ms_byte = (int8_t *)_mm_malloc(reference_seq_len * sizeof(int8_t), 64);
-    sa_ls_word = (uint32_t *)_mm_malloc(reference_seq_len * sizeof(uint32_t), 64);
-    err_fread_noeof(sa_ms_byte, sizeof(int8_t), reference_seq_len, cpstream);
-    err_fread_noeof(sa_ls_word, sizeof(uint32_t), reference_seq_len, cpstream);
+    sa_ms_byte = (int8_t *)index_malloc(reference_seq_len * sizeof(int8_t));
+    sa_ls_word = (uint32_t *)index_malloc(reference_seq_len * sizeof(uint32_t));
+    index_read(cpstream, sa_ms_byte, sizeof(int8_t) * reference_seq_len, nthreads);
+    index_read(cpstream, sa_ls_word, sizeof(uint32_t) * reference_seq_len, nthreads);
 
     #endif
 
@@ -488,7 +489,7 @@ void FMI_search::load_index()
 
     fprintf(stderr, "* Reading other elements of the index from files %s\n",
             ref_file_name);
-    bwa_idx_load_ele(ref_file_name, BWA_IDX_ALL);
+    bwa_idx_load_ele(ref_file_name, BWA_IDX_ALL, nthreads);
 
     fprintf(stderr, "* Done reading Index!!\n");
 }
@@ -1307,7 +1308,7 @@ void FMI_search::get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray,
         map_pos[j] = map_ar[i];
         offset[j] = 0;
         
-        if (pos & SA_COMPX_MASK == 0) {
+        if ((pos & SA_COMPX_MASK) == 0) {
             _mm_prefetch(&sa_ms_byte[pos >> SA_COMPX], _MM_HINT_T0);
             _mm_prefetch(&sa_ls_word[pos >> SA_COMPX], _MM_HINT_T0);
         }
@@ -1344,7 +1345,7 @@ void FMI_search::get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray,
                     map_pos[k] = map_ar[i++];
                     offset[k] = 0;
                     
-                    if (pos & SA_COMPX_MASK == 0) {
+                    if ((pos & SA_COMPX_MASK) == 0) {
                         _mm_prefetch(&sa_ms_byte[pos >> SA_COMPX], _MM_HINT_T0);
                         _mm_prefetch(&sa_ls_word[pos >> SA_COMPX], _MM_HINT_T0);
                     }
@@ -1358,7 +1359,7 @@ void FMI_search::get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray,
             }
             else {
                 working_set[k] = sp;
-                if (sp & SA_COMPX_MASK == 0) {
+                if ((sp & SA_COMPX_MASK) == 0) {
                     _mm_prefetch(&sa_ms_byte[sp >> SA_COMPX], _MM_HINT_T0);
                     _mm_prefetch(&sa_ls_word[sp >> SA_COMPX], _MM_HINT_T0);
                 }

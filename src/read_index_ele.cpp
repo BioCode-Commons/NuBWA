@@ -28,6 +28,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 *****************************************************************************************/
 
 #include "read_index_ele.h"
+#include "index_memory.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -57,7 +58,7 @@ indexEle::~indexEle()
     free(idx);
 }
 
-void indexEle::bwa_idx_load_ele(const char *hint, int which)
+void indexEle::bwa_idx_load_ele(const char *hint, int which, int nthreads)
 {
     char *prefix;
     int l_hint = strlen(hint);
@@ -82,9 +83,9 @@ void indexEle::bwa_idx_load_ele(const char *hint, int which)
         
         if (which & BWA_IDX_PAC)
         {
-            idx->pac = (uint8_t*) calloc(idx->bns->l_pac/4+1, 1);
+            idx->pac = (uint8_t*) index_malloc(idx->bns->l_pac/4+1);
             assert(idx->pac != NULL);
-            err_fread_noeof(idx->pac, 1, idx->bns->l_pac/4+1, idx->bns->fp_pac); // concatenated 2-bit encoded sequence
+            index_read(idx->bns->fp_pac, idx->pac, idx->bns->l_pac/4+1, nthreads); // concatenated 2-bit encoded sequence
             err_fclose(idx->bns->fp_pac);
             idx->bns->fp_pac = 0;
         }

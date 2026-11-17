@@ -49,7 +49,7 @@ KHASH_MAP_INIT_STR(str, int)
 #  include "malloc_wrap.h"
 #endif
 
-extern uint64_t tprof[LIM_R][LIM_C];
+extern tprof_row tprof[LIM_R];
 
 unsigned char nst_nt4_table[256] = {
 	4, 4, 4, 4,  4, 4, 4, 4,  4, 4, 4, 4,  4, 4, 4, 4, 

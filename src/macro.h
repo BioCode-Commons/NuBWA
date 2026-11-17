@@ -59,7 +59,15 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 
 #define MAX_THREADS 256
 #define LIM_R 128
-#define LIM_C 128
+#define LIM_C MAX_THREADS
+#include <stdint.h>
+#include <assert.h>
+struct alignas(64) tprof_row {
+    uint64_t slots[LIM_C * 8];
+    uint64_t &operator[](int tid) { assert(tid >= 0 && tid < MAX_THREADS); return slots[tid * 8]; }
+    const uint64_t &operator[](int tid) const { assert(tid >= 0 && tid < MAX_THREADS); return slots[tid * 8]; }
+};
+static_assert(sizeof(tprof_row) == LIM_C * 64, "tprof cache-line slots");
 
 #define SA_COMPRESSION 1
 #define SA_COMPX 03 // (= power of 2)
