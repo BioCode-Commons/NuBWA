@@ -297,8 +297,14 @@ static int synth(uint64_t seed, long nbatches)
     for (long bi = 0; bi < nbatches; bi++) {
         int bits = (rng() % 3 == 0) ? 8 : 16;
         int side = rng() & 1;
-        // occasionally vary scoring parameters
-        if (rng() % 8 == 0) {
+        // occasionally vary scoring parameters; sometimes out of the range of
+        // the kernels' fast paths (generic mode), e.g. a positive mismatch
+        // score, zero or large penalties
+        if (rng() % 16 == 0) {
+            hdr[1] = rng() % 200; hdr[2] = 1 + rng() % 3; hdr[3] = rng() % 200; hdr[4] = 1 + rng() % 3;  // (e = 0 divides by zero in the stock wrappers)
+            hdr[5] = rng() % 150; hdr[6] = rng() % 10; hdr[7] = rng() % 10;
+            hdr[8] = 1 + rng() % 2; hdr[9] = (int)(rng() % 7) - 2;
+        } else if (rng() % 8 == 0) {
             hdr[1] = 1 + rng() % 10; hdr[2] = 1 + rng() % 3; hdr[3] = 1 + rng() % 10; hdr[4] = 1 + rng() % 3;
             hdr[5] = (rng() % 4 == 0) ? 0 : 1 + rng() % 200; hdr[6] = rng() % 10; hdr[7] = rng() % 10;
             hdr[8] = 1 + rng() % 2; hdr[9] = 1 + rng() % 6;

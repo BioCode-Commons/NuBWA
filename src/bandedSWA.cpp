@@ -2446,9 +2446,14 @@ void BandedPairWiseSW::smithWaterman512_8(uint8_t seq1SoA[],
     r.ambp = _mm512_set1_epi8(-this->w_ambig);
     r.match_s = match512; r.mismatch_s = mismatch512; r.ambig_s = w_ambig_512;
     r.oe_ins = oe_ins512; r.e_ins = e_ins512; r.oe_del = oe_del512; r.e_del = e_del512;
+    // Fast modes need non-negative penalties that fit the lane type (the
+    // saturating subtractions treat them as unsigned); otherwise stock arithmetic.
     const bool generic = !(this->w_match >= 0 && this->w_mismatch <= 0 && this->w_ambig <= 0 &&
                            this->e_ins >= 0 && this->o_ins + this->e_ins >= 0 &&
-                           this->e_del >= 0 && this->o_del + this->e_del >= 0);
+                           this->e_del >= 0 && this->o_del + this->e_del >= 0 &&
+                           this->w_match <= 127 && -this->w_mismatch <= 127 && -this->w_ambig <= 127 &&
+                           this->o_ins + this->e_ins <= 127 && this->o_del + this->e_del <= 127 &&
+                           this->e_ins <= 127 && this->e_del <= 127);
     const bool sameoe = this->o_ins + this->e_ins == this->o_del + this->e_del;
     bool qamb = false;  // any ambiguous query base in this group
     {
@@ -3236,9 +3241,14 @@ void BandedPairWiseSW::smithWaterman512_16(uint16_t seq1SoA[],
     r.ambp = _mm512_set1_epi16(-this->w_ambig);
     r.match_s = match512; r.mismatch_s = mismatch512; r.ambig_s = w_ambig_512;
     r.oe_ins = oe_ins512; r.e_ins = e_ins512; r.oe_del = oe_del512; r.e_del = e_del512;
+    // Fast modes need non-negative penalties that fit the lane type (the
+    // saturating subtractions treat them as unsigned); otherwise stock arithmetic.
     const bool generic = !(this->w_match >= 0 && this->w_mismatch <= 0 && this->w_ambig <= 0 &&
                            this->e_ins >= 0 && this->o_ins + this->e_ins >= 0 &&
-                           this->e_del >= 0 && this->o_del + this->e_del >= 0);
+                           this->e_del >= 0 && this->o_del + this->e_del >= 0 &&
+                           this->w_match <= 32767 && -this->w_mismatch <= 32767 && -this->w_ambig <= 32767 &&
+                           this->o_ins + this->e_ins <= 32767 && this->o_del + this->e_del <= 32767 &&
+                           this->e_ins <= 32767 && this->e_del <= 32767);
     const bool sameoe = this->o_ins + this->e_ins == this->o_del + this->e_del;
     bool qamb = false;  // any ambiguous query base in this group
     {
