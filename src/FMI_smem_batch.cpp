@@ -54,7 +54,7 @@
 #include <vector>
 #include "FMI_search.h"
 
-#define SMEM_BATCH_K_DEFAULT 32
+#define SMEM_BATCH_K_DEFAULT 16
 #define SMEM_BATCH_K_MAX 256
 
 int FMI_search::smem_batch_k()
