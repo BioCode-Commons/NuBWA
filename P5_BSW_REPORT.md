@@ -1,32 +1,61 @@
-# P5: seed extension (BSW) — B8 kernels, B6 lazy extension
+# P5: seed extension (BSW) — B8 kernels, F[ncol] = 0, B6 lazy extension, regrouping
 
-Branch `p5-bsw` (based on `opt` 2bc2014). AVX-512BW, gcc/g++ 15.
+Branch `p5-bsw`, rebased onto `opt` 4dd1d79 (includes p5-sam). AVX-512BW, gcc/g++ 15.
+
+**Reference semantics.** The lead adopted "F[ncol] is zeroed per 16-bit group" (stock-z,
+bench/FNCOL0_EVIDENCE.md). Edge cases are compared against stock-z
+(build/stock-z/bwa-mem2.avx512bw, or in test/bsw the stock kernels with the same one-store
+patch). On GRCh38 and chr21, stock-z output is identical to stock.
 
 ## Result
 
-**Identity.** The default build is byte-identical to stock on every test run (table in
-"Identity matrix"). That covers GRCh38 S, M and L at -K 1e8, L at default K at 16T, and the
-chr21 matrix (S and M, 1/8/16 threads, fixed and default K). The new AVX-512 kernels give
-the same outputs **and leave the same DP-buffer state** as the stock kernels. This was checked
-on every one of 9.1M dumped tasks (3.3M GRCh38, 5.8M chr21) and on 3.8M synthetic tasks.
+**Identity.** The final default build (02af8e6; 3762a9f only touches the -DBSW_STATS
+counters) is strictly identical to the goldens (bench/cmp_strict.sh) on:
+- GRCh38, -K 1e8: L at 16T (2 runs) and 32T, M and S at 16T;
+- GRCh38, default K: L at 16T;
+- the chr21 matrix against stock-z: S at 1/8/16T with fixed and default K, M at 16T with
+  fixed and default K.
 
-**Speed.** Interleaved kernel-only A/B on 3.3M GRCh38 tasks: 16-bit kernel 0.705x, 8-bit
-0.75x, both together 0.71x of stock time. On L at 16T (medians of 4-5 interleaved runs per
-build):
-- per-thread BSW time: 31.1 s for the opt base, 24.2 s with the new kernels (-22%), 21.4 s
-  with the opt-in lazy extension added (-31%);
-- PROCESS: 115.6 s, 109.1 s (-5.6%) and 111.7 s.
+That build includes:
+- the faster kernels;
+- F[ncol] = 0;
+- lazy extension;
+- persistent per-thread BSW objects;
+- the new task order.
 
-PROCESS noise on this shared host is about +-5 s (section 6).
+`make multi` builds every ISA, and the AVX2 binary is identical to stock AVX2 on chr21.
+Section 5 has the full matrix, and section 3 separates what is argued from what is only
+measured.
 
-**B6 (lazy extension)** is implemented, but only as an opt-in (`BWAOPT_BSW_LAZY=2`). The purge
-decisions it makes ahead of time are exact (0 mismatches against the real purge loop). On
-GRCh38 it skips 24.7% of extension tasks. It is still not bit-exact against stock in one
-respect: the stock 16-bit kernel reads one uninitialised DP cell, so its result for a few
-tasks in a million depends on earlier batches and on heap contents. Any change to the
-batches, including lazy extension, can change those results. See "Stock kernel reads stale
-memory", the main finding of this phase. That finding also matters for p1-mech (persistent
-BSW buffers).
+**Speed (L, 16T, -K 1e8, opt 4dd1d79 base vs this branch, interleaved runs).**
+
+| build | BSW per thread | PROCESS |
+|---|---:|---:|
+| opt base (2 runs) | 34.49 / 35.32 s | 104.69 / 104.93 s |
+| this branch (2 runs) | 19.57 / 21.22 s | 86.31 / 89.26 s |
+
+On the means, that is BSW −42% (34.9 to 20.4 s) and PROCESS −16% (104.8 to 87.8 s). The parts:
+- kernels alone: 0.71x of stock time;
+- lazy extension: skips 24.7% of the tasks;
+- regrouping: kernel time 0.886x for 16-bit groups, 0.884x for all of them;
+- persistent objects: no 2 x 2 MB allocation per kernel call and no 12 MB of DP buffers per
+  chunk.
+
+## Review fixes (Astra) and lead decisions
+| item | status |
+|---|---|
+| 0 rebase onto opt (p5-sam) | done, no conflicts |
+| 1 signed-wrap arithmetic | Fast paths are used per group only when no stock intermediate can wrap (3.1); otherwise the group runs the stock signed arithmetic. Both review examples are deterministic regressions: the 8-bit case gives stock score 75, reproduced. |
+| 2 buffer lifetimes | Superseded by the lead decision. Objects are now persistent per thread (AVX-512); non-AVX-512 builds keep stock's construction point and lifetime (until function exit). The report no longer claims an unchanged allocation order for the earlier commits. |
+| 3 F[ncol] init overrun | Original loop plus one explicit store; regression at ncol = 32767 |
+| 4 experimental gate | `-DBWAOPT_EXPERIMENTAL` gates BWAOPT_BSW_DUMP, BWAOPT_B6_SIM and BWAOPT_BSW_TICKS. A default binary contains none of the names and behaves as the default with all of them set (tested: identical, no dump file). Lazy extension is default; `BWAOPT_BSW_LAZY=<n>` changes the waves, and 0 restores the stock schedule. |
+| 5 tests | see 3.2 and 4 |
+| 6 BSW_STATS races | per-thread counters, added up at thread exit or flush |
+| 7 report | coverage vs argument separated (3) |
+| FNCOL0 default | yes: AVX-512 16-bit kernel, always |
+| LAZY=2 default | yes (AVX-512 builds); abort check active |
+| persistent objects (replaces P1 B4's BSW part) | per tid, kept for the run; SoA buffers per object |
+| regroup 16-bit tasks | 8- and 16-bit tasks ordered by (len2/4, len1) |
 
 ## 1. Analysis
 
@@ -54,7 +83,7 @@ window is query + max gap (≈ 2x query), so most go to the 16-bit kernel.
 by the score bound alone finish with score and gscore < 128. The bound is still the only
 proof that no cell overflows int8. Worse, the 8-bit and 16-bit kernels do not compute the
 same thing at the band edges: the 8-bit head/tail update uses the row's beg/end, the 16-bit
-one uses nbeg/nend (see 1.4). So rerouting could change results even without overflow.
+one uses nbeg/nend. So rerouting could change results even without overflow.
 Documented, not done.
 
 ### 1.2 Lane utilisation (16-bit kernel, opt-in counters `-DBSW_STATS`)
@@ -75,266 +104,237 @@ Padding is negligible, because tasks are sorted by len1 before grouping. Stoppin
 once all lanes have exited would save 0.5% of rows, so it was not pursued. The real waste
 is within the band: 43.5% of computed lane-cells belong to lanes that have exited or lie
 outside their own band. That is because one group covers the union of 32 bands with
-different widths (myband depends on qlen). Regrouping by query length would reduce it, but
-that is a change of batching (see 1.4).
+different widths (myband depends on qlen). Section 2.5 regroups the tasks to reduce this.
 
 Section profile of the stock-equivalent 16-bit kernel before the head/tail and wrapper
 changes (rdtsc, GRCh38 S): column loop 58%, head/tail scans 19%, packing (AoS to SoA) 9%,
 trimming 7%, narrowing 3%, row end 3%.
 
+
 ### 1.3 Purged extensions (B6)
 In stock, every seed of every chain is extended (left, then right), and only afterwards
 does the containment purge drop seeds whose region is already covered by an earlier kept
-alignment (bwamem.cpp, the "Discard seeds" loop). A seed s is purged iff:
-1. some earlier **kept** alignment p (in processing order: chain, then seeds by descending
+alignment (bwamem.cpp, "Discard seeds"). A seed s is purged iff:
+1. some earlier **kept** alignment p (processing order: chain, then seeds by descending
    score) contains s and has s "around" its diagonal; this uses p's final
    qb/qe/rb/re/w/seedlen0; and
 2. no earlier non-purged seed of the same chain overlaps s on a different diagonal.
 
-So s's decision depends only on the final extensions of the earlier kept seeds and on the
-decisions for earlier seeds. Alignment p always lies inside its chain's reference window
-[rmax0, rmax1), which is fetched before extension. A seed outside that window cannot be
-contained in p, whatever p's extension turns out to be. This gives an exact incremental
-rule:
-- s is purgeable now if a finished kept p contains it and the overlap test can be
-  evaluated;
-- s is certainly kept if no unfinished or undecided earlier seed has a window covering s;
-- otherwise s is decided in a later wave.
+An alignment never leaves its chain's reference window [rmax0, rmax1), which is fetched
+before extension. So s can be decided:
+- as purged, as soon as a finished kept p contains it (and the overlap test can be
+  evaluated);
+- as kept, as soon as no unfinished or undecided earlier seed has a window covering s;
+- otherwise in a later wave.
 
-`BWAOPT_B6_SIM=<waves>` replays this on the finished extensions of a normal run. It counts
-what a lazy schedule would extend, and checks every decision against the real purge loop:
+`BWAOPT_B6_SIM` (experimental) checks every decision against the real purge loop on GRCh38
+S:
+- 0 mismatches;
+- 2 waves: 3,303,017 to 2,485,929 tasks (−24.7%); unlimited waves: −25.4%;
+- wave 0: 2.40M tasks; wave 1: 37k; fallback wave: 53k.
 
-| data | seeds | purged | tasks stock | tasks lazy (2 waves) | saved | decision mismatches |
-|---|---:|---:|---:|---:|---:|---:|
-| GRCh38 S | 2,778,073 | 606,377 | 3,303,017 | 2,485,929 | 24.7% | 0 |
-| GRCh38 S, unlimited waves | | | | 2,465,630 | 25.4% | 0 |
-| chr21 S | 3,178,002 | 565,378 | 5,775,727 | 4,784,842 | 17.2% | 0 |
+### 1.4 The stale F[ncol] read (resolved)
+The stock `smithWaterman512_16` zeroes `F[0 .. ncol-1]` of a group but can read `F[ncol]`
+(head/tail update with end = nend = ncol) before writing it. Its result could therefore
+depend on what earlier groups or the heap left there:
+- chr21 replays: 8–20 of 3.03M tasks;
+- GRCh38: 9 tasks under non-zero fills.
 
-The waves on GRCh38 S:
-- wave 0 extends the top seed of every chain (2.40M tasks);
-- wave 1 decides almost everything else (37k tasks kept);
-- a final speculative wave extends the 31k seeds still undecided (53k tasks).
+The lead adopted zeroing as the reference (stock-z). It reproduces every golden. With it,
+every task's result is a function of the task alone, as measured below (3.2). That is what
+makes lazy extension, persistent buffers and regrouping exact.
 
-### 1.4 Stock kernel reads stale memory (important for every BSW and buffer change)
-`smithWaterman512_16` zeroes `F[0 .. ncol-1]` of each 32-lane group, but not `F[ncol]`. After
-each row, the head/tail update runs over [nbeg, nend], and nend can be ncol before any row
-has written column ncol. That happens when ncol > w+1, i.e. a query longer than 101 in the
-group. So the per-lane tails, and from there gscore/gtle and occasionally score, depend on
-whatever `F16_[ncol]` held: the value left by an earlier group in the same call, or heap
-contents. The buffer is `_mm_malloc`'d per `mem_chain2aln_across_reads_V2` call. The 8-bit
-kernel does its head/tail update over the row's own beg/end and has no such read.
+## 2. Changes (commits on p5-bsw, oldest first)
+1. `20b7208` Task dump (`BWAOPT_BSW_DUMP`, now experimental) and `test/bsw`.
+2. `ccef671` 16-bit kernel, `0989fd7` 8-bit kernel: about 19 instead of about 33 vector
+   operations per cell, with the same values and the same H/F stores:
+   - band masks carried from column to column;
+   - h11 zeroed outside in(j+1) when it is computed;
+   - max(m11, 0) with saturating gap updates (fast paths, 3.1);
+   - no ambiguity handling in groups without N;
+   - one open+extend subtraction when insertions and deletions cost the same;
+   - masked-max row maximum;
+   - gscore only in the columns j >= minq;
+   - head/tail scans that stop once every live lane is resolved;
+   - masked-store trimming;
+   - no redundant scalar H stores in the wrappers.
+3. `f30a230`, `f9f3ec7` Lazy extension (per-chain decisions), B6 simulation.
+4. `a27f9e8`, `e841453` Fast paths only where exact (parameter guard, then a per-group
+   no-wrap bound), F[ncol] init fix, experimental gate, per-thread counters, tests.
+5. `9b2b893` F[ncol] = 0 always (AVX-512 16-bit kernel); lazy extension by default;
+   persistent per-thread BandedPairWiseSW objects; per-object SoA buffers in the AVX-512
+   wrappers.
+6. `4127997` Task order (len2/4, len1) for the 8/16-bit kernels (2.5). The second band
+   try uses a scratch array (2.5).
+7. `02af8e6` Non-AVX-512 builds keep the stock schedule, order and object lifetimes. Their
+   16-bit kernels keep the stock stale read and were not checked for batch independence.
+8. `3762a9f` BSW_STATS macro fix (stats build only).
 
-Evidence (test/bsw, replaying dumped batches through the stock kernel):
-- **chr21 S.** Replaying with any buffer state other than the original run's changes the
-  outputs of 8 to 20 of 3.03M 16-bit tasks (fill 0: 8, fill 1/7/255: 20). This is gscore and
-  gtle, sometimes score/qle/tle.
-- **GRCh38 S.** The original run matches "F[ncol] = 0" for every task. With non-zero fills,
-  9 tasks change.
-- **Only this read.** With `F[ncol]` zeroed, results do not depend on the buffer fill at
-  all.
-- **Batch independence.** With `F[ncol]` zeroed, every one of the 3,303,017 GRCh38 S tasks
-  gives exactly its original output when run alone in a group, and when run in randomly
-  shuffled, randomly sized groups. That is 0 mismatches, so lane results are a function of
-  the task alone.
+### 2.5 Regrouping
+Before each 8/16-bit kernel call the tasks are sorted by (len2/4, len1); stock sorts by
+len1. Lanes of a group then have similar query lengths, hence similar band widths. On the
+GRCh38 S tasks (16-bit):
+- column iterations: 636.9M to 596.2M;
+- live share of computed lane-cells: 56.5% to 60.4%;
+- interleaved kernel time: 0.886x (all tasks: 0.884x; chr21: 0.929x);
+- 0 result differences.
 
-Consequences:
-- **Stock output can depend on heap history.** In principle it can change with thread
-  scheduling and with allocation patterns. The goldens were reproducible, so the effect is
-  rare in practice.
-- **New kernels must reproduce the F state, not just the outputs.** A bit-exact kernel has
-  to reproduce the stock F buffer contents after every group, because later groups read
-  them. The new kernels do (verified, see 3).
-- **Rebatching is not bit-exact.** Anything that changes the BSW batches cannot be bit-exact
-  against stock for those rare tasks: lazy extension, regrouping by query length, rerouting
-  8/16 bits, making the BSW objects or buffers persistent (p1-mech), or a different heap
-  layout.
-- **The fix.** `BWAOPT_BSW_FNCOL0=1` zeroes `F[ncol]` per group (one more vector store per
-  group). It makes the kernel batch-independent and deterministic. It reproduced every
-  golden it was run on: L at -K 1e8 alone, and as part of lazy mode L (also at default K),
-  M, S and chr21 (see matrix). If the project accepts "stale F[ncol] reads as 0" as
-  the reference semantics, B6 and regrouping become exactly verifiable. That is a lead
-  decision; it is off by default here.
+Keys tried, as interleaved time ratios on 800k 16-bit tasks:
 
-## 2. Changes (commits on p5-bsw)
-1. `2ccfde8` Opt-in task dump `BWAOPT_BSW_DUMP` (bwamem.cpp) and test/bsw (see 4).
-2. `5604aec` 16-bit kernel; `1ce342c` 8-bit kernel; same restructuring in both:
-   - **Column loop (one DP row).** About 19 vector operations per cell instead of ~33. All
-     values and all stores to H/F are identical:
-     - band masks: `in(j) = head<=j<=tail` for the stores, `head<=j && j+1<=tail` for the
-       row maximum. The stock loop computes these from 3 compares and 2 ORs per column; now
-       the compares are masked and the values are carried from column to column.
-     - h11 is zeroed outside in(j+1) when it is computed, which is exactly the value the
-       stock loop stores one column later. Where the row maximum or gscore use h11,
-       in(j+1) holds (for gscore: a live lane has head < tail, and j+1 = qlen = tail).
-     - m11 = (h00 ? h00+sbt : 0) is replaced by max(m11, 0). This changes neither
-       h11 = max(m11,e,f) nor max(m11-oe,0), because e, f >= 0. With m11, e, f >= 0 and
-       < 2^15 (2^7), the gap updates are max(subs(m11,oe), subs(e,e_ext)) with unsigned
-       saturation. Mismatch and ambiguity use a masked saturating subtract, match a masked
-       add. Generic scoring parameters, if ever negative, fall back to the stock arithmetic
-       (mode 2).
-     - no ambiguity handling in rows and groups without N.
-     - one open+extend subtraction when o_ins+e_ins == o_del+e_del (the default).
-     - maxRS1 is updated through a masked max, which keeps the dependency chain short; the
-       compare for y1 uses the previous maxRS1.
-     - gscore/max_ie only in the columns j >= minq (split loop, no branch per column).
-   - **Head/tail update.** Per live lane: first/last column with F|H != 0, by masked
-     min/max over columns. The scan stops once every live lane has one; stock went on
-     until a column where all lanes were non-zero. Results are identical. Scan iterations
-     drop from 542M to 430M, and each iteration is cheaper.
-   - **Trimming.** Same zero stores, through masked stores (no loads).
-   - **Wrappers.** No scalar zero stores to H1/H2: every one of them was overwritten
-     before use. The rows that are not overwritten (H2[maxLen1] = DUMMY1, H1[maxLen2] = 0)
-     are stored as vectors.
-   - Opt-in work counters `-DBSW_STATS`.
-3. `8ec7280` (opt-in, default off):
-   - `BWAOPT_BSW_LAZY=<waves>` lazy extension;
-   - `BWAOPT_BSW_FNCOL0=1` zeroes F[ncol], and is implied by lazy;
-   - `BWAOPT_B6_SIM=<waves>` simulation.
+| key | ratio |
+|---|---:|
+| (len2, len1) | 0.876–0.885 |
+| (len2/8, len1) | 0.873 |
+| (len1/16, len2) | 0.934 |
+| (len2/2, len1) | 0.867 |
+| (len2/16, len1) | 0.872 |
+| (len2/4, len1) | 0.859–0.869 |
 
-   The stock left/right extension code is wrapped in a lambda, otherwise unchanged. In
-   default mode it is called once, as before; in lazy mode once per wave. After the purge
-   loop, lazy mode aborts if any seed it did not extend was kept; this never triggered.
+The 8-bit kernel gets 0.837.
 
-Allocations and their order are unchanged in the default path (relevant because of 1.4).
-All new code sits under the existing ISA guards. `make multi` builds sse41, sse42, avx,
-avx2, avx512bw and the dispatcher.
+On the second band try, stock sorts the retry list in place (pairArray == tempArray). That
+is harmless there only because the retries are already in len1 order. With the new order
+they are not, so a scratch array is used. `lazy_test` exercises this path, and a mutation
+that removes the scratch array is caught (44 differing reads).
 
-## 3. Why the kernels are exact
-Every transformation above is a value-level identity under invariants of the stock kernel:
-- H, E and F are >= 0 (stored H/F are masked or clamped).
-- Scores are below 2^15, respectively 2^7: the routing bound guarantees it.
-- head <= tail for live lanes.
+## 3. Exactness: argument and measured coverage
+### 3.1 Argued
+Let T = 127 (8-bit) or 32767 (16-bit) and B = −128 or −32768.
+- **Kernel transformations that do not depend on values.** Band masks, stores, head/tail
+  scans, trimming, maxRS1/y1 and gscore/max_ie. They rely only on:
+  - (head <= j and j+1 <= tail) implies in(j+1);
+  - a live lane has head < tail <= qlen;
+  - a lane's zero run ends at its first non-zero column.
 
-Verification with test/bsw:
-- **Dumped tasks.** Every batch from GRCh38 S (3,303,017 tasks) and chr21 S (5,775,727
-  tasks) was run through the stock kernels (built from 97978f9) and the new ones. The same
-  buffer fill was written before each call, and outputs **and the complete F buffer
-  afterwards** were compared for fills 0, 85 and 255. Result: 0 differences. Without a fill,
-  i.e. with each object carrying its own history across all batches, there were also 0
-  output differences.
-- **Synthetic tasks.** 3.8M tasks, 0 output and 0 F-buffer differences. They cover:
-  - random and mutated sequences with up to 10-base indels at high rate and 20% N;
-  - lengths up to 3000;
-  - h0 at the 8/16-bit limits and mixed lengths per group;
-  - random band widths, and random scoring and gap parameters including zero penalties and
-    o_ins != o_del.
+  Generic mode (stock signed arithmetic for m11, E and F) is therefore stock-identical for
+  any parameters.
+- **Fast paths** (max(m11, 0) and unsigned saturating gap updates). Exact iff no stock
+  intermediate wraps and H, E, F >= 0. A group uses them only if:
+  - the parameters are in [0, T];
+  - 1 − mismatch − (o+e) >= B and 1 − ambig − (o+e) >= B, for both gap types;
+  - per lane, M0 + match·min(len1, len2) <= T. M0 is the largest boundary value that enters
+    the arithmetic, read from memory: H_h rows 0..ncol, H_v rows 0..nrow−1.
+
+  Every H/E/F value is at most M0 plus match times the matching steps on a path, and there
+  are at most min(len1, len2) such steps (padding and N never match). The F[ncol] cell
+  never enters the arithmetic.
+- **Wrappers.** The H stores that were dropped were overwritten before any read. The SoA
+  rows a kernel reads are written for every group, so per-object SoA buffers are
+  equivalent to stock's per-call ones.
+- **Lazy decisions** (1.3). These are exact given that a task's extension result does not
+  depend on the other tasks.
+- **Batch independence is measured, not proven.** Regrouping, lazy extension and
+  persistent buffers rely on it. A full proof would have to show that the shared
+  [beg, end) column range and the stale columns end+1, end+2 never change a lane's
+  in-band values once F[ncol] is zero. The replays below are the evidence.
+
+### 3.2 Measured
+| test | size | result |
+|---|---:|---|
+| new vs reference kernels (stock-z kernels, test/bsw), GRCh38 S dump: DP buffers start equal (fill 90/0/255) and carry state across all calls, plus fill 85 refilled per call; all six outputs and the complete F, H_h, H_v buffers | 3,303,017 tasks x 4 | 0 output and 0 state differences |
+| same, chr21 S dump | 5,775,727 tasks x 4 | 0 / 0 |
+| batch independence, new kernel (F[ncol] = 0): each task alone, and in random shuffled groups of 1-200 | 3,303,017 + 5,775,727 | 0 differences from the in-batch result |
+| regrouping (len2/4, len1) vs len1 order | 3,303,017 + 5,775,727 | 0 differences |
+| synthetic tasks, carried state, complete DP state compared | 3 x ~1.14M (seeds 41-43) | 0 / 0 |
+| `bsw_test regress` | 7 cases | identical outputs and state |
+| `lazy_test`: mem_chain2aln on synthetic chains; stock order and schedule vs new order with 0/1/2/3/5 lazy waves | 300 + 200 batches; 1.13M seeds; 415k purged; 1,750 second band tries | 0 differing reads |
+
+Synthetic tasks cover:
+- lengths up to 32767;
+- h0 at the routing limit (scores 127 and 32767);
+- exact and mutated copies with up to 10-base indels and 20% N;
+- signed-wrap regimes (mismatch 40–139, gap open 60–199), plus 1/16 random generic
+  parameter sets;
+- random bands, ambiguous bases, stale-cell groups (queries > w+1, carried state).
+
+Regressions:
+- both review wrap cases;
+- scores 127 and 32767;
+- query length 32767;
+- lengths 32767/32766;
+- F[ncol] = 0 at ncol = 32767.
+
+lazy_test chains:
+- seeds on the true and on shifted diagonals;
+- equal scores (ties);
+- overlapping chains within ±50 bp;
+- distant and reverse-strand chains;
+- ALT-flagged chains;
+- chains of up to 40 seeds, so that seeds are left for the fallback wave;
+- reads with 60–130 bp insertions/deletions, which trigger second band tries.
+
+Replays of the dumps (made with stock-semantics binaries) differ from the dumped outputs
+for 3 (GRCh38) and 4 (chr21) tasks. All of them are in groups where the stale read is
+possible (query > w+1). `verify` fails on any difference that is not of that kind.
 
 ## 4. Test tools (`test/bsw`)
-`build.sh` links the stock kernels (from git) next to the src/ ones. `bsw_test`:
-- `verify <dump> [indep]`: replay, compare outputs and F state, re-batch;
-- `bench` and `abbench`: interleaved per-batch A/B timing;
-- `stats`: routing and padding statistics;
-- `synth`: synthetic edge cases.
+- `build.sh`: builds `bsw_test`, linking the reference kernels (stock from git with the
+  stock-z store) next to the src/ ones.
+- `bsw_test`:
+  - `verify <dump> [indep]`;
+  - `synth <seed> <n>`;
+  - `regress`;
+  - `regroup <dump> <key> [bits]`;
+  - `bench`, `abbench`, `stats`.
+- `bsw_test` environment:
+  - `BSW_TEST_FILL=<byte>`: initial DP buffers of both objects, default 90; state is then
+    carried;
+  - `BSW_TEST_REFILL=1`: refill before every call;
+  - `BSW_TEST_ALLOW_STALE=1`: allow replay differences explained by the stale read;
+  - `BSW_TEST_INDEP=stock`: re-batching checks with the reference kernels.
+- `build_lazy.sh`: builds `lazy_test`, the scheduler test, against an experimental build.
+- Dumps come from an experimental build (`BWAOPT_BSW_DUMP`). Build it with
+  `make arch=avx512 CC=gcc-15 "CXX=g++-15 -DBWAOPT_EXPERIMENTAL"`.
 
-`BSW_TEST_FILL=<byte>` sets the DP buffers before every call. `BSW_TEST_INDEP=new` runs the
-re-batching check with src/.
+## 5. Identity matrix (final default build; cmp_strict, @PG removed)
+| set | K | T | result |
+|---|---|---:|---|
+| GRCh38 L | 1e8 | 16 | identical (2 runs) |
+| GRCh38 L | 1e8 | 32 | identical |
+| GRCh38 L | default | 16 | identical |
+| GRCh38 M | 1e8 | 16 | identical |
+| GRCh38 S | 1e8 | 16 | identical |
+| chr21 S vs stock-z | fixed / default | 1, 8, 16 | identical (6 runs) |
+| chr21 S, default binary with BWAOPT_B6_SIM, BWAOPT_BSW_TICKS, BWAOPT_BSW_DUMP set | fixed | 2 | identical, no dump file written |
+| chr21 S, `BWAOPT_BSW_LAZY=0` | fixed | 2 | identical (stock schedule) |
+| chr21 M vs stock-z | fixed / default | 16 | identical / identical |
+| AVX2 binary (`make multi`) vs stock AVX2, chr21 tiny | fixed | 2 | identical |
 
-## 5. Identity matrix
-Strict = `bench/cmp_strict.sh`, byte-identical after removing @PG; for GRCh38 this is the
-harness's identity.json.
+Also identical on the way, rebased branch:
+- e841453 build: L 16T and 32T at K1e8, L defK 16T, M;
+- 9b2b893 build: L 16T.
 
-Default build = HEAD 992371d (`c3`). Kernel-only build = 1ce342c (`k1`).
-Lazy = HEAD with `BWAOPT_BSW_LAZY=2`, which implies the F[ncol] = 0 kernel; one earlier
-lazy build (`lazy2`, without F[ncol] = 0) is marked as such.
-
-GRCh38 runs used the harness with `BWAOPT_CAP=rlimit` on CPUs 46-48,53-55,60-62,67-69,74-77.
-Goldens: bench/golden/K1e8/{S,M,L}.sam and defK/L.t16.sam.
-
-| set | K | T | default (c3) | kernel only (k1) | lazy (c3) | lazy2 | F[ncol]=0 only |
-|---|---|---:|---|---|---|---|---|
-| L | 1e8 | 16 | identical (2 runs) | identical (2 runs) | identical (3 runs) | identical | identical |
-| L | default | 16 | identical | identical | identical | identical | |
-| M | 1e8 | 16 | identical | | identical | | |
-| S | 1e8 | 16 | identical | identical (2 runs) | identical | identical | |
-
-The opt base was also identical in all 5 of its L timing runs.
-
-chr21 (ref-small; reads data/{S,M}; compared with build/stock/bwa-mem2.avx512bw at the
-same -t/-K). CPUs 158-159; 8 and 16 threads run oversubscribed.
-
-| set | K | 1T | 8T | 16T | 2T |
-|---|---|---|---|---|---|
-| S default build (k1; c3 at 2T) | fixed | identical | identical | identical | identical (c3; also c2 with lazy and with F[ncol]=0) |
-| S default build | default | identical | identical | identical | |
-| S lazy (c3) | fixed | identical | identical | identical | |
-| S lazy (c3) | default | identical | identical | identical | |
-| M default build (c2 = c3 default path) | fixed / default | | | identical / identical | |
-| M lazy (c3) | fixed | | | identical | |
-
-Kernel level, at HEAD and at 8ec7280 (the kernels are the same apart from the
-out-of-range parameter guard):
-
-| test | tasks | output diffs | F-buffer diffs |
-|---|---:|---:|---:|
-| GRCh38 S dump, fills none / 0 / 85 / 255 | 3,303,017 each | 0 | 0 |
-| chr21 S dump, fills none / 0 / 85 / 255 | 5,775,727 each | 0 | 0 |
-| synthetic, 5 seeds (incl. generic/out-of-range parameters) | 3.8M | 0 | 0 |
-
-`make multi` (sse41, sse42, avx, avx2, avx512bw, dispatcher) builds. The double-precision code
-in bwamem.cpp is untouched, and so are FP flags. Checked by disassembly:
-mem_approx_mapq_se is instruction-identical to the opt base; mem_pestat differs only in the
-relative offset of a cold assert path. Both have the same FMA sequence as stock (5 and 8
-vfmadd).
-
+The double-precision code is untouched and so are FP flags. mem_approx_mapq_se and
+mem_pestat have the same FMA sequences as stock (checked by disassembly).
 
 ## 6. Timing
-### Kernel only (`test/bsw abbench`, GRCh38 S tasks)
-Per batch, stock and new kernels run interleaved; CPU 159, 2 repetitions:
+Kernel only (`abbench`, GRCh38 S tasks, interleaved per batch):
 
-| kernel | stock s | new s | new/stock |
-|---|---:|---:|---:|
-| 8-bit | 1.530 | 1.152 | 0.752 |
-| 16-bit | 17.034 | 12.009 | 0.705 |
-| total | 18.564 | 13.161 | 0.709 |
+| kernel | new/stock time |
+|---|---:|
+| 16-bit | 0.705 |
+| 8-bit | 0.752 |
+| total | 0.709 |
 
-Earlier repetitions gave 0.70-0.72. The host is shared, so absolute times vary by about
-+-15%.
+Regrouping on top: 0.886 (16-bit).
 
-### L, 16T, -K 1e8, GRCh38 (harness)
-Runs were interleaved through the shared lock: base, k1, base, k1, lazy2, ..., base, lz,
-c3, base, lz. "BSW" is the stock profile's `BSW time, avg` (per thread: setup, kernels,
-post-processing and purge).
+L at 16T, -K 1e8, through the harness. The figures are BSW per thread / PROCESS / wall:
 
-| build | runs | BSW s (median) | PROCESS s (median) | wall s (median) |
-|---|---:|---:|---:|---:|
-| opt base (2bc2014) | 5 | 31.13 (29.6-33.3) | 115.62 (111.2-123.0) | 130.73 |
-| default: kernels (k1 x2, c3 x2) | 4 | 24.16 (22.9-25.4) | 109.05 (105.0-115.5) | 124.15 |
-| lazy extension (c3 lazy x3) | 3 | 21.36 (21.3-22.1) | 111.67 (108.0-112.5) | 126.72 |
-| lazy2 | 1 | 20.38 | 107.37 | 122.32 |
+| build | run 1 | run 2 |
+|---|---|---|
+| opt base 4dd1d79 | 34.49 / 104.69 / 119.8 | 35.32 / 104.93 / 120.9 |
+| final (f1) | 19.57 / 86.31 / 101.7 | 21.22 / 89.26 / 104.5 |
+| 9b2b893 (no regrouping, e1) | 20.69 / 86.40 / 101.6 | 22.46 / 93.56 / 108.9 |
 
-Default K at 16T: BSW is 24.65 (k1) and 22.56 (c3), against 21.97 (lazy2) and 19.19
-(lazy, c3).
-
-Per-thread BSW time falls 22% with the new kernels (31.1 to 24.2 s) and 31% with lazy
-extension on top (to 21.4 s). PROCESS falls 5.6% for the default build (median). The
-non-BSW part of PROCESS varied between 81 and 90 s across runs of the same binary on this
-shared host, so PROCESS differences below about 5 s are within noise. That is also why the
-lazy PROCESS median is not below the default one even though its BSW time is. The BSW
-saving should carry over to wall time one for one: every thread runs BSW.
-
-Where lazy extension spends its time on L (16 threads summed, lazy2 run):
-- decisions 82.3 Gticks (36.6 thread-s), before the per-chain rewrite (f3576c4), which
-  reduces them;
-- extension 462 Gticks;
-- tasks per wave: 95.5M, 1.5M and 2.0M (fallback), 99.0M in total against 131.5M in stock
-  (-24.7%).
-
-Small waves cost more per task, because each extension pass constructs the BSW objects and
-re-sorts. With p1-mech's persistent objects that overhead should mostly go.
-
+At 32T (CPUs incl. 158–159, shared with tests) the final build took PROCESS 68.04 s
+(BSW 16.66 s); the e841453 build took 62.76 s (BSW 17.75 s). The host is shared; treat
+differences of a few seconds in PROCESS as noise.
 
 ## 7. Not done / documented
-- **Rerouting 16-bit tasks to the 8-bit kernel** (1.1): not exact.
-- **Regrouping tasks by query length** to raise the 56.5% live-lane share: only possible
-  with F[ncol] = 0 semantics (1.4).
-- **Early exit once all lanes have exited**: 0.5% of rows, not worth it. It would also change
-  the F state seen by later groups.
-- **SIMD transposition for packing.** The redundant H stores are gone; packing is now ~6% of
-  16-bit kernel time. A masked-load plus 32x32 byte-transpose version could save about
-  two thirds of that.
-- **Reducing the head/tail scans** (15%) by skipping per-lane known-zero columns: tried,
-  only 7% fewer iterations, reverted. Columns before the row's beg can hold stale non-zero
-  values, so per-lane skipping is not provably exact.
-- **Note for p1-mech.** Persistent BandedPairWiseSW buffers change what F[ncol] holds when
-  it is read (1.4). That is rare, but not bit-exact against stock in principle; zeroing
-  F[ncol] (`bsw_fncol_zero`) removes the dependence.
+- **Rerouting 16-bit tasks to the 8-bit kernel** (1.1): the kernels differ at band edges,
+  so this is not exact.
+- **Early exit once all lanes have exited:** only 0.5% of rows.
+- **SIMD transposition for packing** (≈6% of 16-bit kernel time).
+- **Per-lane skipping in the head/tail scans:** not provably exact; 7% fewer iterations.
+- **Non-AVX-512 kernels:** stock semantics, stock schedule and order (2, item 7).
+- **A formal proof of lane independence with F[ncol] = 0** (3.1).
