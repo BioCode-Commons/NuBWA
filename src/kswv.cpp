@@ -206,7 +206,13 @@ kswv::kswv(const int o_del, const int e_del, const int o_ins,
     H16_0   = (int16_t *)_mm_malloc(this->maxQerLen * SIMD_WIDTH16 * numThreads * sizeof(int16_t), 64);
     H16_1   = (int16_t *)_mm_malloc(this->maxQerLen * SIMD_WIDTH16 * numThreads * sizeof(int16_t), 64);
     H16_max = (int16_t *)_mm_malloc(this->maxQerLen * SIMD_WIDTH16 * numThreads * sizeof(int16_t), 64);
-    rowMax16 = (int16_t *)_mm_malloc(this->maxRefLen * SIMD_WIDTH16 * numThreads * sizeof(int16_t), 64);
+    // One spare 64-byte row in front of rowMax: when a 64/32-lane block's
+    // longest reference window does not fit the int16_t nrow (stock narrows
+    // it), nrow <= 0 and the kernels store their last row at rowMax[-1]. In
+    // stock that store is out of bounds (UB); here it lands in the spare row,
+    // which is never read, so every other value is computed exactly as stock.
+    rowMax16Base = (int16_t *)_mm_malloc((this->maxRefLen + 1) * SIMD_WIDTH16 * numThreads * sizeof(int16_t), 64);
+    rowMax16 = rowMax16Base + SIMD_WIDTH16;
 
     // SoA staging buffers for the batch wrappers: 64 bytes per row/column
     // (SIMD_WIDTH8 x uint8 == SIMD_WIDTH16 x int16).
@@ -226,7 +232,7 @@ kswv::kswv(const int o_del, const int e_del, const int o_ins,
 // destructor 
 kswv::~kswv() {
     _mm_free(F16); _mm_free(H16_0); _mm_free(H16_max); _mm_free(H16_1);
-    _mm_free(rowMax16);
+    _mm_free(rowMax16Base);
     _mm_free(soa1); _mm_free(soa2); _mm_free(colMask8);
 }
 
@@ -758,7 +764,11 @@ int kswv::kswv512_u8(uint8_t seq1SoA[],
     __m512i rlen512_ = _mm512_load_si512(rlen + SIMD_WIDTH16);
 
     static bool flg = 1;
-    for (int i=minh+1; i<limit; i++)
+    // high = te + val is int16_t and wraps for te near 32767; stock then starts
+    // this scan at a negative row and reads before rowMax (UB). Without a wrap
+    // high >= -1, so starting at row 0 changes nothing in any in-bounds case.
+    int hstart = minh + 1 < 0? 0 : minh + 1;
+    for (int i=hstart; i<limit; i++)
     //for (int i=minh; i<limit; i++)
     {
         __m512i i512 = _mm512_set1_epi16(i);
@@ -1282,7 +1292,9 @@ int kswv::kswv512_16(int16_t seq1SoA[],
     __m512i rlen512 = _mm512_load_si512(rlen);
 
 
-    for (int i=minh+1; i<limit; i++)
+    // see kswv512_u8: high may wrap (int16_t); never scan negative rows
+    int hstart = minh + 1 < 0? 0 : minh + 1;
+    for (int i=hstart; i<limit; i++)
     {
         __m512i i512 = _mm512_set1_epi16(i);
         rmax512 = _mm512_load_si512((__m512i*) (rowMax + i*SIMD_WIDTH16));
