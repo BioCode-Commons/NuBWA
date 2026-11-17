@@ -64,10 +64,10 @@ def tests():
             assert p.returncode==1 and 'Error: number of threads must not exceed 256' in p.stderr
             for n in ('128','129','256'):
                 p=run_capped([BASE/'Dprime.avx512bw','mem','-t',n],'158-161',stdout=log,stderr=subprocess.PIPE,text=True)
-                assert 'number of threads must not exceed' not in p.stderr
+                assert p.returncode==1 and 'number of threads must not exceed' not in p.stderr
             # Debug bounds and highest valid slot, without starting 256 workers.
             probe=ROOT/'tmp/p1c-prof.cpp'
-            probe.write_text('#include "macro.h"\n#include <sys/wait.h>\n#include <unistd.h>\nint main(){tprof_row r={}; r[255]=17; if(r[255]!=17)return 1; pid_t p=fork(); if(!p){r[256]=1;_exit(0);} int s; waitpid(p,&s,0); return !WIFSIGNALED(s); }\n')
+            probe.write_text('#include "macro.h"\n#include <sys/wait.h>\n#include <unistd.h>\n#include <signal.h>\nint main(){tprof_row r={}; r[255]=17; if(r[255]!=17)return 1; pid_t p=fork(); if(!p){r[256]=1;_exit(0);} int s; waitpid(p,&s,0); return !(WIFSIGNALED(s) && WTERMSIG(s)==SIGABRT); }\n')
             run_capped(['nice','-n','19','g++-15','-O0','-Isrc',probe,'-o',ROOT/'tmp/p1c-prof'],'158-161',cwd=W,stdout=log,stderr=subprocess.STDOUT,check=True)
             # Avoid a core dump for the intentional assertion.
             run_capped(['prlimit','--core=0','--',ROOT/'tmp/p1c-prof'],'158-161',stdout=log,stderr=subprocess.STDOUT,check=True)
