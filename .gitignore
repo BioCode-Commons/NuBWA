@@ -6,3 +6,6 @@ a.out
 bwa-mem2*
 !bwa-mem2*/
 *.o
+
+# Compiler-generated dependency files
+*.d

@@ -154,7 +154,7 @@ void p5_chunk_end(int64_t pcnt)
 #define MAPPING_BOUND 3.0
 #define MAX_STDDEV    4.0
 
-extern uint64_t tprof[LIM_R][LIM_C];
+extern tprof_row tprof[LIM_R];
 
 static inline int mem_infer_dir(int64_t l_pac, int64_t b1, int64_t b2, int64_t *dist)
 {
@@ -251,7 +251,7 @@ void mem_pestat(const mem_opt_t *opt, int64_t l_pac, int n,
 int mem_matesw(const mem_opt_t *opt, const bntseq_t *bns,
                const uint8_t *pac, const mem_pestat_t pes[4],
                const mem_alnreg_t *a, int l_ms, const uint8_t *ms,
-               mem_alnreg_v *ma)
+               mem_alnreg_v *ma, int tid)
 {
     extern int mem_sort_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns,
                                     const uint8_t *pac, uint8_t *query, int n, mem_alnreg_t *a);
@@ -368,7 +368,7 @@ int mem_matesw(const mem_opt_t *opt, const bntseq_t *bns,
                     ma->a[i] = b;
                 }
                 #endif
-                tprof[PE26][0] ++;
+                tprof[PE26][tid] ++;
             }
             ++n;
         }
@@ -453,7 +453,7 @@ void mem_aln2sam(const mem_opt_t *opt, const bntseq_t *bns, kstring_t *str, bseq
 
 int mem_sam_pe(const mem_opt_t *opt, const bntseq_t *bns,
                const uint8_t *pac, const mem_pestat_t pes[4],
-               uint64_t id, bseq1_t s[2], mem_alnreg_v a[2])
+               uint64_t id, bseq1_t s[2], mem_alnreg_v a[2], int tid)
 {
     extern int mem_mark_primary_se(const mem_opt_t *opt, int n, mem_alnreg_t *a, int64_t id);
     extern int mem_approx_mapq_se(const mem_opt_t *opt, const mem_alnreg_t *a);
@@ -490,7 +490,7 @@ int mem_sam_pe(const mem_opt_t *opt, const bntseq_t *bns,
             sort_alnreg_re(a[!i].n, a[!i].a);
             int val = 0, swcount = 0;
             for (j = 0; j < b[i].n && j < opt->max_matesw; ++j) {
-                int val = mem_matesw(opt, bns, pac, pes, &b[i].a[j], s[!i].l_seq, (uint8_t*)s[!i].seq, &a[!i]);
+                int val = mem_matesw(opt, bns, pac, pes, &b[i].a[j], s[!i].l_seq, (uint8_t*)s[!i].seq, &a[!i], tid);
                 n += val;
                 swcount += val;
             }
@@ -507,7 +507,7 @@ int mem_sam_pe(const mem_opt_t *opt, const bntseq_t *bns,
         
         for (i = 0; i < 2; ++i)
             for (j = 0; j < b[i].n && j < opt->max_matesw; ++j) {
-                int val = mem_matesw(opt, bns, pac, pes, &b[i].a[j], s[!i].l_seq, (uint8_t*)s[!i].seq, &a[!i]);
+                int val = mem_matesw(opt, bns, pac, pes, &b[i].a[j], s[!i].l_seq, (uint8_t*)s[!i].seq, &a[!i], tid);
                 n += val;
             }
         #endif
@@ -889,7 +889,7 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
             for (j = 0; j < b[i].n && j < opt->max_matesw; ++j) {
                 val = mem_matesw_batch_post(opt, bns, pac, pes, &b[i].a[j],
                                                 s[!i].l_seq, (uint8_t*)s[!i].seq,
-                                                &a[!i], myaln, gcnt, gar, mmc);
+                                                &a[!i], myaln, gcnt, gar, mmc, tid);
                 n += val;
                 swcount += val;
                 // ncnt++;
@@ -908,7 +908,7 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
             for (j = 0; j < b[i].n && j < opt->max_matesw; ++j) {
                 int val = mem_matesw_batch_post(opt, bns, pac, pes, &b[i].a[j],
                                                 s[!i].l_seq, (uint8_t*)s[!i].seq,
-                                                &a[!i], myaln, gcnt, gar, mmc);
+                                                &a[!i], myaln, gcnt, gar, mmc, tid);
                 n += val;
                 // ncnt++;
                 gcnt += 4;
@@ -1236,7 +1236,7 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                           const uint8_t *pac, const mem_pestat_t pes[4],
                           const mem_alnreg_t *a, int l_ms, const uint8_t *ms,
                           mem_alnreg_v *ma, kswr_t **myaln, int32_t gcnt,
-                          int32_t *gar, mem_cache *mmc)
+                          int32_t *gar, mem_cache *mmc, int tid)
 {
     extern int mem_sort_dedup_patch_rev(const mem_opt_t *opt, const bntseq_t *bns,
                                         const uint8_t *pac, uint8_t *query, int n,
@@ -1381,7 +1381,7 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                     ma->a[i] = b;
                 }
                 #endif
-                tprof[PE26][0] ++;
+                tprof[PE26][tid] ++;
                 P5C_ADD(P5C_SW_ADDED, 1);
                 {
                     rescue_tls_t &T = rescue_tls();
