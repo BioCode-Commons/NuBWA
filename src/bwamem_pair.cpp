@@ -40,6 +40,107 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "ksw.h"
 #include "bandedSWA.h"
 #include "kswv.h"
+#include "p5_counters.h"
+#include "rescue_util.h"
+#include <vector>
+#include <memory>
+
+/* Per-thread mate-rescue scratch state (valid within one read pair).
+ * rev[k]  : reverse complement of s[k].seq, built once per pair instead of once
+ *           per rescue window (same bytes as the per-window loop).
+ * fx_ma   : region list that is known to be a fixed point of the rescue dedup
+ *           (output of mem_sort_dedup_patch(opt,0,0,0,...) with nothing
+ *           inserted since); see rescue_dedup(). */
+struct rescue_tls_t {
+    const uint8_t *src[2];
+    int len[2];
+    std::vector<uint8_t> rev[2];
+    const mem_alnreg_v *fx_ma;
+    const mem_alnreg_v *ins_ma;  // fixed point + exactly one region inserted at ins_idx
+    int ins_idx;
+    mem_alnreg_v b[2];
+    rescue_tls_t(): src{0,0}, len{0,0}, fx_ma(0), ins_ma(0), ins_idx(-1) { kv_init(b[0]); kv_init(b[1]); }
+    ~rescue_tls_t() { free(b[0].a); free(b[1].a); }
+};
+static inline rescue_tls_t &rescue_tls() { static thread_local rescue_tls_t t; return t; }
+
+static void rescue_pair_begin(const bseq1_t s[2])
+{
+    rescue_tls_t &T = rescue_tls();
+    for (int k = 0; k < 2; ++k) {
+        const uint8_t *ms = (const uint8_t*) s[k].seq;
+        int l_ms = s[k].l_seq;
+        if ((int)T.rev[k].size() < l_ms) T.rev[k].resize(l_ms);
+        uint8_t *rev = T.rev[k].data();
+        for (int i = 0; i < l_ms; ++i) rev[l_ms - 1 - i] = ms[i] < 4? 3 - ms[i] : 4;
+        T.src[k] = ms; T.len[k] = l_ms;
+    }
+    T.fx_ma = 0; T.ins_ma = 0;
+    extern void mem_sort_dedup_cache_reset();
+    mem_sort_dedup_cache_reset();
+}
+
+static inline const uint8_t *rescue_rev(const uint8_t *ms, int l_ms)
+{
+    rescue_tls_t &T = rescue_tls();
+    for (int k = 0; k < 2; ++k)
+        if (T.src[k] == ms && T.len[k] == l_ms) return T.rev[k].data();
+    assert(0);
+    return 0;
+}
+
+/* Rescue dedup. mem_sort_dedup_patch with bns == 0 never patches. When its
+ * output y passes the test in sort_dedup_impl() (all regions have re > rb and
+ * qe > qb, 0 <= mask_level_redun < 1, nothing marked identical, consistent rid
+ * layout in end order), every pair of kept regions that could be redundant was
+ * compared in that pass (for equal ends the redundancy test is symmetric), so
+ * y is pairwise non-redundant and its (score, rb, qb) keys are distinct: a
+ * second call removes nothing and its final introsort has a unique result,
+ * i.e. f(y) == y. So when nothing was inserted since the previous rescue dedup
+ * of the same list, the call is skipped; when exactly one region was inserted,
+ * only the comparisons involving it are evaluated (newi). */
+static inline void rescue_dedup(const mem_opt_t *opt, mem_alnreg_v *ma)
+{
+    extern int mem_sort_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns,
+                                    const uint8_t *pac, uint8_t *query, int n, mem_alnreg_t *a);
+    extern int mem_sort_dedup_rescue(const mem_opt_t *opt, int n, mem_alnreg_t *a, int newi,
+                                     const void *key, int *fixed_point);
+    int fxp = 0;
+    rescue_tls_t &T = rescue_tls();
+    P5C_ADD(P5C_DEDUP_CALLS, 1);
+    if (T.fx_ma == ma) { P5C_ADD(P5C_DEDUP_NOINSERT, 1); return; }
+#if P5_COUNTERS
+    struct p5_dd_t { uint64_t t; ~p5_dd_t() { P5C_ADD(P5C_T_DEDUP, __rdtsc() - t); } } p5_dd = { __rdtsc() };
+#endif
+    P5C_ADD(P5C_DEDUP_N, ma->n);
+    P5C_ONLY(if (ma->n >= 17) P5C_ADD(P5C_DEDUP_N_GE17, 1); int n0 = ma->n;)
+#if P5_COUNTERS
+    P5C_ADD(P5C_DEDUP_N2, (uint64_t)ma->n * ma->n);
+    if (ma->n > p5c_get()->v[P5C_DEDUP_NMAX]) p5c_get()->v[P5C_DEDUP_NMAX] = ma->n;
+#endif
+    if (T.ins_ma == ma) {
+        P5C_ADD(P5C_DEDUP_INSERT1, 1);
+        P5C_TICK(p5i);
+        ma->n = mem_sort_dedup_rescue(opt, ma->n, ma->a, T.ins_idx, ma, &fxp);
+#if P5_COUNTERS
+        P5C_ADD(P5C_T_DEDUP_INS1, __rdtsc() - p5i);
+#endif
+    } else
+        ma->n = mem_sort_dedup_rescue(opt, ma->n, ma->a, -1, ma, &fxp);
+    T.ins_ma = 0;
+    P5C_ADD(P5C_DEDUP_REMOVED, n0 - ma->n);
+    T.fx_ma = fxp? ma : 0;
+}
+#if P5_COUNTERS
+#include <vector>
+static thread_local std::vector<uint8_t> p5_sw_unc, p5_sw_used;
+static thread_local int p5_cur_unc = 0;
+void p5_chunk_end(int64_t pcnt)
+{
+    for (int64_t k = 0; k < pcnt && k < (int64_t)p5_sw_used.size(); ++k)
+        if (!p5_sw_used[k]) { P5C_ADD(P5C_SW_WASTED, 1); if (!p5_sw_unc[k]) P5C_ADD(P5C_SW_WASTED_CERTAIN, 1); }
+}
+#endif
 
 #ifdef USE_MALLOC_WRAPPERS
 #  include "malloc_wrap.h"
@@ -576,8 +677,9 @@ int mem_sam_pe_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
     n_aa[0] = n_aa[1] = 0;
     
     if (!(opt->flag & MEM_F_NO_RESCUE)) { // then perform SW for the best alignment
-        mem_alnreg_v b[2];
-        kv_init(b[0]); kv_init(b[1]);
+        rescue_pair_begin(s);
+        mem_alnreg_v *b = rescue_tls().b;
+        b[0].n = b[1].n = 0;
         for (i = 0; i < 2; ++i)
             for (j = 0; j < a[i].n; ++j)
                 if (a[i].a[j].score >= a[i].a[0].score  - opt->pen_unpaired)
@@ -586,6 +688,20 @@ int mem_sam_pe_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
         // NEW, batching
         for (i = 0; i < 2; ++i) {
             for (j = 0; j < b[i].n && j < opt->max_matesw; ++j) {
+#if P5_COUNTERS
+                {
+                    int64_t l_pac = bns->l_pac, maxhigh = 0;
+                    for (int r = 0; r < 4; ++r) if (!pes[r].failed && pes[r].high > maxhigh) maxhigh = pes[r].high;
+                    int64_t B = 2*maxhigh + 2*s[!i].l_seq + 16;
+                    int64_t fj = b[i].a[j].rb < l_pac? b[i].a[j].rb : (l_pac<<1) - 1 - b[i].a[j].rb;
+                    p5_cur_unc = 0;
+                    for (int jj = 0; jj < j; ++jj) {
+                        int64_t f2 = b[i].a[jj].rb < l_pac? b[i].a[jj].rb : (l_pac<<1) - 1 - b[i].a[jj].rb;
+                        if ((fj > f2? fj - f2 : f2 - fj) <= B) { p5_cur_unc = 1; break; }
+                    }
+                    P5C_ADD(P5C_CAND_PRE, 1);
+                }
+#endif
                 int64_t val = mem_matesw_batch_pre(opt, bns, pac, pes, &b[i].a[j],
                                                    s[!i].l_seq, (uint8_t*)s[!i].seq,
                                                    &a[!i], mmc, pcnt, gcnt,
@@ -595,7 +711,6 @@ int mem_sam_pe_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
                 gcnt += 4;
             }
         }       
-        free(b[0].a); free(b[1].a);
     }
     
     return 1;
@@ -640,8 +755,19 @@ int mem_sam_pe_batch(const mem_opt_t *opt, mem_cache *mmc,
     }
 
     int nthreads = 1; // no multi-threading here
-    kswv *pwsw = new kswv(opt->o_del, opt->e_del, opt->o_ins, opt->e_ins, opt->a, -1*opt->b, nthreads,
-                          maxRefLen, maxQerLen);
+    // One kswv object per thread, re-created only when a batch needs larger
+    // buffers. Scores do not depend on the buffer sizes: every row/column the
+    // kernels read is written for the current batch.
+    static thread_local std::unique_ptr<kswv> tls_kswv;
+    static thread_local const mem_opt_t *tls_kswv_opt = 0;
+    if (!tls_kswv || tls_kswv_opt != opt || !tls_kswv->fits(maxRefLen, maxQerLen)) {
+        P5C_ADD(P5C_KSWV_OBJ, 1);
+        int32_t r = maxRefLen < MAX_SEQ_LEN_REF_SAM? MAX_SEQ_LEN_REF_SAM : maxRefLen;
+        int32_t q = maxQerLen < MAX_SEQ_LEN_QER_SAM? MAX_SEQ_LEN_QER_SAM : maxQerLen;
+        tls_kswv.reset(new kswv(opt->o_del, opt->e_del, opt->o_ins, opt->e_ins, opt->a, -1*opt->b, nthreads, r, q));
+        tls_kswv_opt = opt;
+    }
+    kswv *pwsw = tls_kswv.get();
 
     // Shift 16-bit 
     for (int i=0; i<pcnt-pcnt8; i++)
@@ -704,7 +830,6 @@ int mem_sam_pe_batch(const mem_opt_t *opt, mem_cache *mmc,
     exit(EXIT_FAILURE);
 #endif
     
-    delete(pwsw);
 #endif  
 
     return 1;
@@ -742,13 +867,16 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
     n_aa[0] = n_aa[1] = 0;
     
     if (!(opt->flag & MEM_F_NO_RESCUE)) { // then perform SW for the best alignment
-        mem_alnreg_v b[2];
-        kv_init(b[0]); kv_init(b[1]);
+        rescue_pair_begin(s);
+        mem_alnreg_v *b = rescue_tls().b;
+        b[0].n = b[1].n = 0;
         for (i = 0; i < 2; ++i)
             for (j = 0; j < a[i].n; ++j)
                 if (a[i].a[j].score >= a[i].a[0].score  - opt->pen_unpaired)
                     kv_push(mem_alnreg_t, b[i], a[i].a[j]);
                 
+        P5C_ADD(P5C_PAIRS, 1);
+        P5C_TICK(p5t0);
         for (int l=0; l<a[0].n; l++)
             a[0].a[l].flg = 0;
         for (int l=0; l<a[1].n; l++)
@@ -787,9 +915,14 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
             }
         }
         #endif
-        free(b[0].a); free(b[1].a);
+#if P5_COUNTERS
+        P5C_ADD(P5C_T_POST_RESCUE, __rdtsc() - p5t0);
+#endif
     }
 
+#if P5_COUNTERS
+    struct p5_tail_t { uint64_t t; ~p5_tail_t() { P5C_ADD(P5C_T_POST_OTHER, __rdtsc() - t); } } p5_tail = { __rdtsc() };
+#endif
     n_pri[0] = mem_mark_primary_se(opt, a[0].n, a[0].a, id<<1|0);
     n_pri[1] = mem_mark_primary_se(opt, a[1].n, a[1].a, id<<1|1);
     
@@ -962,6 +1095,7 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
     
     if (skip[0] + skip[1] + skip[2] + skip[3] == 4) //return pcnt; // consistent pair exist; no need to perform SW
     {
+        P5C_ADD(P5C_CAND_ALLSKIP_PRE, 1);
         gar[gcnt + 3] = gar[gcnt + 2] = gar[gcnt + 1] = gar[gcnt + 0] = -1;
         return pcnt;
     }
@@ -978,12 +1112,7 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
         is_rev = (r>>1 != (r&1)); // whether to reverse complement the mate
         is_larger = !(r>>1); // whether the mate has larger coordinate
 
-        if (is_rev) {
-            rev = (uint8_t*) malloc(l_ms); // this is the reverse complement of $ms
-            assert(rev != NULL);
-            for (i = 0; i < l_ms; ++i) rev[l_ms - 1 - i] = ms[i] < 4? 3 - ms[i] : 4;
-            seq = rev;
-        } else seq = (uint8_t*)ms;
+        seq = is_rev? (uint8_t*) rescue_rev(ms, l_ms) : (uint8_t*) ms; // reverse complement of $ms if needed
 
         if (!is_rev) {
             rb = is_larger? a->rb + pes[r].low : a->rb - pes[r].high;
@@ -996,7 +1125,9 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
 
         if (rb < 0) rb = 0;
         if (re > l_pac<<1) re = l_pac<<1;
-        if (rb < re) ref = bns_fetch_seq(bns, pac, &rb, (rb+re)>>1, &re, &rid);
+        int64_t rb0 = rb, re0 = re;
+        // clip like bns_fetch_seq(); the sequence is decoded straight into seqBufRef below
+        if (rb < re) rescue_clip(bns, &rb, (rb+re)>>1, &re, &rid);
 
         if (a->rid == rid && re - rb >= opt->min_seed_len) { // no funny things happening
             //kswr_t aln;
@@ -1079,14 +1210,23 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
             
             uint8_t *qs = seqBufQer + sp.idq;
             uint8_t *rs = seqBufRef + sp.idr;
-            for (int l=0; l<sp.len1; l++) rs[l] = ref[l];
-            for (int l=0; l<sp.len2; l++) qs[l] = seq[l];
+            P5C_ADD(P5C_FETCH_PRE, 1); P5C_ADD(P5C_FETCH_PRE_BYTES, sp.len1);
+            if (rescue_get_seq(l_pac, pac, rb, re, rs) != sp.len1) {
+                // unreachable after clipping; let bns_fetch_seq report it as stock does
+                ref = bns_fetch_seq(bns, pac, &rb0, (rb0+re0)>>1, &re0, &rid);
+                for (int l=0; l<sp.len1; l++) rs[l] = ref[l];
+            }
+            memcpy(qs, seq, sp.len2);
 
             gar[gcnt + r] = pcnt;
             sp.regid = pcnt;
+#if P5_COUNTERS
+            P5C_ADD(P5C_SW_PRE, 1); P5C_ADD(P5C_SW_PRE_UNCERTAIN, p5_cur_unc);
+            if ((int64_t)p5_sw_unc.size() <= pcnt) { p5_sw_unc.resize(2*pcnt+64); p5_sw_used.resize(2*pcnt+64); }
+            p5_sw_unc[pcnt] = p5_cur_unc; p5_sw_used[pcnt] = 0;
+#endif
             seqPairArray[pcnt++] = sp;
         }
-        if (rev) free(rev);
         free(ref);
     }
     return pcnt;
@@ -1116,6 +1256,7 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
     for (r = 0; r < 4; ++r) {
         skip[r] = pes[r].failed? 1 : 0;
     }
+    P5C_TICK(p5sk);
 
     for (i = 0; i < ma->n; ++i) { // check which orinentation has been found
         int64_t dist;
@@ -1125,6 +1266,9 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
     }
 
     
+#if P5_COUNTERS
+    P5C_ADD(P5C_T_SKIPCHK, __rdtsc() - p5sk);
+#endif
     if (skip[0] + skip[1] + skip[2] + skip[3] == 4) {
         return 0; // consistent pair exist; no need to perform SW
     }
@@ -1138,12 +1282,7 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
         }
         is_rev = (r>>1 != (r&1)); // whether to reverse complement the mate
         is_larger = !(r>>1); // whether the mate has larger coordinate
-        if (is_rev) {
-            rev = (uint8_t*) malloc(l_ms); // this is the reverse complement of $ms
-            assert(rev != NULL);
-            for (i = 0; i < l_ms; ++i) rev[l_ms - 1 - i] = ms[i] < 4? 3 - ms[i] : 4;
-            seq = rev;
-        } else seq = (uint8_t*)ms;
+        seq = is_rev? (uint8_t*) rescue_rev(ms, l_ms) : (uint8_t*) ms; // reverse complement of $ms if needed
         if (!is_rev) {
             rb = is_larger? a->rb + pes[r].low : a->rb - pes[r].high;
             re = (is_larger? a->rb + pes[r].high: a->rb - pes[r].low) + l_ms; // if on the same strand, end position should be larger to make room for the seq length
@@ -1153,7 +1292,10 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
         }
         if (rb < 0) rb = 0;
         if (re > l_pac<<1) re = l_pac<<1;
-        if (rb < re) ref = bns_fetch_seq(bns, pac, &rb, (rb+re)>>1, &re, &rid);
+        int64_t rb0 = rb, re0 = re;
+        // Only the clipped window and rid are needed here (pre already fetched the
+        // sequence for the batched SW); fetch only for the scalar fallback below.
+        if (rb < re) rescue_clip(bns, &rb, (rb+re)>>1, &re, &rid);
 
         if (a->rid == rid && re - rb >= opt->min_seed_len) { // no funny things happening
             kswr_t aln;
@@ -1163,7 +1305,15 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
             //aln = **myaln;
             //(*myaln)++;
             int index = gar[gcnt + r];          
+            P5C_ADD(P5C_SW_POST, 1);
+#if P5_COUNTERS
+            if (index >= 0) p5_sw_used[index] = 1;
+#endif
             if (index == -1) {
+                P5C_ADD(P5C_SW_POST_FALLBACK, 1);
+                ref = bns_fetch_seq(bns, pac, &rb0, (rb0+re0)>>1, &re0, &rid);
+                P5C_ADD(P5C_FETCH_POST, 1); P5C_ADD(P5C_FETCH_POST_BYTES, re0 - rb0);
+                assert(rb0 == rb && re0 == re);
                 // fprintf(stderr, "Re-routing: Encountered -ve index for "
                 // "gcnt: %d, look into pre.\n", gcnt + r);
                 assert(ref != 0);
@@ -1232,16 +1382,27 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                 }
                 #endif
                 tprof[PE26][0] ++;
+                P5C_ADD(P5C_SW_ADDED, 1);
+                {
+                    rescue_tls_t &T = rescue_tls();
+                #if !MATE_SORT
+                    // one region (at index tmp) inserted into a fixed point?
+                    if (T.fx_ma == ma) T.ins_ma = ma, T.ins_idx = tmp;
+                    else T.ins_ma = 0;
+                #else
+                    T.ins_ma = 0;
+                #endif
+                    T.fx_ma = 0; // ma is no longer a dedup fixed point
+                }
             }
             ++n;
         }
         #if !MATE_SORT
-        if (n) ma->n = mem_sort_dedup_patch(opt, 0, 0, 0, ma->n, ma->a);
+        if (n) rescue_dedup(opt, ma);
         #else
         if (n) ma->n = mem_dedup_patch(opt, 0, 0, 0, ma->n, ma->a);
         #endif
         
-        if (rev) free(rev);
         free(ref);
     }
     return n;

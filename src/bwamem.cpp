@@ -29,6 +29,9 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 *****************************************************************************************/
 
 #include "bwamem.h"
+#include "p5_counters.h"
+#include "ksort_exact.h"
+#include <vector>
 #include "FMI_search.h"
 #include "memcpy_bwamem.h"
 #include "kstring.h"
@@ -291,25 +294,163 @@ int mem_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns,
 }
 #endif
 
-int mem_sort_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns,
-                         const uint8_t *pac, uint8_t *query, int n,
-                         mem_alnreg_t *a)
+/* Proxy records for exact, allocation-free region sorting.
+ * ksx::introsort runs klib's introsort algorithm unchanged on these small
+ * records, so the resulting permutation is identical to what ks_introsort
+ * (mem_ars2 / mem_ars / mem_ars_hash / mem_ars_hash2) would produce on the
+ * full mem_alnreg_t array, including the order of equal keys. */
+struct ars_re_key { int64_t re; int32_t idx; };
+struct ars_sc_key { int64_t rb; int32_t score, qb, idx; };
+struct ars_hash_key { uint64_t hash; int32_t score, is_alt, idx; };
+
+struct ars_scratch {
+    std::vector<ars_re_key> k1;
+    std::vector<ars_sc_key> k2;
+    std::vector<ars_hash_key> kh;
+    std::vector<mem_alnreg_t*> pp, fin;
+    std::vector<mem_alnreg_t> tmp;
+    // rescue cache: for the list identified by ckey (n == cn regions), cord[t]
+    // is the array index of the region with the t-th smallest end; all ends
+    // are distinct. Valid until the next rescue dedup or pair.
+    const void *ckey = 0;
+    int cn = 0;
+    std::vector<int> cord, posmap;
+};
+static inline ars_scratch &ars_tls() { static thread_local ars_scratch s; return s; }
+
+/* newi >= 0 (rescue only, bns == 0): every pair of regions other than a[newi]
+ * is known to be non-redundant (a[] minus a[newi] is a mem_sort_dedup_patch
+ * fixed point, see rescue_dedup() in bwamem_pair.cpp). Comparisons between two
+ * such regions never exclude anything, so only the comparisons involving
+ * a[newi] are evaluated, in the same order and with the same scan limits as the
+ * full pass. */
+static int sort_dedup_impl(const mem_opt_t *opt, const bntseq_t *bns,
+                           const uint8_t *pac, uint8_t *query, int n,
+                           mem_alnreg_t *a, int newi, const void *key, int *fixed_point)
 {
     int m, i, j;
-    if (n <= 1) return n;
-    ks_introsort(mem_ars2, n, a); // sort by the END position, not START!
+    if (fixed_point) *fixed_point = 0;
+    if (n <= 1) {
+        if (key) ars_tls().ckey = 0;
+        if (fixed_point) *fixed_point = 1; // f() leaves n <= 1 lists untouched
+        return n;
+    }
+#if P5_COUNTERS
+    if (bns == 0) {
+        int srt = 1;
+        for (int k = 1; k < n; ++k) if (!(a[k-1].re < a[k].re)) { srt = 0; break; }
+        P5C_ADD(P5C_SORT_ARS2, 1); P5C_ADD(P5C_SORT_ARS2_N, n); P5C_ADD(P5C_SORT_ARS2_SORTED, srt);
+    }
+#endif
+    ars_scratch &S = ars_tls();
+    if ((int)S.k1.size() < n) {
+        S.k1.resize(n); S.k2.resize(n); S.pp.resize(n); S.fin.resize(n); S.tmp.resize(n);
+        S.posmap.resize(n);
+    }
+    ars_re_key *k1 = S.k1.data();
+    mem_alnreg_t **pp = S.pp.data();
+
+    /* Fast path (rescue insertion into a cached fixed point y): y's end order
+     * is cached and all its ends are distinct; if a[newi]'s end differs from
+     * all of them too, the end-sorted order is unique, hence equal to what the
+     * introsort below produces, and is obtained by inserting a[newi]. */
+    int fast = 0;
+    if (newi >= 0 && key && S.ckey == key && S.cn == n - 1) {
+        const int *cord = S.cord.data();
+        const int64_t bre = a[newi].re;
+        int lo = 0, hi = n - 1; // first t with re(y_t) > bre
+        while (lo < hi) {
+            int mid = (lo + hi) >> 1, c = cord[mid];
+            if (a[c < newi? c : c + 1].re > bre) hi = mid; else lo = mid + 1;
+        }
+        int c0 = lo > 0? cord[lo - 1] : -1;
+        if (lo == 0 || a[c0 < newi? c0 : c0 + 1].re != bre) {
+            for (i = 0; i < lo; ++i) { int c = cord[i]; pp[i] = &a[c < newi? c : c + 1]; }
+            pp[lo] = &a[newi];
+            for (i = lo; i < n - 1; ++i) { int c = cord[i]; pp[i + 1] = &a[c < newi? c : c + 1]; }
+            fast = 1;
+        }
+    }
+    if (!fast) {
+    // sort by the END position, not START! (same permutation as ks_introsort(mem_ars2))
+    for (i = 0; i < n; ++i) k1[i].re = a[i].re, k1[i].idx = i;
+    ksx::introsort((size_t)n, k1, [](const ars_re_key &x, const ars_re_key &y) { return x.re < y.re; });
+    for (i = 0; i < n; ++i) pp[i] = &a[k1[i].idx];
+    }
+#if P5_COUNTERS
+    if (bns == 0) {
+        int tie = 0;
+        for (int k = 1; k < n; ++k) if (pp[k-1]->re == pp[k]->re) { tie = 1; break; }
+        P5C_ADD(P5C_SORT_ARS2_TIES, tie);
+    }
+#endif
 
     for (i = 0; i < n; ++i) a[i].n_comp = 1;
+    /* Without patching (bns == 0), when every region has re > rb and
+     * mask_level_redun >= 0, a pair can only be redundant if q->re > p->rb
+     * (or_ > mask_level_redun * mr >= 0). The backward scan visits q in
+     * non-increasing re, so once q->re <= p->rb the rest of the scan cannot
+     * change anything and is cut short. */
+    int early = bns == 0 && opt->mask_level_redun >= 0.0f;
+    for (i = 0; early && i < n; ++i)
+        if (!(a[i].re > a[i].rb)) early = 0;
+    if (newi >= 0) {
+        assert(bns == 0);
+        int pb = 0;
+        while (pp[pb] != &a[newi]) ++pb;
+        mem_alnreg_t *b = pp[pb];
+        // b as p: the full backward scan
+        if (pb > 0 && !(b->rid != pp[pb-1]->rid || b->rb >= pp[pb-1]->re + opt->max_chain_gap)) {
+            mem_alnreg_t *p = b;
+            for (j = pb - 1; j >= 0 && p->rid == pp[j]->rid && p->rb < pp[j]->re + opt->max_chain_gap; --j) {
+                mem_alnreg_t *q = pp[j];
+                int64_t or_, oq, mr, mq;
+                if (early && q->re <= p->rb) break;
+                if (q->qe == q->qb) continue; // a[j] has been excluded
+                or_ = q->re - p->rb; // overlap length on the reference
+                oq = q->qb < p->qb? q->qe - p->qb : p->qe - q->qb; // overlap length on the query
+                mr = q->re - q->rb < p->re - p->rb? q->re - q->rb : p->re - p->rb; // min ref len in alignment
+                mq = q->qe - q->qb < p->qe - p->qb? q->qe - q->qb : p->qe - p->qb; // min qry len in alignment
+                if (or_ > opt->mask_level_redun * mr && oq > opt->mask_level_redun * mq) { // one of the hits is redundant
+                    if (p->score < q->score)
+                    {
+                        p->qe = p->qb;
+                        break;
+                    }
+                    else q->qe = q->qb;
+                }
+            }
+        }
+        // later p: its scan reaches b iff every region in between (all have
+        // re >= b->re) and p have b's rid, and p->rb < b->re + max_chain_gap;
+        // before b it meets only no-op pairs, after b nothing can change.
+        for (i = pb + 1; i < n && b->qe != b->qb; ++i) {
+            mem_alnreg_t *p = pp[i], *q = b;
+            if (p->rid != b->rid) break; // later scans stop at p before reaching b
+            if (!(p->rb < b->re + opt->max_chain_gap)) continue;
+            int64_t or_, oq, mr, mq;
+            or_ = q->re - p->rb;
+            oq = q->qb < p->qb? q->qe - p->qb : p->qe - q->qb;
+            mr = q->re - q->rb < p->re - p->rb? q->re - q->rb : p->re - p->rb;
+            mq = q->qe - q->qb < p->qe - p->qb? q->qe - q->qb : p->qe - p->qb;
+            if (or_ > opt->mask_level_redun * mr && oq > opt->mask_level_redun * mq) {
+                if (p->score < q->score) p->qe = p->qb;
+                else q->qe = q->qb;
+            }
+        }
+    }
+    else
     for (i = 1; i < n; ++i)
     {
-        mem_alnreg_t *p = &a[i];
-        if (p->rid != a[i-1].rid || p->rb >= a[i-1].re + opt->max_chain_gap)
+        mem_alnreg_t *p = pp[i];
+        if (p->rid != pp[i-1]->rid || p->rb >= pp[i-1]->re + opt->max_chain_gap)
             continue; // then no need to go into the loop below
 
-        for (j = i - 1; j >= 0 && p->rid == a[j].rid && p->rb < a[j].re + opt->max_chain_gap; --j) {
-            mem_alnreg_t *q = &a[j];
+        for (j = i - 1; j >= 0 && p->rid == pp[j]->rid && p->rb < pp[j]->re + opt->max_chain_gap; --j) {
+            mem_alnreg_t *q = pp[j];
             int64_t or_, oq, mr, mq;
             int score, w;
+            if (early && q->re <= p->rb) break;
             if (q->qe == q->qb) continue; // a[j] has been excluded
             or_ = q->re - p->rb; // overlap length on the reference
             oq = q->qb < p->qb? q->qe - p->qb : p->qe - q->qb; // overlap length on the query
@@ -336,22 +477,131 @@ int mem_sort_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns,
         }
     }
     for (i = 0, m = 0; i < n; ++i) // exclude identical hits
-        if (a[i].qe > a[i].qb) {
-            if (m != i) a[m++] = a[i];
-            else ++m;
-        }
+        if (pp[i]->qe > pp[i]->qb) pp[m++] = pp[i];
     n = m;
-    ks_introsort(mem_ars, n, a);
-    for (i = 1; i < n; ++i) { // mark identical hits
-        if (a[i].score == a[i-1].score && a[i].rb == a[i-1].rb && a[i].qb == a[i-1].qb)
-            a[i].qe = a[i].qb;
+#if P5_COUNTERS
+    if (bns == 0 && n >= 2) {
+        int srt = 1;
+        for (int k = 1; k < n; ++k) if (!alnreg_slt(*pp[k-1], *pp[k])) { srt = 0; break; }
+        P5C_ADD(P5C_SORT_ARS, 1); P5C_ADD(P5C_SORT_ARS_N, n); P5C_ADD(P5C_SORT_ARS_SORTED, srt);
     }
-    for (i = 1, m = 1; i < n; ++i) // exclude identical hits
-        if (a[i].qe > a[i].qb) {
-            if (m != i) a[m++] = a[i];
-            else ++m;
+#endif
+    mem_alnreg_t **fin = S.fin.data();
+    /* Fast path: y's surviving regions keep their (mem_ars-sorted, distinct-key)
+     * array order; a[newi], if kept and if its (score, rb, qb) key differs
+     * from all of theirs, is merged in. With distinct keys the sorted order is
+     * unique (== the introsort result) and nothing is marked identical. */
+    int fast2 = 0;
+    if (fast) {
+        mem_alnreg_t *b = &a[newi];
+        int bkeep = b->qe > b->qb, placed = !bkeep, tie = 0;
+        m = 0;
+        for (int k = 0; k < (int)S.cn + 1; ++k) {
+            if (k == newi) continue;
+            mem_alnreg_t *q = &a[k];
+            if (!(q->qe > q->qb)) continue;
+            if (!placed) {
+                if (alnreg_slt(*b, *q)) { fin[m++] = b; placed = 1; }
+                else if (!alnreg_slt(*q, *b)) { tie = 1; break; } // equal key
+            }
+            fin[m++] = q;
         }
+        if (!tie) {
+            if (!placed) fin[m++] = b;
+            fast2 = 1;
+        }
+    }
+    P5C_ADD(P5C_DEDUP_CACHED1, fast); P5C_ADD(P5C_DEDUP_CACHED2, fast2);
+    if (!fast2) {
+    // same permutation as ks_introsort(mem_ars) on the compacted array
+    ars_sc_key *k2 = S.k2.data();
+    for (i = 0; i < n; ++i)
+        k2[i].rb = pp[i]->rb, k2[i].score = pp[i]->score, k2[i].qb = pp[i]->qb, k2[i].idx = i;
+    ksx::introsort((size_t)n, k2, [](const ars_sc_key &x, const ars_sc_key &y) { return alnreg_slt(x, y); });
+#if P5_COUNTERS
+    if (bns == 0 && n >= 2) {
+        int tie = 0;
+        for (int k = 1; k < n; ++k) if (!alnreg_slt(k2[k-1], k2[k])) { tie = 1; break; }
+        P5C_ADD(P5C_SORT_ARS_TIES, tie);
+    }
+#endif
+    // mark identical hits (equal score, rb, qb as the previous one) and exclude them;
+    // the first element is always kept.
+    if (n > 0) fin[0] = pp[k2[0].idx];
+    for (i = 1, m = n > 0? 1 : 0; i < n; ++i) {
+        if (k2[i].score == k2[i-1].score && k2[i].rb == k2[i-1].rb && k2[i].qb == k2[i-1].qb)
+            continue;
+        fin[m++] = pp[k2[i].idx];
+    }
+    }
+    /* Fixed-point test for the output (see rescue_dedup()): no patching,
+     * max_chain_gap >= 0 (so q->re > p->rb implies p->rb < q->re + gap and the
+     * backward scan reaches every candidate; -G may be negative),
+     * 0 <= mask_level_redun < 1, every kept region has re > rb and qe > qb,
+     * nothing was marked identical (so pp[0..n) is the kept set in end order),
+     * and the rid layout is consistent: whenever a region r precedes p in end
+     * order with r->re > p->rb, r has p's rid. Then each pair that could be
+     * redundant was compared by the backward scan in this pass, so the kept
+     * regions are pairwise non-redundant and their keys distinct. */
+    if (fixed_point && bns == 0 && m == n && opt->max_chain_gap >= 0 &&
+        opt->mask_level_redun >= 0.0f && opt->mask_level_redun < 1.0f) {
+        int ok = 1, run = 0; // run: start of the maximal equal-rid run ending at i-1
+        for (i = 0; i < n && ok; ++i)
+            if (!(pp[i]->re > pp[i]->rb && pp[i]->qe > pp[i]->qb)) ok = 0;
+        for (i = 1; i < n && ok; ++i) {
+            if (pp[i-1]->rid != (i >= 2? pp[i-2]->rid : pp[i-1]->rid)) run = i - 1;
+            int lo2 = 0, hi2 = i; // first index s < i with pp[s]->re > pp[i]->rb
+            while (lo2 < hi2) { int mid = (lo2 + hi2) >> 1; if (pp[mid]->re > pp[i]->rb) hi2 = mid; else lo2 = mid + 1; }
+            if (lo2 < i && (pp[i-1]->rid != pp[i]->rid || run > lo2)) ok = 0;
+        }
+        *fixed_point = ok;
+    }
+    // rescue cache for the next insertion: end order of the final array
+    if (key) {
+        S.ckey = 0;
+        if (m == n) { // nothing marked identical: pp[0..n) are exactly the kept regions
+            int strict = 1;
+            for (i = 1; i < n && strict; ++i) if (!(pp[i-1]->re < pp[i]->re)) strict = 0;
+            if (strict) {
+                int *pos = S.posmap.data();
+                if ((int)S.cord.size() < n) S.cord.resize(n);
+                for (i = 0; i < m; ++i) pos[fin[i] - a] = i;
+                for (i = 0; i < n; ++i) S.cord[i] = pos[pp[i] - a];
+                S.ckey = key; S.cn = n;
+            }
+        }
+    }
+    // write the final order; slots that already hold their final region are kept
+    int lo = 0, hi = m - 1;
+    while (lo < m && fin[lo] == &a[lo]) ++lo;
+    while (hi > lo && fin[hi] == &a[hi]) --hi;
+    if (lo < m) {
+        mem_alnreg_t *tmp = S.tmp.data();
+        for (i = lo; i <= hi; ++i) tmp[i - lo] = *fin[i];
+        memcpy(a + lo, tmp, (size_t)(hi - lo + 1) * sizeof(mem_alnreg_t));
+    }
     return m;
+}
+
+int mem_sort_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns,
+                         const uint8_t *pac, uint8_t *query, int n,
+                         mem_alnreg_t *a)
+{
+    return sort_dedup_impl(opt, bns, pac, query, n, a, -1, 0, 0);
+}
+
+/* Rescue dedup (bns == 0) of the list identified by key. newi >= 0: a[newi]
+ * was inserted into a mem_sort_dedup_patch fixed point. Same result as
+ * mem_sort_dedup_patch(opt, 0, 0, 0, n, a). */
+int mem_sort_dedup_rescue(const mem_opt_t *opt, int n, mem_alnreg_t *a, int newi,
+                          const void *key, int *fixed_point)
+{
+    return sort_dedup_impl(opt, 0, 0, 0, n, a, newi, key, fixed_point);
+}
+
+void mem_sort_dedup_cache_reset()
+{
+    ars_tls().ckey = 0;
 }
 
 
@@ -1419,6 +1669,7 @@ static void worker_sam(void *data, int seqid, int batch_size, int tid)
         // uint64_t tim = __rdtsc();
         int32_t maxRefLen = 0, maxQerLen = 0;
         int32_t gcnt = 0;
+        P5C_TICK(p5t0);
         for (int i=start; i< end; i+=2)
         {
             mem_sam_pe_batch_pre(w->opt, w->fmi->idx->bns,
@@ -1435,12 +1686,16 @@ static void worker_sam(void *data, int seqid, int batch_size, int tid)
 
         // tprof[SAM1][tid] += __rdtsc() - tim;
         int64_t pcnt8 = sort_classify(&w->mmc, pcnt, tid);
+        P5C_TICK(p5t1);
 
         kswr_t *aln = (kswr_t *) _mm_malloc ((pcnt + SIMD_WIDTH8) * sizeof(kswr_t), 64);
         assert(aln != NULL);
 
         // processing
         mem_sam_pe_batch(w->opt, &w->mmc, pcnt, pcnt8, aln, maxRefLen, maxQerLen, tid);
+#if P5_COUNTERS
+        { uint64_t p5t2 = __rdtsc(); P5C_ADD(P5C_T_PRE, p5t1 - p5t0); P5C_ADD(P5C_T_KSW, p5t2 - p5t1); }
+#endif
 
         // post-processing
         // tim = __rdtsc();
@@ -1463,6 +1718,9 @@ static void worker_sam(void *data, int seqid, int batch_size, int tid)
             free(w->regs[i+1].a);
         }
         //tprof[SAM3][tid] += __rdtsc() - tim;
+#if P5_COUNTERS
+        { extern void p5_chunk_end(int64_t); p5_chunk_end(pcnt); }
+#endif
         _mm_free(aln);  // kswr_t
 #endif
     }
@@ -1565,6 +1823,27 @@ static void mem_mark_primary_se_core(const mem_opt_t *opt, int n, mem_alnreg_t *
     }
 }
 
+// Same permutation as ks_introsort(mem_ars_hash) (which == 0) or
+// ks_introsort(mem_ars_hash2) (which == 1), via proxy keys.
+static void mem_sort_ars_hash(int n, mem_alnreg_t *a, int which)
+{
+    if (n <= 1) return;
+    ars_scratch &S = ars_tls();
+    if ((int)S.kh.size() < n) S.kh.resize(n);
+    if ((int)S.tmp.size() < n) S.tmp.resize(n);
+    ars_hash_key *k = S.kh.data();
+    int i;
+    for (i = 0; i < n; ++i)
+        k[i].hash = a[i].hash, k[i].score = a[i].score, k[i].is_alt = a[i].is_alt, k[i].idx = i;
+    if (which == 0)
+        ksx::introsort((size_t)n, k, [](const ars_hash_key &x, const ars_hash_key &y) { return alnreg_hlt(x, y); });
+    else
+        ksx::introsort((size_t)n, k, [](const ars_hash_key &x, const ars_hash_key &y) { return alnreg_hlt2(x, y); });
+    mem_alnreg_t *tmp = S.tmp.data();
+    for (i = 0; i < n; ++i) tmp[i] = a[k[i].idx];
+    memcpy(a, tmp, (size_t)n * sizeof(mem_alnreg_t));
+}
+
 int mem_mark_primary_se(const mem_opt_t *opt, int n, mem_alnreg_t *a, int64_t id)
 {
     int i, n_pri;
@@ -1576,7 +1855,7 @@ int mem_mark_primary_se(const mem_opt_t *opt, int n, mem_alnreg_t *a, int64_t id
         a[i].sub = a[i].alt_sc = 0, a[i].secondary = a[i].secondary_all = -1, a[i].hash = hash_64(id+i);
         if (!a[i].is_alt) ++n_pri;
     }
-    ks_introsort(mem_ars_hash, n, a);
+    mem_sort_ars_hash(n, a, 0);
     mem_mark_primary_se_core(opt, n, a, &z);
     for (i = 0; i < n; ++i)
     {
@@ -1588,7 +1867,7 @@ int mem_mark_primary_se(const mem_opt_t *opt, int n, mem_alnreg_t *a, int64_t id
     if (n_pri >= 0 && n_pri < n)
     {
         kv_resize(int, z, n);
-        if (n_pri > 0) ks_introsort(mem_ars_hash2, n, a);
+        if (n_pri > 0) mem_sort_ars_hash(n, a, 1);
         for (i = 0; i < n; ++i) z.a[a[i].secondary_all] = i;
         for (i = 0; i < n; ++i)
         {
