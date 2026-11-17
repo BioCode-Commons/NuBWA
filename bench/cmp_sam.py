@@ -127,7 +127,7 @@ def sorted_copy(source, output, temp):
     # Two sorts are sequential; each uses <=512 MiB plus bounded process overhead.
     command = ['taskset', '-c', CPUS, 'sort', '-S', '512M', '--parallel=4',
                '-T', str(temp), '-t', '\t', '-k1,1', '-k2,2n', '-o', str(output)]
-    p = subprocess.Popen(command, stdin=subprocess.PIPE)
+    p = popen_capped(command, stdin=subprocess.PIPE)
     try:
         with source.open('rb', buffering=1024*1024) as f:
             for line in f:
@@ -154,12 +154,14 @@ def main():
     except OrderChanged:
         disk_check(a.stat().st_size + b.stat().st_size + GIB)
         (ROOT / 'tmp').mkdir(exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix='cmp-', dir=ROOT / 'tmp') as name:
-            temp = Path(name)
-            sa, sb = temp/'a.sam', temp/'b.sam'
-            sorted_copy(a, sa, temp)
-            sorted_copy(b, sb, temp)
-            result = compare(sa, sb, ordered=False)
+        with heavy_lock():
+            check_memory()
+            with tempfile.TemporaryDirectory(prefix='cmp-', dir=ROOT / 'tmp') as name:
+                temp = Path(name)
+                sa, sb = temp/'a.sam', temp/'b.sam'
+                sorted_copy(a, sa, temp)
+                sorted_copy(b, sb, temp)
+                result = compare(sa, sb, ordered=False)
         method = 'external sort by QNAME+numeric flag (512 MiB, 4 sort threads)'
     result['differing_tag_counts'] = dict(sorted(result.pop('tags').items()))
     result['identical'] = 'yes' if same_header and result['number_differing_records'] == 0 else 'no'

@@ -31,7 +31,7 @@ class CompareTests(unittest.TestCase):
     def compare(self,a,b,ha=HEADER,hb=HEADER):
         (self.path/'a.sam').write_text(ha+a)
         (self.path/'b.sam').write_text(hb+b)
-        p = subprocess.run([str(ROOT/'bench/cmp_sam.sh'),str(self.path/'a.sam'),str(self.path/'b.sam')],capture_output=True,text=True)
+        p = policy.run_capped([str(ROOT/'bench/cmp_sam.sh'),str(self.path/'a.sam'),str(self.path/'b.sam')],capture_output=True,text=True)
         self.assertIn(p.returncode,(0,1),p.stderr)
         result = json.loads(p.stdout)
         self.assertEqual(p.returncode,0 if result['identical']=='yes' else 1)
@@ -140,39 +140,64 @@ class PolicyTests(unittest.TestCase):
                 policy.scope_probe(Path(d)/'probe.log')
                 self.assertIn('prlimit', (Path(d)/'probe.log').read_text())
     def test_lock_survives_launcher_kill(self):
-        with tempfile.TemporaryDirectory(dir=ROOT/'tmp') as d:
-            path=Path(d)
-            (path/'tmp').mkdir()
-            marker=path/'started'
-            child_code = f"from pathlib import Path; import time; Path({str(marker)!r}).touch(); time.sleep(2)"
-            code = ("import sys; sys.path.insert(0, '/home/wxedward/bwa-opt/bench'); "
-                    "import policy; from pathlib import Path; "
-                    f"policy.ROOT=Path({d!r})\n"
-                    f"with policy.heavy_lock(): policy.run_capped([sys.executable, '-c', {child_code!r}], '158-161')")
-            launcher=subprocess.Popen([sys.executable,'-c',code])
-            try:
-                deadline=time.monotonic()+10
-                while not marker.exists() and time.monotonic()<deadline:
-                    time.sleep(.02)
-                self.assertTrue(marker.exists())
-                launcher.kill()
-                launcher.wait()
-                with (path/'tmp/heavy.lock').open('a') as lock:
-                    with self.assertRaises(BlockingIOError):
-                        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        for kind in ('direct', 'nested-sort', 'idxstats'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory(dir=ROOT/'tmp') as d:
+                path=Path(d)
+                for sub in ('tmp', 'logs', 'data', 'bin'):
+                    (path/sub).mkdir()
+                marker, middle = path/'started', path/'middle'
+                sleeper = ("from pathlib import Path; import time; "
+                           f"Path({str(marker)!r}).touch(); time.sleep(3)")
+                for tool in ('sort', 'samtools'):
+                    fake=path/'bin'/tool
+                    fake.write_text(f"#!{sys.executable}\n" + sleeper + "\n")
+                    fake.chmod(0o755)
+                (path/'input').write_text('q1\t0\n')
+                preamble = ("import sys, os; sys.path.insert(0, '/home/wxedward/bwa-opt/bench'); "
+                            "import policy; from pathlib import Path; "
+                            f"policy.ROOT=Path({d!r}); "
+                            f"os.environ['PATH']={str(path/'bin')!r}+os.pathsep+os.environ['PATH']; ")
+                if kind == 'direct':
+                    workload = f"[sys.executable, '-c', {sleeper!r}]"
+                elif kind == 'idxstats':
+                    # Exercise the exact read-preparation call without scanning a BAM.
+                    workload = None
+                else:
+                    nested = (preamble + "import cmp_sam; "
+                              f"Path({str(middle)!r}).write_text(str(os.getpid()))\n"
+                              "with policy.heavy_lock(): "
+                              f"cmp_sam.sorted_copy(Path({str(path/'input')!r}), Path({str(path/'output')!r}), Path({d!r}))")
+                    workload = f"[sys.executable, '-c', {nested!r}]"
+                if workload is None:
+                    code = (preamble + "import prepare_reads; prepare_reads.ROOT=policy.ROOT\n"
+                            f"with policy.heavy_lock(): prepare_reads.write_idxstats(Path({str(path/'data')!r}))")
+                else:
+                    code = preamble + f"\nwith policy.heavy_lock(): policy.run_capped({workload}, '158-161')"
+                launcher=subprocess.Popen([sys.executable,'-c',code])
+                try:
                     deadline=time.monotonic()+10
-                    while True:
-                        try:
+                    while not marker.exists() and time.monotonic()<deadline:
+                        time.sleep(.02)
+                    self.assertTrue(marker.exists())
+                    launcher.kill(); launcher.wait()
+                    if kind == 'nested-sort':
+                        # Leave only sort alive: both Python ancestors are gone.
+                        os.kill(int(middle.read_text()), 9)
+                    with (path/'tmp/heavy.lock').open('a') as lock:
+                        with self.assertRaises(BlockingIOError):
                             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-                            break
-                        except BlockingIOError:
-                            if time.monotonic()>deadline:
-                                self.fail('Orphan workload did not release lock on exit')
-                            time.sleep(.05)
-            finally:
-                if launcher.poll() is None:
-                    launcher.kill()
-                    launcher.wait()
+                        deadline=time.monotonic()+10
+                        while True:
+                            try:
+                                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                                break
+                            except BlockingIOError:
+                                if time.monotonic()>deadline:
+                                    self.fail('Orphan workload did not release lock on exit')
+                                time.sleep(.05)
+                finally:
+                    if launcher.poll() is None:
+                        launcher.kill(); launcher.wait()
 
     def test_scope_command(self):
         with patch.dict(os.environ,{'MEMCAP':'40G','BWAOPT_CAP':'rlimit'}):

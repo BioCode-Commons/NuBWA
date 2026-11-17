@@ -92,6 +92,10 @@ def subsets_and_manifest(info):
               'Source index warning: samtools reported the existing BAI older than the BAM. The index was read as supplied; no source/index files were changed.', '']
     (ROOT/'data/README.md').write_text('\n'.join(lines))
 
+def write_idxstats(data):
+    with (data/'source.idxstats.tsv').open('w') as f, (ROOT/'logs/idxstats.stderr.log').open('w') as err:
+        run_capped(['nice','-n','19','ionice','-c3','samtools','idxstats',str(BAM)], stdout=f, stderr=err, check=True)
+
 def main():
     data = ROOT/'data'
     if (data/'manifest.json').exists() or any(data.glob('*_R*.fq.gz')):
@@ -100,8 +104,8 @@ def main():
         scope_probe(ROOT/'logs/reads-scope-preflight.log')
         disk_check(16*GIB)
         if not (data/'source.idxstats.tsv').exists():
-            with (data/'source.idxstats.tsv').open('w') as f, (ROOT/'logs/idxstats.stderr.log').open('w') as err:
-                subprocess.run(['nice','-n','19','ionice','-c3','samtools','idxstats',str(BAM)], stdout=f, stderr=err, check=True)
+            check_memory()
+            write_idxstats(data)
         info = sampling_info()
         (data/'sampling.json').write_text(json.dumps(info, indent=2)+'\n')
         commands = [

@@ -75,11 +75,34 @@ def disk_check(reserve=0):
 
 _HEAVY_FD = None
 
+def inherited_heavy_fd():
+    value = os.environ.get('BWAOPT_HEAVY_FD')
+    if value is None:
+        return None
+    try:
+        fd = int(value)
+        st = os.fstat(fd)
+        lock = (ROOT/'tmp/heavy.lock').stat()
+        if (st.st_dev, st.st_ino) == (lock.st_dev, lock.st_ino):
+            return fd
+    except (ValueError, OSError):
+        pass
+    return None
+
+
 @contextlib.contextmanager
 def heavy_lock():
     global _HEAVY_FD
     if _HEAVY_FD is not None:
         raise RuntimeError("Nested heavy_lock is not supported")
+    inherited = inherited_heavy_fd()
+    if inherited is not None:
+        _HEAVY_FD = inherited
+        try:
+            yield
+        finally:
+            _HEAVY_FD = None
+        return
     (ROOT / 'tmp').mkdir(exist_ok=True)
     with (ROOT / 'tmp/heavy.lock').open('a') as f:
         fcntl.flock(f, fcntl.LOCK_EX)
@@ -129,11 +152,23 @@ def scope_probe(log):
         raise RuntimeError(f'Required resource cap failed verification; see {log}')
 
 
-def run_capped(command, cpus=CPUS, **kwargs):
-    """Keep the locked open-file description alive through exec and orphaning."""
+def _locked_kwargs(kwargs):
     if _HEAVY_FD is None:
         raise RuntimeError('Capped workloads require heavy_lock')
-    return subprocess.run(scope_command(command, cpus), pass_fds=(_HEAVY_FD,), **kwargs)
+    env = dict(kwargs.pop('env', os.environ))
+    env['BWAOPT_HEAVY_FD'] = str(_HEAVY_FD)
+    passed = tuple(kwargs.pop('pass_fds', ()))
+    return dict(kwargs, env=env, pass_fds=tuple(set(passed + (_HEAVY_FD,))))
+
+
+def run_capped(command, cpus=CPUS, **kwargs):
+    """Keep the lock through exec, orphaning, and nested capped workloads."""
+    return subprocess.run(scope_command(command, cpus), **_locked_kwargs(kwargs))
+
+
+def popen_capped(command, cpus=CPUS, **kwargs):
+    """Popen counterpart for streaming input to a locked heavy child."""
+    return subprocess.Popen(scope_command(command, cpus), **_locked_kwargs(kwargs))
 
 
 def strict_gate(a, b, log):
