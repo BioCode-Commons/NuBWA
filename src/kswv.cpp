@@ -58,6 +58,12 @@ extern uint64_t prof[10][112];
 #define AMBQ 8
 
 
+// kswv512_u8 fast DP: rows per pass, and mask slots (64 lanes + one pass)
+#ifndef KSWV8_NR
+#define KSWV8_NR 4
+#endif
+#define KSWV8_NSLOT (64 + KSWV8_NR)
+
 // -----------------------------------------------------------------------------------
 #if __AVX512BW__
 
@@ -147,6 +153,86 @@ extern uint64_t prof[10][112];
         for (; j<ncol; j++) KSWV8_CELL(SAME_GAP, 2)                         \
     }
 
+/* Fast kswv512_u8 DP (see kswv512_u8): KSWV8_NR rows per pass over the
+ * columns, values in the signed "G" domain G = H - 128 (int8).
+ *
+ * Stock computes, per lane and cell (all uint8, saturating; sft = shift):
+ *   m = subs(adds(Hdiag, score + sft), sft) = clamp(Hdiag + score, 0, 255 - sft)
+ *   H = max(m, E, F)
+ *   E' = max(subs(H, o_ins + e_ins), subs(E, e_ins))      (F' likewise, del)
+ * with m = 0 where the reference or query byte has its msb set, and score 0
+ * (adds/subs of sft cancel) in DUMMY5 query columns. In the G domain one
+ * signed saturating add gives clamp(Hdiag + score, 0, 255): the lower clamp
+ * (H = 0, G = -128) is the same, and the gap terms are the same (subs_epi8
+ * floors at G = -128, i.e. H = 0, for penalties in [0, 127]). Only the upper
+ * clamp differs (255 instead of 255 - sft). Every computed H is >= every X
+ * in its cell, so if no processed row has a lane maximum >= 255 - sft, no
+ * X exceeded 255 - sft and every value equals stock's; otherwise the block is
+ * recomputed with the exact uint8 kernel (KSWV8_CELL). Masked lanes get
+ * G = -128 (H = 0) via the merge-masked add; dummy lanes get score 0 via the
+ * zero-masked shuffle. The per-cell "row maximum strictly increased" mask
+ * (stock's condition for moving iqe to this column) is stored in the row's
+ * mask slot; qe is recovered from it (KSWV8_QE_SLOT).
+ *
+ * Rows a, b, c, d = i .. i+3 are computed in one pass over the columns: row
+ * k+1 takes H(i+k, j-1), H(i+k, j) and F(i+k, j) of row k from registers, so
+ * H0/F are loaded and stored once per pass. The per-lane operations and their
+ * order are those of the row-by-row loop. */
+/* KSWV8_NR, KSWV8_NSLOT: see the top of this file */
+#define KSWV8G_SUB(s1, h00, nzrow, MODE, SAME_GAP, e11, fin, imax, qmask, hout, fout) \
+        {                                                                   \
+            __m512i xor11 = _mm512_xor_si512(s1, s2);                       \
+            __m512i m11;                                                    \
+            if (MODE == 2) {                                                \
+                __m512i sc = _mm512_maskz_shuffle_epi8(ndm, perm512, xor11); \
+                m11 = _mm512_mask_adds_epi8(neg128, (nzrow) & nhi, h00, sc); \
+            } else {                                                        \
+                __m512i sc = _mm512_shuffle_epi8(perm512, xor11);           \
+                if (MODE == 1) m11 = _mm512_mask_adds_epi8(neg128, nzrow, h00, sc); \
+                else m11 = _mm512_adds_epi8(h00, sc);                       \
+            }                                                               \
+            hout = _mm512_max_epi8(m11, e11);                               \
+            hout = _mm512_max_epi8(hout, fin);                              \
+            __mmask64 cmp0 = _mm512_cmpgt_epi8_mask(hout, imax);            \
+            imax = _mm512_max_epi8(imax, hout);                             \
+            _store_mask64((__mmask64 *)(qmask) + j, cmp0);                  \
+            __m512i gapE512 = _mm512_subs_epi8(hout, oe_ins512);            \
+            e11 = _mm512_subs_epi8(e11, e_ins512);                          \
+            e11 = _mm512_max_epi8(gapE512, e11);                            \
+            __m512i gapD512 = SAME_GAP? gapE512 : _mm512_subs_epi8(hout, oe_del512); \
+            fout = _mm512_subs_epi8(fin, e_del512);                         \
+            fout = _mm512_max_epi8(gapD512, fout);                          \
+        }
+
+#define KSWV8G_CELL(SAME_GAP, MODE)                                         \
+        {                                                                   \
+            __m512i hnext = _mm512_load_si512((__m512i *)(H0 + (j + 1) * SIMD_WIDTH8)); \
+            __m512i s2  = _mm512_load_si512((__m512i *)(seq2SoA + (j) * SIMD_WIDTH8)); \
+            __m512i f11 = _mm512_load_si512((__m512i *)(F + (j+1) * SIMD_WIDTH8)); \
+            __mmask64 ndm = 0, nhi = 0;                                     \
+            if (MODE == 2) { ndm = colNdm[j]; nhi = colNhi[j]; }            \
+            __m512i ha, fa, hb, fb, hc, fc, hd, fd;                         \
+            KSWV8G_SUB(s1a, h00a, rowNhiA, MODE, SAME_GAP, ea, f11, imaxa, qma, ha, fa) \
+            KSWV8G_SUB(s1b, h00b, rowNhiB, MODE, SAME_GAP, eb, fa, imaxb, qmb, hb, fb) \
+            if (KSWV8_NR >= 3) KSWV8G_SUB(s1c, h00c, rowNhiC, MODE, SAME_GAP, ec, fb, imaxc, qmc, hc, fc) \
+            else { hc = hb; fc = fb; }                                      \
+            if (KSWV8_NR >= 4) KSWV8G_SUB(s1d, h00d, rowNhiD, MODE, SAME_GAP, ed, fc, imaxd, qmd, hd, fd) \
+            else { hd = hc; fd = fc; }                                      \
+            _mm512_store_si512((__m512i *)(H0 + (j + 1) * SIMD_WIDTH8), hd); \
+            _mm512_store_si512((__m512i *)(F + (j + 1)* SIMD_WIDTH8), fd);  \
+            h00a = hnext; h00b = ha; h00c = hb; h00d = hc;                  \
+        }
+
+#define KSWV8G_PASS(SAME_GAP, FULL_ROWS)                                    \
+    {                                                                       \
+        if (FULL_ROWS) {                                                    \
+            for (j=0; j<jfast; j++) KSWV8G_CELL(SAME_GAP, 0)                \
+        } else {                                                            \
+            for (j=0; j<jfast; j++) KSWV8G_CELL(SAME_GAP, 1)                \
+        }                                                                   \
+        for (; j<ncol; j++) KSWV8G_CELL(SAME_GAP, 2)                        \
+    }
+
 #define MAIN_SAM_CODE16_OPT(s1, s2, h00, h11, e11, f11, f21, max512)    \
     {                                                                   \
         __m512i sbt11, xor11, or11;                                     \
@@ -193,6 +279,12 @@ kswv::kswv(const int o_del, const int e_del, const int o_ins,
     this->g_qmax = max_(w_match, w_mismatch);
     this->g_qmax = max_(this->g_qmax, w_ambig);
 
+    // The fast 8-bit DP needs gap penalties that are valid int8 saturating
+    // subtrahends (stock uses them as uint8); otherwise use the exact DP only.
+    this->fast8 = o_ins + e_ins >= 0 && o_ins + e_ins <= 127 && e_ins >= 0 && e_ins <= 127 &&
+                  o_del + e_del >= 0 && o_del + e_del <= 127 && e_del >= 0 && e_del <= 127;
+    this->exactReruns8 = 0;
+
     this->maxRefLen = maxRefLen + 16;
     this->maxQerLen = maxQerLen + 16;
     
@@ -220,7 +312,8 @@ kswv::kswv(const int o_del, const int e_del, const int o_ins,
     soa1 = (uint8_t *)_mm_malloc((size_t)this->maxRefLen * 64 * numThreads, 64);
     soa2 = (uint8_t *)_mm_malloc((size_t)this->maxQerLen * 64 * numThreads, 64);
     colMask8 = (uint64_t *)_mm_malloc((size_t)this->maxQerLen * 2 * sizeof(uint64_t), 64);
-    assert(soa1 != NULL && soa2 != NULL && colMask8 != NULL);
+    qslot8 = (uint64_t *)_mm_malloc((size_t)this->maxQerLen * KSWV8_NSLOT * sizeof(uint64_t), 64);
+    assert(soa1 != NULL && soa2 != NULL && colMask8 != NULL && qslot8 != NULL);
 
     F8 = (uint8_t*) F16;
     H8_0 = (uint8_t*) H16_0;
@@ -233,7 +326,7 @@ kswv::kswv(const int o_del, const int e_del, const int o_ins,
 kswv::~kswv() {
     _mm_free(F16); _mm_free(H16_0); _mm_free(H16_max); _mm_free(H16_1);
     _mm_free(rowMax16Base);
-    _mm_free(soa1); _mm_free(soa2); _mm_free(colMask8);
+    _mm_free(soa1); _mm_free(soa2); _mm_free(colMask8); _mm_free(qslot8);
 }
 
 
@@ -354,7 +447,9 @@ void kswv::kswvBatchWrapper8(SeqPair *pairArray,
                     len1v[j] = sp.len1;
                     if(maxLen1 < sp.len1) maxLen1 = sp.len1;
                 }
-                for(k = 0; k <= maxLen1; k++)
+                // rows past maxLen1 (up to KSWV8_NR - 1 of them) are read by
+                // the last multi-row pass of the fast DP and must be defined
+                for(k = 0; k <= maxLen1 + KSWV8_NR - 1; k++)
                 {
                     uint8_t *row = mySeq1SoA + k * SIMD_WIDTH8;
                     for(j = 0; j < SIMD_WIDTH8; j++)
@@ -383,7 +478,7 @@ void kswv::kswvBatchWrapper8(SeqPair *pairArray,
             for(j = 0; j < SIMD_WIDTH8; j++)
             {
                 SeqPair sp = pairArray[i + j];
-                for(k = sp.len1; k <= maxLen1; k++) //removed "="
+                for(k = sp.len1; k <= maxLen1 + KSWV8_NR - 1; k++) //removed "=" (+ fast-DP spare rows)
                 {
                     mySeq1SoA[k * SIMD_WIDTH8 + j] = 0xFF;
                 }
@@ -566,6 +661,7 @@ int kswv::kswv512_u8(uint8_t seq1SoA[],
     uint8_t *rowMax = rowMax8 + tid * SIMD_WIDTH8 * this->maxRefLen;
     
     
+    if (!this->fast8)   // the fast DP initializes H0/F itself (G domain)
     for (int i=0; i <=ncol; i++)
     {
         _mm512_store_si512((__m512*) (H0 + i * SIMD_WIDTH8), zero512);
@@ -581,29 +677,196 @@ int kswv::kswv512_u8(uint8_t seq1SoA[],
     _mm512_store_si512((__m512i *)(H0), zero512);
     _mm512_store_si512((__m512i *)(H1), zero512);
 
+    // Lanes whose reference byte has its msb set in every row (padding lanes,
+    // empty windows): every cell of such a lane gets m = 0 from the row mask,
+    // whatever its query byte is, so their column-mask bits are don't-cares.
+    // Setting them keeps the mask-free column range [0, jfast) of padded
+    // blocks as long as in full blocks.
+    uint64_t liveLanes = 0;
+    for (int r = 0; r < nrow; r++)
+        liveLanes |= ~(uint64_t)_mm512_movepi8_mask(_mm512_load_si512((__m512i *)(seq1SoA + r * SIMD_WIDTH8)));
+    const uint64_t dead = ~liveLanes;
     // column-invariant masks: ~(s2 == DUMMY5) and ~msb(s2)
     uint64_t *colNdm = colMask8;
     uint64_t *colNhi = colMask8 + this->maxQerLen;
     for (int j = 0; j < ncol; j++) {
         __m512i s2 = _mm512_load_si512((__m512i *)(seq2SoA + j * SIMD_WIDTH8));
-        colNdm[j] = ~(uint64_t)_mm512_cmpeq_epu8_mask(s2, five512);
-        colNhi[j] = ~(uint64_t)_mm512_movepi8_mask(s2);
+        colNdm[j] = ~(uint64_t)_mm512_cmpeq_epu8_mask(s2, five512) | dead;
+        colNhi[j] = ~(uint64_t)_mm512_movepi8_mask(s2) | dead;
     }
     int jfast = 0;
     while (jfast < ncol && colNdm[jfast] == ~(uint64_t)0 && colNhi[jfast] == ~(uint64_t)0) ++jfast;
 
     const bool sameGap = (this->o_del + this->e_del == this->o_ins + this->e_ins);
     int i, limit = nrow;
-    for (i=0; i < nrow; i++)
+    /* Per-row bookkeeping after the DP of row i (Blocks I and II of stock),
+     * applied to rows in order; IMAX is the row maximum (uint8 H domain).
+     * Breaks out of the row loop exactly where stock breaks (limit = i++). */
+#define KSWV8_ROW_END(IMAX, IQE, DONE, QEUPD)                               \
+    {                                                                       \
+        __m512i i512 = _mm512_set1_epi16(i);                                \
+        if (i > 0)                                                          \
+        {                                                                   \
+            __mmask64 msk64 = _mm512_cmpgt_epu8_mask(IMAX, pimax512);       \
+            msk64 |= mask512;                                               \
+            pimax512 = _mm512_mask_blend_epi8(msk64, pimax512, zero512);    \
+            pimax512 = _mm512_mask_blend_epi8(minsc_msk, zero512, pimax512); \
+            pimax512 = _mm512_mask_blend_epi8(exit0, zero512, pimax512);    \
+            _mm512_store_si512((__m512i *) (rowMax + (i-1)*SIMD_WIDTH8), pimax512); \
+            mask512 = ~msk64;                                               \
+        }                                                                   \
+        pimax512 = IMAX;                                                    \
+        minsc_msk = _mm512_cmpge_epu8_mask(IMAX, minsc512);                 \
+        minsc_msk &= minsc_msk_a;                                           \
+        __mmask64 cmp0 = _mm512_cmpgt_epu8_mask(IMAX, gmax512);             \
+        cmp0 &= exit0;                                                      \
+        gmax512 = _mm512_mask_blend_epi8(cmp0, gmax512, IMAX);              \
+        te512 = _mm512_mask_blend_epi16((__mmask32)cmp0, te512,  i512);     \
+        te512_ = _mm512_mask_blend_epi16((__mmask32) (cmp0 >> SIMD_WIDTH16), te512_,  i512); \
+        QEUPD(cmp0, IQE)                                                    \
+        cmp0 = _mm512_cmpge_epu8_mask(gmax512, endsc512);                   \
+        cmp0 &= endsc_msk_a;                                                \
+        __m512i left512 = _mm512_adds_epu8(gmax512, sft512);                \
+        __mmask64 cmp2 = _mm512_cmpge_epu8_mask(left512, cmax512);          \
+        exit0 = (~(cmp0 | cmp2)) & exit0;                                   \
+        if (exit0 == 0)                                                     \
+        {                                                                   \
+            limit = i++;                                                    \
+            goto DONE;                                                      \
+        }                                                                   \
+        i++;                                                                \
+    }
+
+#define KSWV8_QE_BLEND(C, IQE) qe512 = _mm512_mask_blend_epi8(C, qe512,  IQE);
+    /* Fast DP: qe of a lane is the row's iqe at the lane's last gmax update,
+     * where iqe = the last column at which the running row maximum strictly
+     * increased (stock: a blend of the column counter per cell). The fast DP
+     * stores the per-cell "strict increase" masks of each row in a slot
+     * (one uint64_t per column) instead, and laneSlot[l] remembers the slot
+     * of the row that last updated gmax of lane l; slots no lane refers to are
+     * recycled. After the DP, qe[l] = the last column whose mask has bit l,
+     * as uint8 (stock's column counter is uint8 as well). */
+#define KSWV8_QE_SLOT(C, S)                                                 \
+    {                                                                       \
+        uint64_t u_ = (C);                                                  \
+        if (u_) {                                                           \
+            sref[S] += __builtin_popcountll(u_);                            \
+            do {                                                            \
+                int l_ = __builtin_ctzll(u_); u_ &= u_ - 1;                 \
+                int o_ = laneSlot[l_];                                      \
+                if (o_ >= 0 && --sref[o_] == 0) sfree[nfree++] = o_;        \
+                laneSlot[l_] = S;                                           \
+            } while (u_);                                                   \
+        }                                                                   \
+        if (sref[S] == 0) sfree[nfree++] = S;                               \
+    }
+
+    i = 0;
+    if (this->fast8)
+    {
+        int8_t laneSlot[SIMD_WIDTH8];
+        int16_t sref[KSWV8_NSLOT];
+        int sfree[KSWV8_NSLOT], nfree = KSWV8_NSLOT;
+        for (int l = 0; l < SIMD_WIDTH8; l++) laneSlot[l] = -1;
+        for (int k = 0; k < KSWV8_NSLOT; k++) { sref[k] = 0; sfree[k] = KSWV8_NSLOT - 1 - k; }
+        /* Fast DP (KSWV8G_*): G = H - 128. Rows past nrow in the last pass
+         * are computed but never processed (the wrapper fills KSWV8_NR - 1
+         * spare rows of seq1SoA with 0xFF, so they read defined bytes). */
+        const __m512i perm512 = _mm512_sub_epi8(permSft512, sft512);  // raw scores (int8)
+        const __m512i neg128 = _mm512_set1_epi8(-128);
+        __m512i allmax = zero512;
+        for (int c = 0; c <= ncol; c++)
+        {
+            _mm512_store_si512((__m512i *) (H0 + c * SIMD_WIDTH8), neg128);
+            _mm512_store_si512((__m512i *) (F + c * SIMD_WIDTH8), neg128);
+        }
+        while (i < nrow)
+        {
+            __m512i s1a = _mm512_load_si512((__m512i *)(seq1SoA + (i + 0) * SIMD_WIDTH8));
+            __m512i s1b = _mm512_load_si512((__m512i *)(seq1SoA + (i + 1) * SIMD_WIDTH8));
+            __m512i s1c = KSWV8_NR >= 3? _mm512_load_si512((__m512i *)(seq1SoA + (i + 2) * SIMD_WIDTH8)) : s1b;
+            __m512i s1d = KSWV8_NR >= 4? _mm512_load_si512((__m512i *)(seq1SoA + (i + 3) * SIMD_WIDTH8)) : s1c;
+            __mmask64 rowNhiA = ~_mm512_movepi8_mask(s1a);
+            __mmask64 rowNhiB = ~_mm512_movepi8_mask(s1b);
+            __mmask64 rowNhiC = ~_mm512_movepi8_mask(s1c);
+            __mmask64 rowNhiD = ~_mm512_movepi8_mask(s1d);
+            __m512i ea = neg128, eb = neg128, ec = neg128, ed = neg128;
+            __m512i imaxa = neg128, imaxb = neg128, imaxc = neg128, imaxd = neg128;
+            // mask slots of rows a..d (at most 64 slots are referenced by lanes)
+            const int slotA = sfree[--nfree], slotB = sfree[--nfree];
+            const int slotC = KSWV8_NR >= 3? sfree[--nfree] : slotB;
+            const int slotD = KSWV8_NR >= 4? sfree[--nfree] : slotC;
+            uint64_t *qma = qslot8 + (size_t)slotA * this->maxQerLen;
+            uint64_t *qmb = qslot8 + (size_t)slotB * this->maxQerLen;
+            uint64_t *qmc = qslot8 + (size_t)slotC * this->maxQerLen;
+            uint64_t *qmd = qslot8 + (size_t)slotD * this->maxQerLen;
+            __m512i h00a = neg128, h00b = neg128, h00c = neg128, h00d = neg128; // H(., -1) = 0
+            int j;
+            if ((rowNhiA & rowNhiB & rowNhiC & rowNhiD) == ~(__mmask64)0) {
+                if (sameGap) KSWV8G_PASS(1, 1) else KSWV8G_PASS(0, 1)
+            } else {
+                if (sameGap) KSWV8G_PASS(1, 0) else KSWV8G_PASS(0, 0)
+            }
+            __m512i rm;
+            rm = _mm512_xor_si512(imaxa, neg128); allmax = _mm512_max_epu8(allmax, rm);
+            KSWV8_ROW_END(rm, slotA, fast_done, KSWV8_QE_SLOT)
+            if (i >= nrow) break;
+            rm = _mm512_xor_si512(imaxb, neg128); allmax = _mm512_max_epu8(allmax, rm);
+            KSWV8_ROW_END(rm, slotB, fast_done, KSWV8_QE_SLOT)
+            if (KSWV8_NR >= 3) {
+                if (i >= nrow) break;
+                rm = _mm512_xor_si512(imaxc, neg128); allmax = _mm512_max_epu8(allmax, rm);
+                KSWV8_ROW_END(rm, slotC, fast_done, KSWV8_QE_SLOT)
+            }
+            if (KSWV8_NR >= 4) {
+                if (i >= nrow) break;
+                rm = _mm512_xor_si512(imaxd, neg128); allmax = _mm512_max_epu8(allmax, rm);
+                KSWV8_ROW_END(rm, slotD, fast_done, KSWV8_QE_SLOT)
+            }
+        }
+    fast_done:
+        // a processed row reached 255 - sft somewhere: stock's uint8 clamp
+        // may have applied, recompute the block exactly below
+        if (_mm512_cmpge_epu8_mask(allmax, _mm512_set1_epi8((char)(255 - shift))) == 0)
+        {
+            uint8_t qeL[SIMD_WIDTH8] __attribute((aligned(64)));
+            for (int l = 0; l < SIMD_WIDTH8; l++)
+            {
+                qeL[l] = 0;   // stock's qe512 starts at 0
+                if (laneSlot[l] < 0) continue;
+                const uint64_t *mk = qslot8 + (size_t)laneSlot[l] * this->maxQerLen;
+                int c = ncol - 1;
+                while (c >= 0 && !((mk[c] >> l) & 1)) c--;
+                qeL[l] = (uint8_t) c;
+            }
+            qe512 = _mm512_load_si512((__m512i *) qeL);
+            goto dp_done;
+        }
+        this->exactReruns8++;
+        // reset everything the fast DP touched
+        i = 0; limit = nrow;
+        gmax512 = zero512;
+        te512 = _mm512_set1_epi16(-1);
+        te512_ = _mm512_set1_epi16(-1);
+        qe512 = zero512;
+        pimax512 = zero512;
+        mask512 = 0; minsc_msk = 0;
+        exit0 = 0xFFFFFFFFFFFFFFFF;
+        for (int c = 0; c <= ncol; c++)
+        {
+            _mm512_store_si512((__m512*) (H0 + c * SIMD_WIDTH8), zero512);
+            _mm512_store_si512((__m512*) (F + c * SIMD_WIDTH8), zero512);
+        }
+    }
+    /* Exact uint8 DP, one row per pass (used when the fast DP may differ). */
+    for (; i < nrow; )
     {
         __m512i e11 = zero512;
-        __m512i h00, h11, h10, s1;
-        __m512i i512 = _mm512_set1_epi16(i);
+        __m512i s1;
         int j ;
         
         s1 = _mm512_load_si512((__m512i *)(seq1SoA + (i + 0) * SIMD_WIDTH8));
         __mmask64 rowNhi = ~_mm512_movepi8_mask(s1);
-        h10 = zero512;
         imax512 = zero512;
         __m512i iqe512 = _mm512_set1_epi8(-1);
 
@@ -613,46 +876,12 @@ int kswv::kswv512_u8(uint8_t seq1SoA[],
         } else {
             if (sameGap) KSWV8_ROW_LOOP(1, 0) else KSWV8_ROW_LOOP(0, 0)
         }
-
-        // Block I
-        if (i > 0)
-        {
-            __mmask64 msk64 = _mm512_cmpgt_epu8_mask(imax512, pimax512);
-            msk64 |= mask512;
-            pimax512 = _mm512_mask_blend_epi8(msk64, pimax512, zero512);
-            pimax512 = _mm512_mask_blend_epi8(minsc_msk, zero512, pimax512);
-            pimax512 = _mm512_mask_blend_epi8(exit0, zero512, pimax512);
-            
-            _mm512_store_si512((__m512i *) (rowMax + (i-1)*SIMD_WIDTH8), pimax512);
-            mask512 = ~msk64;
-        }
-        pimax512 = imax512;
-        minsc_msk = _mm512_cmpge_epu8_mask(imax512, minsc512);
-        minsc_msk &= minsc_msk_a;
-
-        // Block II: gmax, te
-        __mmask64 cmp0 = _mm512_cmpgt_epu8_mask(imax512, gmax512);
-        cmp0 &= exit0;
-        gmax512 = _mm512_mask_blend_epi8(cmp0, gmax512, imax512);
-        te512 = _mm512_mask_blend_epi16((__mmask32)cmp0, te512,  i512);
-        te512_ = _mm512_mask_blend_epi16((__mmask32) (cmp0 >> SIMD_WIDTH16), te512_,  i512);
-        qe512 = _mm512_mask_blend_epi8(cmp0, qe512,  iqe512);
-        
-        cmp0 = _mm512_cmpge_epu8_mask(gmax512, endsc512);
-        cmp0 &= endsc_msk_a;
-        
-        __m512i left512 = _mm512_adds_epu8(gmax512, sft512);
-        __mmask64 cmp2 = _mm512_cmpge_epu8_mask(left512, cmax512);
-
-        exit0 = (~(cmp0 | cmp2)) & exit0;
-        if (exit0 == 0)
-        {
-            limit = i++;
-            break;
-        }       
-
-        i512 = _mm512_add_epi16(i512, one512);
-    } // for nrow
+        KSWV8_ROW_END(imax512, iqe512, dp_done, KSWV8_QE_BLEND)
+    }
+dp_done:
+#undef KSWV8_ROW_END
+#undef KSWV8_QE_BLEND
+#undef KSWV8_QE_SLOT
 
     pimax512 = _mm512_mask_blend_epi8(mask512, pimax512, zero512);
     pimax512 = _mm512_mask_blend_epi8(minsc_msk, zero512, pimax512);

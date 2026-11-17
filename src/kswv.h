@@ -161,6 +161,9 @@ public:
 	bool fits(int32_t refLen, int32_t qerLen) const {
 		return refLen + 16 <= maxRefLen && qerLen + 16 <= maxQerLen;
 	}
+	// 8-bit blocks recomputed by the exact DP after the fast DP (tests/stats)
+	uint64_t exactReruns8;
+	bool fast8;            // fast 8-bit DP usable with these penalties
 	
 private:
 #if __AVX512BW__
@@ -232,6 +235,7 @@ private:
 	int32_t maxRefLen, maxQerLen;
 	uint8_t *soa1, *soa2;  // SoA staging buffers reused by every batch
 	uint64_t *colMask8;    // per-column masks for kswv512_u8
+	uint64_t *qslot8;      // kswv512_u8 fast DP: per-row column masks (qe)
 	int soaThreads;
 	
 	int g_qmax;
