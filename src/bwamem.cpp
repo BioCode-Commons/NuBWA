@@ -2487,6 +2487,52 @@ inline void sortPairsLen(SeqPair *pairArray, int32_t count, SeqPair *tempArray, 
     }
 }
 
+/* ---- BSW task dump (opt-in, test only) ----
+ * BWAOPT_BSW_DUMP=<path>: append every banded-SW batch (one getScores8/16 or
+ * scalar wrapper call) with its inputs and outputs; read by test/bsw_test.
+ * File header: "BSWD" u32 version, i32 o_del e_del o_ins e_ins zdrop
+ *              pen_clip5 pen_clip3 a b w.
+ * Batch:       "BSWB" i32 side(0 left, 1 right) bits(8, 16, 0 = scalar) w n,
+ *              n x {i32 len1 len2 h0 score tle gtle qle gscore max_off},
+ *              then for each pair len1 reference bytes, len2 query bytes. */
+static pthread_mutex_t bsw_dump_lock = PTHREAD_MUTEX_INITIALIZER;
+static FILE *bsw_dump_fp(const mem_opt_t *opt)
+{
+    static FILE *fp = [opt]() -> FILE * {
+        const char *e = getenv("BWAOPT_BSW_DUMP");
+        if (e == NULL || *e == 0) return (FILE *)NULL;
+        FILE *f = fopen(e, "wb");
+        if (f == NULL) { fprintf(stderr, "Cannot open BWAOPT_BSW_DUMP file %s\n", e); exit(EXIT_FAILURE); }
+        int32_t hdr[11] = {1, opt->o_del, opt->e_del, opt->o_ins, opt->e_ins, opt->zdrop,
+                           opt->pen_clip5, opt->pen_clip3, opt->a, opt->b, opt->w};
+        fwrite("BSWD", 1, 4, f);
+        fwrite(hdr, sizeof(int32_t), 11, f);
+        return f;
+    }();
+    return fp;
+}
+
+static void bsw_dump(const mem_opt_t *opt, int side, int bits, int w,
+                     const SeqPair *p, int n, const uint8_t *ref, const uint8_t *qer)
+{
+    FILE *fp = bsw_dump_fp(opt);
+    if (fp == NULL || n <= 0) return;
+    pthread_mutex_lock(&bsw_dump_lock);
+    int32_t h[4] = {side, bits, w, n};
+    fwrite("BSWB", 1, 4, fp);
+    fwrite(h, sizeof(int32_t), 4, fp);
+    for (int i = 0; i < n; i++) {
+        int32_t r[9] = {p[i].len1, p[i].len2, p[i].h0, p[i].score, p[i].tle,
+                        p[i].gtle, p[i].qle, p[i].gscore, p[i].max_off};
+        fwrite(r, sizeof(int32_t), 9, fp);
+    }
+    for (int i = 0; i < n; i++) {
+        fwrite(ref + p[i].idr, 1, p[i].len1, fp);
+        fwrite(qer + p[i].idq, 1, p[i].len2, fp);
+    }
+    pthread_mutex_unlock(&bsw_dump_lock);
+}
+
 /* Restructured BSW parent function */
 #define FAC 8
 #define PFD 2
@@ -2905,6 +2951,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                                        nump,
                                        nthreads,
                                        w);
+        bsw_dump(opt, 0, 0, w, pair_ar, nump, seqBufLeftRef, seqBufLeftQer);
         // tprof[PE5][tid] += nump;
         // tprof[PE6][tid] ++;
         // tprof[MEM_ALN2_B][tid] += __rdtsc() - tim;
@@ -2974,6 +3021,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                             nthreads,
                             w);
 #endif
+        bsw_dump(opt, 0, 16, w, pair_ar, nump, seqBufLeftRef, seqBufLeftQer);
 
         tprof[PE5][tid] += nump;
         tprof[PE6][tid] ++;
@@ -3043,6 +3091,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                            nthreads,
                            w);
 #endif
+        bsw_dump(opt, 0, 8, w, pair_ar, nump, seqBufLeftRef, seqBufLeftQer);
 
         tprof[PE1][tid] += nump;
         tprof[PE2][tid] ++;
@@ -3121,6 +3170,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                         nump,
                         nthreads,
                         w);
+        bsw_dump(opt, 1, 0, w, pair_ar, nump, seqBufRightRef, seqBufRightQer);
         // tprof[PE7][tid] += nump;
         // tprof[PE8][tid] ++;
         // tprof[MEM_ALN2_C][tid] += __rdtsc() - tim;
@@ -3187,6 +3237,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                              nthreads,
                              w);
 #endif
+        bsw_dump(opt, 1, 16, w, pair_ar, nump, seqBufRightRef, seqBufRightQer);
 
         tprof[PE7][tid] += nump;
         tprof[PE8][tid] ++;
@@ -3258,6 +3309,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                             nthreads,
                             w);
 #endif
+        bsw_dump(opt, 1, 8, w, pair_ar, nump, seqBufRightRef, seqBufRightQer);
 
         tprof[PE3][tid] += nump;
         tprof[PE4][tid] ++;
