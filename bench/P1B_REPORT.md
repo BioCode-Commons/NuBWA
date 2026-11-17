@@ -125,3 +125,69 @@ Recommend **dropping B4 from the initial merge** under the requested risk/spread
 D remains the fastest observed 16T bundle and is therefore the task's selected arm for 32T and the THP information run. That selection does not establish that every component of D merits merging. The 32T comparison measures the whole bundle and cannot isolate B11 or B4. All four requested P1 commits remain on p1-on-m1 for the lead to select; none has been merged into opt.
 
 At 32T the D bundle has median wall 93.48 s versus A 113.65 s (−17.74%) and PROCESS 88.28 versus 98.25 s (−10.15%). The wall ranges, 90.33–96.64 s for D and 112.43–114.86 s for A, do not overlap. This validates the bundle-level scaling benefit on these two repetitions. It does not isolate B11/B4 at 32T or eliminate the wide incremental 16T variation, so the conservative initial-merge recommendation remains B2+B3, with B11/B4 dropped pending evidence that isolates their contributions at the relevant thread count.
+
+## Review fixes
+
+P1c retains B2, B3 and B4 on `p1-on-m1`; no merge into `opt` was performed.
+The lead's review decisions supersede the earlier component recommendations for
+this revised branch. B11 was reverted in `7e0f8f7`: the `znver4`/LTO options and
+FP-contraction flag changes are removed. THP is disabled by default and only
+`BWAOPT_THP=1` opts in; parallel pread and first touch remain enabled.
+
+| Fix | Implementation |
+|---|---|
+| B2 loader (`f8b2a4f`) | Advice is attempted before first touch in `index_read`, with its success recorded locally. Only successful huge-page advice enables the fault guard. Failed initial, fallback and restore advice never makes a valid read fatal. Tests inject unsupported advice and failed fallback advice. |
+| B4 bounds (`fe173f8`) | Shared scratch reservation doubles until the complete requirement fits, with checked `size_t` addition/multiplication. Sorted-seed growth preserves all `spos` entries; SA coordinates are overwritten per read. `growth.cpp` covers jumps beyond 2×, large blocks followed by a small final block, and overflow rejection. |
+| Profiling (`d1e10dd`) | Rows have 256 cache-line slots, indexed through debug assertions. Stock `fastmap.cpp` has no upper thread cap (stock line 655); the revised parser rejects values above `MAX_THREADS` with `Error: ...` and exit 1. |
+| Dependencies (`c37df86`) | Compilation uses `-MMD -MP`; object dependencies and `main.d` are included, and clean/multi remove dependency files along with objects. |
+| Harness (`48a55de`, `34a73d1`, `2470926`) | Capped nested children inherit a validated locked fd; diagnostic sort uses `popen_capped` and idxstats uses `run_capped`. The kill test leaves only the nested sort alive, and separately exercises idxstats. The lead's self-cleaning strict gate is copied verbatim; its caller uses the capped runner with the inherited lock fd. The lead removed the temporary process-group cleanup wrapper in `98bc036`. |
+| Reuse tests (`42f5a7d`) | Fresh/reused comparisons cover BSW 8/16-bit and mate-SW 8/16-bit forward and reverse calls, changing dimensions, bands, clipping bonuses, empty batches and 32/64-lane boundaries. Both reverse kernels must process nonempty batches. |
+
+The clean AVX-512 build and all five ISA builds plus the dispatcher passed with
+GCC/G++ 15. Generated dependencies correctly schedule `pipeio.o` after a touch
+to `macro.h`. All 22 harness tests and the loader, growth, BSW/mate-SW reuse,
+thread-limit and debug-index tests passed. All three required L identity checks
+and all four interleaved A/B runs passed strict identity.
+
+The initial build waited for a comparison from another agent. The lead fixed
+that gate's residual FIFO readers and removed the temporary caller cleanup
+wrapper; the final branch uses the lead's updated gate verbatim.
+
+Resource exception: initial read-only `pwd`, task/plan/report `cat`, and broad
+AGENTS discovery were unpinned before reading the inherited P1b rules. No heavy
+workload ran during those commands. Subsequent commands are pinned; all writes
+and temporary files remain inside the workspace. Full resource compliance is
+not claimed. The mandatory builds, tests and alignment runs use the capped
+harness and shared lock, with fresh memory admission checks.
+
+P1c scripts and source evidence are under `bench/results/p1c/`,
+`bench/p1c_run.py` and `bench/p1c_report.py`. The audit is recorded in
+`bench/results/p1c/final-verification.json`.
+
+All 22 harness tests passed, including the nested-sort and idxstats launcher-kill cases and injected strict-filter failure. Loader tests passed with THP disabled, enabled and unset, including failed advice and short reads. Scratch growth, 8/16-bit BSW and forward/reverse mate-SW reuse, thread-limit and debug-index assertions passed. The clean AVX-512 build and all five ISA builds (SSE4.1, SSE4.2, AVX, AVX2 and AVX-512BW), plus the dispatcher, succeeded with GCC/G++ 15. A header-touch dry run confirmed that `macro.h` rebuilds `pipeio.o`.
+
+| Strict identity check | Result | Wall (s) |
+|---|---|---:|
+| identity-L-t16-K1e8 | PASS | 116.08 |
+| identity-L-t32-K1e8 | PASS | 81.65 |
+| identity-L-t16-defaultK | PASS | 117.95 |
+
+Every A/B run also passed `cmp_strict.sh`. Only `@PG` lines were excluded; order was preserved. Non-golden SAMs were removed only after acceptance.
+
+Short interleaved A/B: L/16T, CPUS16, `-K 100000000`, THP disabled, order A,D′,A,D′. A is the saved immutable `ce340d9` AVX-512 binary; D′ is the fixed branch built with `arch=avx512` and stock FP flags. Both arms have two repetitions. Entries are median (min–max); seconds except RSS in GiB. Wall excludes lock wait and comparison.
+
+| Arm | Wall | PROCESS | Load | Sys | RSS |
+|---|---:|---:|---:|---:|---:|
+| A | 133.34 (124.82–141.87) | 118.23 (109.85–126.62) | 11.86 (11.79–11.93) | 23.23 (22.89–23.57) | 18.98 (18.92–19.03) |
+| D′ | 114.34 (114.18–114.51) | 109.41 (109.22–109.59) | 1.69 (1.69–1.69) | 25.66 (25.63–25.69) | 18.68 (18.65–18.70) |
+
+
+| Arm | SMEM | SAL | BSW | SAM |
+|---|---:|---:|---:|---:|
+| A | 16.06 (14.82–17.30) | 11.70 (11.08–12.32) | 32.46 (28.67–36.25) | 48.34 (46.25–50.42) |
+| D′ | 14.91 (14.88–14.94) | 11.28 (11.27–11.29) | 28.34 (28.25–28.43) | 45.84 (45.53–46.14) |
+
+D′ Wall median change versus A: -14.25%; paired changes -19.52% to -8.26%.
+D′ PROCESS median change versus A: -7.47%; paired changes -13.74% to -0.24%.
+
+All seven alignment intervals are sequential. Minimum recorded admission MemAvailable was 118.65 GiB; maximum RSS was 20.18 GiB. Every alignment used the rlimit harness, 40 GiB per-process cap and shared lock. Two A/B repetitions are a short comparison and do not establish formal G1 approval or isolate individual B2/B3/B4 effects.
