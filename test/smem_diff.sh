@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # SMEM-level and SAM-level differential test of the interleaved SMEM kernels.
 #
-# usage: test/smem_diff.sh <bwa-mem2 binary> <index prefix> <R1.fq[.gz]> <R2.fq[.gz]> <workdir>
+# usage: test/smem_diff.sh <bwa-mem2 binary> <index prefix> <R1.fq[.gz]> <R2.fq[.gz] | -> <workdir>
 #                          [threads] [independent stock binary] [K]
+# (R2 = "-" runs single-end)
 #
 # Runs the binary three times with an explicit configuration each
 # (BWAOPT_SMEM_IMPL / BWAOPT_SMEM_SIMD / BWAOPT_SMEM_K are always set, so an
@@ -16,6 +17,7 @@
 # output of an independent stock binary.
 set -euo pipefail
 bin=$1; idx=$2; r1=$3; r2=$4; wd=$5; t=${6:-1}; stock=${7:-}; k=${8:-16}
+reads=("$r1"); [ "$r2" != "-" ] && reads+=("$r2")
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$wd"
 rc=0
@@ -24,7 +26,7 @@ run() { # tag impl simd
   local tag=$1 impl=$2 simd=$3
   env BWAOPT_SMEM_IMPL="$impl" BWAOPT_SMEM_SIMD="$simd" BWAOPT_SMEM_K="$k" \
       BWAOPT_SMEM_DUMP="$wd/dump.$tag.tsv" \
-      "$bin" mem -t "$t" -K 100000000 "$idx" "$r1" "$r2" > "$wd/out.$tag.sam" 2> "$wd/err.$tag.log"
+      "$bin" mem -t "$t" -K 100000000 "$idx" "${reads[@]}" > "$wd/out.$tag.sam" 2> "$wd/err.$tag.log"
 }
 check_cfg() { # tag expected-line
   local got
@@ -52,7 +54,7 @@ for tag in simd scalar; do
   same_sam "$wd/out.ref.sam" "$wd/out.$tag.sam" "ref vs $tag"
 done
 if [ -n "$stock" ]; then
-  "$stock" mem -t "$t" -K 100000000 "$idx" "$r1" "$r2" > "$wd/out.stockbin.sam" 2> "$wd/err.stockbin.log"
+  "$stock" mem -t "$t" -K 100000000 "$idx" "${reads[@]}" > "$wd/out.stockbin.sam" 2> "$wd/err.stockbin.log"
   for tag in ref simd scalar; do same_sam "$wd/out.stockbin.sam" "$wd/out.$tag.sam" "stock binary vs $tag"; done
 fi
 [ $rc = 0 ] && echo "ALL IDENTICAL" || echo "FAILURES"
