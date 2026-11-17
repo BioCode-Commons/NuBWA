@@ -489,6 +489,9 @@ static int regroup(const char *path, int key, int bitsel, long maxtasks)
     fclose(f);
     printf("regroup key %d bits %d: tasks %ld, len1 order %.3f s, key order %.3f s (%.3f), result mismatches %ld\n",
            key, bitsel, tot, tt[0], tt[1], tt[1] / tt[0], bad);
+    if (bsw16_stat_flush) bsw16_stat_flush();
+    if (bsw16_stat)   // -DBSW_STATS build: counters of both orders together
+        printf("  bsw16 col_iters %lu live_lane_cells %lu\n", (unsigned long)bsw16_stat[3], (unsigned long)bsw16_stat[8]);
     return bad ? 1 : 0;
 }
 

@@ -3081,10 +3081,10 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
 uint64_t bsw16_stat[16];
 static std::mutex bsw16_stat_mu;
 struct Bsw16StatTL {
-    uint64_t v[16] = {0};
+    uint64_t cnt[16] = {0};
     void flush() {
         std::lock_guard<std::mutex> g(bsw16_stat_mu);
-        for (int k = 0; k < 16; k++) { bsw16_stat[k] += v[k]; v[k] = 0; }
+        for (int k = 0; k < 16; k++) { bsw16_stat[k] += cnt[k]; cnt[k] = 0; }
     }
     ~Bsw16StatTL() { flush(); }
 };
@@ -3093,7 +3093,7 @@ void bsw16_stat_flush() { bsw16_tl.flush(); }
 enum { BSW16_STAT_GROUPS, BSW16_STAT_ROWS, BSW16_STAT_ROWS_DEAD, BSW16_STAT_COLS,
        BSW16_STAT_COLS_DEAD, BSW16_STAT_TRIM, BSW16_STAT_NARROW, BSW16_STAT_HEADTAIL,
        BSW16_STAT_LANE_LIVE, BSW16_STAT_ROWS_MAX };
-#define BSW16_STAT(k, v) (bsw16_tl.v[k] += (v))
+#define BSW16_STAT(k, v) (bsw16_tl.cnt[k] += (v))
 #else
 #define BSW16_STAT(k, v) ((void)0)
 #endif
