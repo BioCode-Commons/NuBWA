@@ -13,8 +13,8 @@ with heavy_lock():
     mk=ROOT/'tmp/p1-reuse-test.mk'
     mk.write_text('all:\n\t+g++-15 '+flags+' -Isrc test/p1/reuse.cpp libbwa.a -Lext/safestringlib -lsafestring -lpthread -lm -lz -o /home/wxedward/bwa-opt/tmp/p1-reuse-test\n')
     with (ROOT/'bench/results/p1/reuse-test.log').open('w') as f:
-        p=subprocess.run(scope_command(['nice','-n','19','make','-j4','-f',str(mk)],'158-161'),cwd=W,stdout=f,stderr=subprocess.STDOUT)
+        p=run_capped(['nice','-n','19','make','-j4','-f',str(mk)],'158-161',cwd=W,stdout=f,stderr=subprocess.STDOUT)
         if p.returncode: raise RuntimeError('Reuse test compile failed')
-        p=subprocess.run(scope_command([ROOT/'tmp/p1-reuse-test'],'158-161'),stdout=f,stderr=subprocess.STDOUT)
+        p=run_capped([ROOT/'tmp/p1-reuse-test'],'158-161',stdout=f,stderr=subprocess.STDOUT)
         if p.returncode: raise RuntimeError('Reuse test failed: '+str(p.returncode))
     print('PASS reused/fresh SW and scratch growth',flush=True)

@@ -22,7 +22,7 @@ def build(name, arch, lto):
         if lto: flags += ['lto=1']
         with (BASE/(name+'-build.log')).open('w') as f:
             for args in (['clean'],['-j4',*flags]):
-                p = subprocess.run(scope_command(['nice','-n','19','make',*args], '158-161'), cwd=W, stdout=f, stderr=subprocess.STDOUT)
+                p = run_capped(['nice','-n','19','make',*args], '158-161', cwd=W, stdout=f, stderr=subprocess.STDOUT)
                 if p.returncode: raise RuntimeError('Build failed: '+str(name))
         import shutil
         dst=BASE/(name+'.avx512bw')
@@ -58,11 +58,8 @@ def run(name,binary,t,fixed):
     with heavy_lock():
         check_memory()
         golden=ROOT/('bench/golden/K1e8/L.sam' if fixed else 'bench/golden/defK/L.t16.sam')
-        with (out/'identity.json').open('w') as f:
-            rc=subprocess.run([str(ROOT/'bench/cmp_sam.sh'),str(golden),str(out/'out.sam')],stdout=f).returncode
-        if rc not in (0,1): raise RuntimeError('Comparison failed '+name)
+        strict_gate(golden, out/'out.sam', out/'identity.json')
         (out/'out.sam').unlink()
-        if rc: raise RuntimeError('SAM DIFFERENT '+name)
     m=json.loads((out/'metrics.json').read_text())
     print('PASS',name,'wall',m['wall_seconds'],'PROCESS',m['profile_values'].get('PROCESS() (Total compute time + (read + SAM) IO time)'),'load',m['index_load_seconds'],'sys',m['sys_seconds'],flush=True)
 
