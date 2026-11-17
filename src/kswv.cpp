@@ -32,6 +32,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <unistd.h>
 #include "kswv.h"
 #include "limits.h"
+#include "p5_counters.h"
 
 
 // ------------------------------------------------------------------------------------
@@ -197,6 +198,9 @@ void kswv::kswvBatchWrapper8(SeqPair *pairArray,
 
     int32_t ii;
     int32_t roundNumPairs = ((numPairs + SIMD_WIDTH8 - 1) / SIMD_WIDTH8 ) * SIMD_WIDTH8;
+    P5C_ADD(P5C_KSWV_BATCHES, 1);
+    if (phase == 0) { P5C_ADD(P5C_KSWV_LANES8_P0, roundNumPairs); P5C_ADD(P5C_KSWV_PAIRS8_P0, numPairs); }
+    else P5C_ADD(P5C_KSWV_PAIRS8_P1, numPairs);
     // assert(roundNumPairs < BATCH_SIZE * SEEDS_PER_READ);
     for(ii = numPairs; ii < roundNumPairs; ii++)
     {
@@ -746,6 +750,7 @@ void kswv::kswvBatchWrapper16(SeqPair *pairArray,
     
     int32_t ii;
     int32_t roundNumPairs = ((numPairs + SIMD_WIDTH16 - 1) / SIMD_WIDTH16 ) * SIMD_WIDTH16;
+    P5C_ADD(P5C_KSWV_BATCHES, 1); P5C_ADD(P5C_KSWV_PAIRS16, numPairs);
     // assert(roundNumPairs < BATCH_SIZE * SEEDS_PER_READ);
     for(ii = numPairs; ii < roundNumPairs; ii++)
     {

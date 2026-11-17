@@ -1,0 +1,101 @@
+/* Opt-in SAM-stage / mate-rescue counters.  Compiled out unless -DP5_COUNTERS=1.
+ * Diagnostic only; never affects alignment output. */
+#ifndef P5_COUNTERS_H
+#define P5_COUNTERS_H
+
+#ifndef P5_COUNTERS
+#define P5_COUNTERS 0
+#endif
+
+#if P5_COUNTERS
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <mutex>
+#include <vector>
+
+enum {
+    P5C_PAIRS = 0,          // pairs entering mem_sam_pe_batch_post
+    P5C_CAND_PRE,           // (end, candidate) iterations in pre
+    P5C_CAND_ALLSKIP_PRE,   // ... of which all 4 orientations skipped in pre
+    P5C_SW_PRE,             // rescue SWs scheduled in pre (batched kswv)
+    P5C_SW_PRE_UNCERTAIN,   // ... of which near an earlier candidate of the same end
+    P5C_SW_POST,            // rescue SWs whose result post needs
+    P5C_SW_POST_FALLBACK,   // ... of which not scheduled in pre (scalar ksw fallback)
+    P5C_SW_WASTED,          // scheduled in pre but never used by post
+    P5C_SW_WASTED_CERTAIN,  // ... of which classified as certain in pre (must be 0)
+    P5C_SW_ADDED,           // post: SW result inserted into the mate's region list
+    P5C_FETCH_PRE,          // reference fetches in pre
+    P5C_FETCH_PRE_BYTES,
+    P5C_FETCH_POST,         // reference fetches in post
+    P5C_FETCH_POST_BYTES,
+    P5C_DEDUP_CALLS,        // mem_sort_dedup_patch calls from rescue post
+    P5C_DEDUP_NOINSERT,     // ... with no region inserted since the previous rescue dedup of the same list
+    P5C_DEDUP_N,            // sum of input n
+    P5C_DEDUP_REMOVED,      // sum of removed regions
+    P5C_DEDUP_FINAL,        // final per-end dedup/sort calls (MATE_SORT only)
+    P5C_SORT_ARS2,          // ks_introsort(mem_ars2) calls with n>=2 inside mem_sort_dedup_patch
+    P5C_SORT_ARS2_N,
+    P5C_SORT_ARS2_SORTED,   // input already strictly sorted
+    P5C_SORT_ARS2_TIES,     // input contains equal keys
+    P5C_SORT_ARS,           // ks_introsort(mem_ars) calls with n>=2 inside mem_sort_dedup_patch
+    P5C_SORT_ARS_N,
+    P5C_SORT_ARS_SORTED,
+    P5C_SORT_ARS_TIES,
+    P5C_DEDUP_N_GE17,       // dedup calls with n >= 17 (introsort recursion beyond one partition)
+    P5C_KSWV_OBJ,           // kswv objects constructed
+    P5C_KSWV_BATCHES,       // kswvBatchWrapper8/16 calls
+    P5C_KSWV_LANES8_P0,     // 8-bit lanes executed (phase 0, incl. padding)
+    P5C_KSWV_PAIRS8_P0,     // 8-bit real pairs (phase 0)
+    P5C_KSWV_PAIRS8_P1,     // 8-bit real pairs (phase 1, start pos)
+    P5C_KSWV_PAIRS16,       // 16-bit real pairs (both phases)
+    P5C_REV_MALLOC,         // reverse-complement buffer mallocs
+    P5C_N
+};
+
+static const char *p5c_names[P5C_N] = {
+    "pairs", "cand_pre", "cand_allskip_pre", "sw_pre", "sw_pre_uncertain", "sw_post",
+    "sw_post_fallback", "sw_wasted", "sw_wasted_certain", "sw_added",
+    "fetch_pre", "fetch_pre_bytes", "fetch_post", "fetch_post_bytes",
+    "dedup_calls", "dedup_noinsert", "dedup_n", "dedup_removed", "dedup_final",
+    "sort_ars2", "sort_ars2_n", "sort_ars2_sorted", "sort_ars2_ties",
+    "sort_ars", "sort_ars_n", "sort_ars_sorted", "sort_ars_ties", "dedup_n_ge17",
+    "kswv_obj", "kswv_batches", "kswv_lanes8_p0", "kswv_pairs8_p0", "kswv_pairs8_p1",
+    "kswv_pairs16", "rev_malloc"
+};
+
+struct p5c_block { uint64_t v[P5C_N]; uint64_t pad[8]; };
+
+inline std::mutex &p5c_mutex() { static std::mutex m; return m; }
+inline std::vector<p5c_block*> &p5c_list() { static std::vector<p5c_block*> l; return l; }
+
+inline void p5c_dump()
+{
+    uint64_t t[P5C_N] = {0};
+    std::lock_guard<std::mutex> g(p5c_mutex());
+    for (p5c_block *b : p5c_list())
+        for (int i = 0; i < P5C_N; ++i) t[i] += b->v[i];
+    fprintf(stderr, "[P5C] counters\n");
+    for (int i = 0; i < P5C_N; ++i)
+        fprintf(stderr, "[P5C] %-20s %llu\n", p5c_names[i], (unsigned long long) t[i]);
+}
+
+inline p5c_block *p5c_get()
+{
+    static thread_local p5c_block *b = 0;
+    if (!b) {
+        b = (p5c_block*) calloc(1, sizeof(p5c_block));
+        std::lock_guard<std::mutex> g(p5c_mutex());
+        if (p5c_list().empty()) atexit(p5c_dump);
+        p5c_list().push_back(b);
+    }
+    return b;
+}
+#define P5C_ADD(i, x) (p5c_get()->v[(i)] += (uint64_t)(x))
+#define P5C_ONLY(...) __VA_ARGS__
+#else
+#define P5C_ADD(i, x) ((void)0)
+#define P5C_ONLY(...)
+#endif
+
+#endif

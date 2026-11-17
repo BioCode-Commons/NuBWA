@@ -29,6 +29,9 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 *****************************************************************************************/
 
 #include "bwamem.h"
+#include "p5_counters.h"
+#include "ksort_exact.h"
+#include <vector>
 #include "FMI_search.h"
 #include "memcpy_bwamem.h"
 #include "kstring.h"
@@ -291,23 +294,65 @@ int mem_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns,
 }
 #endif
 
+/* Proxy records for exact, allocation-free region sorting.
+ * ksx::introsort runs klib's introsort algorithm unchanged on these small
+ * records, so the resulting permutation is identical to what ks_introsort
+ * (mem_ars2 / mem_ars / mem_ars_hash / mem_ars_hash2) would produce on the
+ * full mem_alnreg_t array, including the order of equal keys. */
+struct ars_re_key { int64_t re; int32_t idx; };
+struct ars_sc_key { int64_t rb; int32_t score, qb, idx; };
+struct ars_hash_key { uint64_t hash; int32_t score, is_alt, idx; };
+
+struct ars_scratch {
+    std::vector<ars_re_key> k1;
+    std::vector<ars_sc_key> k2;
+    std::vector<ars_hash_key> kh;
+    std::vector<mem_alnreg_t*> pp;
+    std::vector<mem_alnreg_t> tmp;
+};
+static inline ars_scratch &ars_tls() { static thread_local ars_scratch s; return s; }
+
 int mem_sort_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns,
                          const uint8_t *pac, uint8_t *query, int n,
                          mem_alnreg_t *a)
 {
     int m, i, j;
     if (n <= 1) return n;
-    ks_introsort(mem_ars2, n, a); // sort by the END position, not START!
+#if P5_COUNTERS
+    if (bns == 0) {
+        int srt = 1;
+        for (int k = 1; k < n; ++k) if (!(a[k-1].re < a[k].re)) { srt = 0; break; }
+        P5C_ADD(P5C_SORT_ARS2, 1); P5C_ADD(P5C_SORT_ARS2_N, n); P5C_ADD(P5C_SORT_ARS2_SORTED, srt);
+    }
+#endif
+    ars_scratch &S = ars_tls();
+    if ((int)S.k1.size() < n) {
+        S.k1.resize(n); S.k2.resize(n); S.pp.resize(n); S.tmp.resize(n);
+    }
+    ars_re_key *k1 = S.k1.data();
+    mem_alnreg_t **pp = S.pp.data();
+
+    // sort by the END position, not START! (same permutation as ks_introsort(mem_ars2))
+    for (i = 0; i < n; ++i) k1[i].re = a[i].re, k1[i].idx = i;
+    ksx::introsort((size_t)n, k1, [](const ars_re_key &x, const ars_re_key &y) { return x.re < y.re; });
+    for (i = 0; i < n; ++i) pp[i] = &a[k1[i].idx];
+#if P5_COUNTERS
+    if (bns == 0) {
+        int tie = 0;
+        for (int k = 1; k < n; ++k) if (pp[k-1]->re == pp[k]->re) { tie = 1; break; }
+        P5C_ADD(P5C_SORT_ARS2_TIES, tie);
+    }
+#endif
 
     for (i = 0; i < n; ++i) a[i].n_comp = 1;
     for (i = 1; i < n; ++i)
     {
-        mem_alnreg_t *p = &a[i];
-        if (p->rid != a[i-1].rid || p->rb >= a[i-1].re + opt->max_chain_gap)
+        mem_alnreg_t *p = pp[i];
+        if (p->rid != pp[i-1]->rid || p->rb >= pp[i-1]->re + opt->max_chain_gap)
             continue; // then no need to go into the loop below
 
-        for (j = i - 1; j >= 0 && p->rid == a[j].rid && p->rb < a[j].re + opt->max_chain_gap; --j) {
-            mem_alnreg_t *q = &a[j];
+        for (j = i - 1; j >= 0 && p->rid == pp[j]->rid && p->rb < pp[j]->re + opt->max_chain_gap; --j) {
+            mem_alnreg_t *q = pp[j];
             int64_t or_, oq, mr, mq;
             int score, w;
             if (q->qe == q->qb) continue; // a[j] has been excluded
@@ -336,21 +381,37 @@ int mem_sort_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns,
         }
     }
     for (i = 0, m = 0; i < n; ++i) // exclude identical hits
-        if (a[i].qe > a[i].qb) {
-            if (m != i) a[m++] = a[i];
-            else ++m;
-        }
+        if (pp[i]->qe > pp[i]->qb) pp[m++] = pp[i];
     n = m;
-    ks_introsort(mem_ars, n, a);
-    for (i = 1; i < n; ++i) { // mark identical hits
-        if (a[i].score == a[i-1].score && a[i].rb == a[i-1].rb && a[i].qb == a[i-1].qb)
-            a[i].qe = a[i].qb;
+#if P5_COUNTERS
+    if (bns == 0 && n >= 2) {
+        int srt = 1;
+        for (int k = 1; k < n; ++k) if (!alnreg_slt(*pp[k-1], *pp[k])) { srt = 0; break; }
+        P5C_ADD(P5C_SORT_ARS, 1); P5C_ADD(P5C_SORT_ARS_N, n); P5C_ADD(P5C_SORT_ARS_SORTED, srt);
     }
-    for (i = 1, m = 1; i < n; ++i) // exclude identical hits
-        if (a[i].qe > a[i].qb) {
-            if (m != i) a[m++] = a[i];
-            else ++m;
-        }
+#endif
+    // same permutation as ks_introsort(mem_ars) on the compacted array
+    ars_sc_key *k2 = S.k2.data();
+    for (i = 0; i < n; ++i)
+        k2[i].rb = pp[i]->rb, k2[i].score = pp[i]->score, k2[i].qb = pp[i]->qb, k2[i].idx = i;
+    ksx::introsort((size_t)n, k2, [](const ars_sc_key &x, const ars_sc_key &y) { return alnreg_slt(x, y); });
+#if P5_COUNTERS
+    if (bns == 0 && n >= 2) {
+        int tie = 0;
+        for (int k = 1; k < n; ++k) if (!alnreg_slt(k2[k-1], k2[k])) { tie = 1; break; }
+        P5C_ADD(P5C_SORT_ARS_TIES, tie);
+    }
+#endif
+    // mark identical hits (equal score, rb, qb as the previous one) and exclude them;
+    // the first element is always kept.
+    mem_alnreg_t *tmp = S.tmp.data();
+    if (n > 0) tmp[0] = *pp[k2[0].idx];
+    for (i = 1, m = n > 0? 1 : 0; i < n; ++i) {
+        if (k2[i].score == k2[i-1].score && k2[i].rb == k2[i-1].rb && k2[i].qb == k2[i-1].qb)
+            continue;
+        tmp[m++] = *pp[k2[i].idx];
+    }
+    memcpy(a, tmp, (size_t)m * sizeof(mem_alnreg_t));
     return m;
 }
 
@@ -1463,6 +1524,9 @@ static void worker_sam(void *data, int seqid, int batch_size, int tid)
             free(w->regs[i+1].a);
         }
         //tprof[SAM3][tid] += __rdtsc() - tim;
+#if P5_COUNTERS
+        { extern void p5_chunk_end(int64_t); p5_chunk_end(pcnt); }
+#endif
         _mm_free(aln);  // kswr_t
 #endif
     }
@@ -1565,6 +1629,27 @@ static void mem_mark_primary_se_core(const mem_opt_t *opt, int n, mem_alnreg_t *
     }
 }
 
+// Same permutation as ks_introsort(mem_ars_hash) (which == 0) or
+// ks_introsort(mem_ars_hash2) (which == 1), via proxy keys.
+static void mem_sort_ars_hash(int n, mem_alnreg_t *a, int which)
+{
+    if (n <= 1) return;
+    ars_scratch &S = ars_tls();
+    if ((int)S.kh.size() < n) S.kh.resize(n);
+    if ((int)S.tmp.size() < n) S.tmp.resize(n);
+    ars_hash_key *k = S.kh.data();
+    int i;
+    for (i = 0; i < n; ++i)
+        k[i].hash = a[i].hash, k[i].score = a[i].score, k[i].is_alt = a[i].is_alt, k[i].idx = i;
+    if (which == 0)
+        ksx::introsort((size_t)n, k, [](const ars_hash_key &x, const ars_hash_key &y) { return alnreg_hlt(x, y); });
+    else
+        ksx::introsort((size_t)n, k, [](const ars_hash_key &x, const ars_hash_key &y) { return alnreg_hlt2(x, y); });
+    mem_alnreg_t *tmp = S.tmp.data();
+    for (i = 0; i < n; ++i) tmp[i] = a[k[i].idx];
+    memcpy(a, tmp, (size_t)n * sizeof(mem_alnreg_t));
+}
+
 int mem_mark_primary_se(const mem_opt_t *opt, int n, mem_alnreg_t *a, int64_t id)
 {
     int i, n_pri;
@@ -1576,7 +1661,7 @@ int mem_mark_primary_se(const mem_opt_t *opt, int n, mem_alnreg_t *a, int64_t id
         a[i].sub = a[i].alt_sc = 0, a[i].secondary = a[i].secondary_all = -1, a[i].hash = hash_64(id+i);
         if (!a[i].is_alt) ++n_pri;
     }
-    ks_introsort(mem_ars_hash, n, a);
+    mem_sort_ars_hash(n, a, 0);
     mem_mark_primary_se_core(opt, n, a, &z);
     for (i = 0; i < n; ++i)
     {
@@ -1588,7 +1673,7 @@ int mem_mark_primary_se(const mem_opt_t *opt, int n, mem_alnreg_t *a, int64_t id
     if (n_pri >= 0 && n_pri < n)
     {
         kv_resize(int, z, n);
-        if (n_pri > 0) ks_introsort(mem_ars_hash2, n, a);
+        if (n_pri > 0) mem_sort_ars_hash(n, a, 1);
         for (i = 0; i < n; ++i) z.a[a[i].secondary_all] = i;
         for (i = 0; i < n; ++i)
         {
