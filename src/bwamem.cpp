@@ -38,6 +38,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <pthread.h>
 #include "mech_scratch.h"
 #include <atomic>
+#include <optional>
 #include <vector>
 
 //----------------
@@ -2692,7 +2693,13 @@ static int bsw_lazy_waves()
     if (bsw_lazy_test_waves >= 0) return bsw_lazy_test_waves;
     static int v = []() {
         const char *e = getenv("BWAOPT_BSW_LAZY");
+#if __AVX512BW__
         int r = e ? atoi(e) : 2;
+#else
+        // Other ISAs keep the stock kernels, whose 16-bit kernels were not
+        // checked for batch independence: stock schedule by default.
+        int r = e ? atoi(e) : 0;
+#endif
         if (r != 2) fprintf(stderr, "[BSW] lazy extension: %d decision wave(s)%s\n", r, r <= 0 ? " (off)" : "");
         return r;
     }();
@@ -2861,7 +2868,11 @@ int bsw_sort_stock_order = 0;
 std::atomic<long> bsw_second_try_tasks(0);   // tasks extended again with w << 1 (tests)   // tests (test/bsw/lazy_test): 1 = stock order and aliasing
 inline void sortPairsQlen(SeqPair *pairArray, int32_t count, SeqPair *tempArray, int32_t *hist)
 {
+#if __AVX512BW__
     if (bsw_sort_stock_order) { sortPairsLen(pairArray, count, tempArray, hist); return; }
+#else
+    sortPairsLen(pairArray, count, tempArray, hist); return;   // stock order (stock kernels)
+#endif
     std::vector<SeqPair> scratch;
     if (tempArray == pairArray) { scratch.resize(count); tempArray = scratch.data(); }
     sortPairsLen(pairArray, count, tempArray, hist);        // by len1 (stable)
@@ -3255,6 +3266,9 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
 
     // Left and right extension of the tasks in seqPairArrayLeft128[0, numPairsLeft)
     // and seqPairArrayRight128[0, numPairsRight) (the stock code, unchanged).
+#if !__AVX512BW__
+    std::optional<BandedPairWiseSW> bswStockL, bswStockR;
+#endif
     auto bsw_extend = [&](int numPairsLeft, int numPairsRight) {
     int32_t *hist = (int32_t *)_mm_malloc((MAX_SEQ_LEN8 + MAX_SEQ_LEN16 + 32) *
                                           sizeof(int32_t), 64);
@@ -3271,8 +3285,20 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
 
     // Now, process all the collected seq-pairs
     // First, left alignment, move out these calls
+#if __AVX512BW__
     BandedPairWiseSW &bswLeft = bsw_get(tid, 0, opt);    // stock: constructed here per call
     BandedPairWiseSW &bswRight = bsw_get(tid, 1, opt);
+#else
+    // Other ISAs: stock construction point; the objects live until the
+    // function returns, as stock's locals (bsw_stock_objs below).
+    bswStockL.reset(); bswStockR.reset();
+    bswStockL.emplace(opt->o_del, opt->e_del, opt->o_ins, opt->e_ins, opt->zdrop,
+                      opt->pen_clip5, opt->mat, opt->a, opt->b, nthreads);
+    bswStockR.emplace(opt->o_del, opt->e_del, opt->o_ins, opt->e_ins, opt->zdrop,
+                      opt->pen_clip3, opt->mat, opt->a, opt->b, nthreads);
+    BandedPairWiseSW &bswLeft = *bswStockL;
+    BandedPairWiseSW &bswRight = *bswStockR;
+#endif
 
     int i;
     // Left

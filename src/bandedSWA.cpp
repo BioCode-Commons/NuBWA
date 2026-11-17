@@ -86,11 +86,15 @@ BandedPairWiseSW::BandedPairWiseSW(const int o_del, const int e_del, const int o
     H16_ = (int16_t *)_mm_malloc(MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(int16_t), 64);
     H16__ = (int16_t *)_mm_malloc(MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(int16_t), 64);
 
+#if __AVX512BW__
     soa1_ = (uint8_t *)_mm_malloc(MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(int16_t), 64);
     soa2_ = (uint8_t *)_mm_malloc(MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(int16_t), 64);
     if (soa1_ == NULL || soa2_ == NULL) {
         printf("BSW SoA memory not alloacted!!!\n"); exit(EXIT_FAILURE);
     }
+#else
+    soa1_ = soa2_ = NULL;   // only the AVX-512 wrappers use them
+#endif
     if (F8_ == NULL || H8_ == NULL || H8__ == NULL) {
         printf("BSW8 Memory not alloacted!!!\n"); exit(EXIT_FAILURE);
     }       
@@ -103,7 +107,8 @@ BandedPairWiseSW::BandedPairWiseSW(const int o_del, const int e_del, const int o
 BandedPairWiseSW::~BandedPairWiseSW() {
     _mm_free(F8_); _mm_free(H8_); _mm_free(H8__);
     _mm_free(F16_);_mm_free(H16_); _mm_free(H16__);
-    _mm_free(soa1_); _mm_free(soa2_);
+    if (soa1_) _mm_free(soa1_);
+    if (soa2_) _mm_free(soa2_);
 }
 
 int64_t BandedPairWiseSW::getTicks()
