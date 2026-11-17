@@ -128,6 +128,15 @@ int display_stats(int nthreads)
     find_opt(tprof[MEM_COLLECT], nthreads, &max, &min, &avg);
     fprintf(stderr, "\t\tSMEM compute avg: %0.2lf, (%0.2lf, %0.2lf)\n",
             avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
+    {
+        const int ids[4] = {SMEM1, SMEM2, SMEM3, SMEM_SORT};
+        const char *nm[4] = {"pass1 (SMEM)", "pass2 (reseed)", "pass3 (LAST-like)", "sort"};
+        for (int q = 0; q < 4; q++) {
+            find_opt(tprof[ids[q]], nthreads, &max, &min, &avg);
+            fprintf(stderr, "\t\t\tSMEM %s avg: %0.2lf, (%0.2lf, %0.2lf)\n", nm[q],
+                    avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
+        }
+    }
 
 #if HIDE
     find_opt(tprof[MEM_CHAIN], nthreads, &max, &min, &avg);
