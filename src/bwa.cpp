@@ -75,11 +75,13 @@ static inline void kseq2bseq1(const kseq_t *ks, bseq1_t *s)
 }
 
 /* Read and convert one record exactly as bseq_read_orig does (P4 pipelined I/O).
-   Returns 0 on success, <0 at end of input. The id field is left to the caller. */
+   Returns the kseq_read result: >=0 record (s filled), -1 EOF, -2 malformed
+   (s untouched). The id field is left to the caller. */
 int bseq_read_one(void *ks_, bseq1_t *s, int copy_comment)
 {
     kseq_t *ks = (kseq_t*)ks_;
-    if (kseq_read(ks) < 0) return -1;
+    int64_t rc = kseq_read(ks);
+    if (rc < 0) return (int) rc;
     trim_readno(&ks->name);
     kseq2bseq1(ks, s);
     if (!copy_comment) { free(s->comment); s->comment = 0; }

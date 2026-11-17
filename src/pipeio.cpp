@@ -8,9 +8,12 @@
  *   - the calling thread, which runs the stock compute step (kt_pipeline step 1);
  *   - one writer thread that writes the SAM text in large buffers and frees
  *     the batch.
- * At most PIPEIO_MAX_LIVE batches are alive at any time (stock: 3).
- * Enable with the default build; BWA_IO_STOCK=1 or stdin input selects the
- * original two-thread pipeline.
+ * At most PIPEIO_MAX_LIVE batches are alive at any time (stock: 3). On top of
+ * that, each parser may hold a bounded read-ahead (see PIPEIO_* constants).
+ * Parsers emit explicit events (record / negative kseq_read result) so that the
+ * batcher reproduces stock termination and resumption on malformed input.
+ * BWA_IO_STOCK=1, or any non-regular-file input (pipe, FIFO, stdin, command
+ * pipe), selects the original two-thread pipeline.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,6 +21,7 @@
 #include <time.h>
 #include <pthread.h>
 #include <deque>
+#include <sys/stat.h>
 #include <vector>
 #include "fastmap.h"
 #include "profiling.h"
@@ -25,8 +29,11 @@
 extern ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, worker_t &w);
 
 #define PIPEIO_MAX_LIVE 3
-#define PIPEIO_BLOCK    2048
-#define PIPEIO_QBLOCKS  6
+#define PIPEIO_BLOCK    2048                 // events per block
+#define PIPEIO_BLOCK_BYTES (64ull << 20)     // bytes per block
+#define PIPEIO_QBLOCKS  6                    // blocks queued per stream
+#define PIPEIO_Q_BYTES  (192ull << 20)       // bytes queued per stream
+#define PIPEIO_STOCK_WORKERS 2
 #define WBUF_SZ         (8u << 20)
 
 static inline double now_s()
@@ -38,34 +45,65 @@ static inline double now_s()
 
 namespace {
 
-typedef std::vector<bseq1_t> Block;
+struct Ev { bseq1_t r; int rc; };           // rc >= 0: record; rc < 0: kseq_read result
+struct Block { std::vector<Ev> v; size_t bytes; Block() : bytes(0) {} };
 
-/* Bounded blocking queue. */
+static void free_rec(bseq1_t &r)
+{
+    free(r.name); free(r.comment); free(r.seq); free(r.qual); free(r.sam);
+    memset(&r, 0, sizeof(r));
+}
+static void free_block(Block *b)
+{
+    if (!b) return;
+    for (size_t i = 0; i < b->v.size(); ++i) if (b->v[i].rc >= 0) free_rec(b->v[i].r);
+    delete b;
+}
+
+/* Startup gate: no thread consumes input before every thread exists. */
+struct Gate {
+    pthread_mutex_t mu; pthread_cond_t cv; int state;   // 0 wait, 1 go, -1 abort
+    Gate() : state(0) { pthread_mutex_init(&mu, 0); pthread_cond_init(&cv, 0); }
+    int wait() { pthread_mutex_lock(&mu); while (!state) pthread_cond_wait(&cv, &mu); int s = state; pthread_mutex_unlock(&mu); return s; }
+    void set(int s) { pthread_mutex_lock(&mu); state = s; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu); }
+};
+
+/* Bounded blocking queue (count and byte bound) with cancellation. */
 template <class T> struct BQ {
     pthread_mutex_t mu;
     pthread_cond_t  not_empty, not_full;
     std::deque<T>   q;
-    size_t          cap;
-    bool            closed;
+    std::deque<size_t> w;
+    size_t          cap, maxw, curw;
+    bool            closed, cancelled;
     double          wait_push, wait_pop;   // seconds blocked
-    BQ(size_t c) : cap(c), closed(false), wait_push(0), wait_pop(0) {
+    BQ(size_t c, size_t mw = (size_t)-1) : cap(c), maxw(mw), curw(0), closed(false), cancelled(false), wait_push(0), wait_pop(0) {
         pthread_mutex_init(&mu, 0); pthread_cond_init(&not_empty, 0); pthread_cond_init(&not_full, 0);
     }
-    void push(const T &v) {
+    bool full(size_t add) { return q.size() >= cap || (!q.empty() && curw + add > maxw); }
+    /* false: cancelled, the item was NOT queued (caller keeps ownership) */
+    bool push(const T &v, size_t wt = 0) {
         pthread_mutex_lock(&mu);
-        if (q.size() >= cap) {
+        if (!cancelled && full(wt)) {
             double t = now_s();
-            while (q.size() >= cap) pthread_cond_wait(&not_full, &mu);
+            while (!cancelled && full(wt)) pthread_cond_wait(&not_full, &mu);
             wait_push += now_s() - t;
         }
-        q.push_back(v);
+        if (cancelled) { pthread_mutex_unlock(&mu); return false; }
+        q.push_back(v); w.push_back(wt); curw += wt;
         pthread_cond_signal(&not_empty);
         pthread_mutex_unlock(&mu);
+        return true;
     }
     void close() {
         pthread_mutex_lock(&mu); closed = true;
-        pthread_cond_broadcast(&not_empty); pthread_mutex_unlock(&mu);
+        pthread_cond_broadcast(&not_empty); pthread_cond_broadcast(&not_full); pthread_mutex_unlock(&mu);
     }
+    void cancel() {
+        pthread_mutex_lock(&mu); cancelled = true; closed = true;
+        pthread_cond_broadcast(&not_empty); pthread_cond_broadcast(&not_full); pthread_mutex_unlock(&mu);
+    }
+    bool is_cancelled() { pthread_mutex_lock(&mu); bool c = cancelled; pthread_mutex_unlock(&mu); return c; }
     bool pop(T &v) {   // false when closed and drained
         pthread_mutex_lock(&mu);
         if (q.empty() && !closed) {
@@ -74,7 +112,7 @@ template <class T> struct BQ {
             wait_pop += now_s() - t;
         }
         bool ok = !q.empty();
-        if (ok) { v = q.front(); q.pop_front(); pthread_cond_signal(&not_full); }
+        if (ok) { v = q.front(); q.pop_front(); curw -= w.front(); w.pop_front(); pthread_cond_broadcast(&not_full); }
         pthread_mutex_unlock(&mu);
         return ok;
     }
@@ -83,17 +121,36 @@ template <class T> struct BQ {
 struct Stream {
     void *ks;
     int copy_comment;
+    Gate *gate;
     BQ<Block*> q;
-    pthread_t th;
+    pthread_t th; bool started;
     double busy;           // total thread wall time (inflate+parse), s
     // consumer side
-    Block *cur; size_t idx;
-    Stream(void *k, int cc) : ks(k), copy_comment(cc), q(PIPEIO_QBLOCKS), busy(0), cur(0), idx(0) {}
-    bool next(bseq1_t *out) {
+    Block *cur; size_t idx; bool ended;
+    Stream(void *k, int cc, Gate *g) : ks(k), copy_comment(cc), gate(g), q(PIPEIO_QBLOCKS, PIPEIO_Q_BYTES), started(false), busy(0), cur(0), idx(0), ended(false) {}
+    ~Stream() { drain(); }
+    /* free everything unconsumed; call after the parser thread has been joined */
+    void drain() {
+        if (cur) {
+            for (size_t i = idx; i < cur->v.size(); ++i) if (cur->v[i].rc >= 0) free_rec(cur->v[i].r);
+            delete cur; cur = 0;
+        }
+        Block *b;
+        pthread_mutex_lock(&q.mu);
+        while (!q.q.empty()) { b = q.q.front(); q.q.pop_front(); free_block(b); }
+        pthread_mutex_unlock(&q.mu);
+    }
+    /* next kseq_read-equivalent event; after the end it keeps returning -1 */
+    void next(Ev *out) {
         for (;;) {
-            if (cur && idx < cur->size()) { *out = (*cur)[idx++]; return true; }
+            if (ended) { out->rc = -1; return; }
+            if (cur && idx < cur->v.size()) {
+                *out = cur->v[idx++];
+                if (out->rc == -1) ended = true;
+                return;
+            }
             delete cur; cur = 0; idx = 0;
-            if (!q.pop(cur)) return false;
+            if (!q.pop(cur)) { ended = true; }
         }
     }
 };
@@ -101,18 +158,28 @@ struct Stream {
 void *stream_thread(void *arg)
 {
     Stream *s = (Stream*) arg;
+    if (s->gate->wait() < 0) return 0;
     double t0 = now_s();
-    Block *b = new Block(); b->reserve(PIPEIO_BLOCK);
-    bseq1_t r;
-    while (bseq_read_one(s->ks, &r, s->copy_comment) >= 0) {
-        b->push_back(r);
-        if (b->size() >= PIPEIO_BLOCK) {
-            s->busy = now_s() - t0;
-            s->q.push(b);
-            b = new Block(); b->reserve(PIPEIO_BLOCK);
+    Block *b = new Block(); b->v.reserve(PIPEIO_BLOCK);
+    Ev e;
+    bool run = true;
+    while (run) {
+        memset(&e, 0, sizeof(e));
+        e.rc = bseq_read_one(s->ks, &e.r, s->copy_comment);
+        b->v.push_back(e);
+        if (e.rc >= 0)
+            b->bytes += (e.r.name ? strlen(e.r.name) : 0) + (e.r.comment ? strlen(e.r.comment) : 0) + 2 * (size_t) e.r.l_seq + 64;
+        else if (e.rc == -1) run = false;
+        if (!run || b->v.size() >= PIPEIO_BLOCK || b->bytes >= PIPEIO_BLOCK_BYTES) {
+            s->busy = now_s() - t0 - s->q.wait_push;
+            size_t wt = b->bytes;
+            if (!s->q.push(b, wt)) { free_block(b); b = 0; break; }   // cancelled
+            b = 0;
+            if (!run) break;
+            b = new Block(); b->v.reserve(PIPEIO_BLOCK);
         }
     }
-    if (!b->empty()) s->q.push(b); else delete b;
+    free_block(b);
     s->busy = now_s() - t0 - s->q.wait_push;
     s->q.close();
     return 0;
@@ -135,6 +202,7 @@ struct Ctx {
     Stream *s1, *s2;
     BQ<ktp_data_t*> *to_compute, *to_write;
     Tokens *tokens;
+    Gate *gate;
     double batcher_busy, batcher_wait;   // service time / blocked on parsers+tokens
     double writer_busy, writer_wait;
     double write_only, free_only;
@@ -145,6 +213,12 @@ void *batcher_thread(void *arg)
 {
     Ctx *c = (Ctx*) arg;
     ktp_aux_t *aux = c->aux;
+    if (c->gate->wait() < 0) { c->to_compute->close(); return 0; }
+    // Stock runs two pipeline workers; each empty read result (seqs == 0, which also
+    // happens after a malformed record at the start of a batch) retires one worker, and the
+    // pipeline ends when both are retired. Reproduce that: stop after PIPEIO_STOCK_WORKERS
+    // empty results, keep reading after fewer.
+    int empties = 0;
     for (;;) {
         double tw = now_s();
         c->tokens->acquire();
@@ -153,24 +227,33 @@ void *batcher_thread(void *arg)
         uint64_t tim = __rdtsc();
 
         int64_t size = 0, n = 0, m = 0;
-        bseq1_t *seqs = 0, r1, r2;
+        bseq1_t *seqs = 0;
+        Ev e1, e2;
         double blocked0 = c->s1->q.wait_pop + (c->s2 ? c->s2->q.wait_pop : 0);
-        while (c->s1->next(&r1)) {
-            if (c->s2 && !c->s2->next(&r2)) {
-                fprintf(stderr, "[W::%s] the 2nd file has fewer sequences.\n", "bseq_read_orig");
-                free(r1.name); free(r1.comment); free(r1.seq); free(r1.qual);
-                break;
+        for (;;) {   // same control flow as bseq_read_orig
+            c->s1->next(&e1);
+            if (e1.rc < 0) break;
+            if (c->s2) {
+                c->s2->next(&e2);
+                if (e2.rc < 0) {
+                    fprintf(stderr, "[W::%s] the 2nd file has fewer sequences.\n", "bseq_read_orig");
+                    free_rec(e1.r);
+                    break;
+                }
             }
             if (n + 2 > m) { m = m ? m << 1 : 256; seqs = (bseq1_t*) realloc(seqs, m * sizeof(bseq1_t)); }
-            r1.id = n; seqs[n++] = r1; size += r1.l_seq;
-            if (c->s2) { r2.id = n; seqs[n++] = r2; size += r2.l_seq; }
+            e1.r.id = n; seqs[n++] = e1.r; size += e1.r.l_seq;
+            if (c->s2) { e2.r.id = n; seqs[n++] = e2.r; size += e2.r.l_seq; }
             if (size >= aux->task_size && (n & 1) == 0) break;
         }
         if (size == 0) {
-            bseq1_t tmp;
-            if (c->s2 && c->s2->next(&tmp)) {
-                fprintf(stderr, "[W::%s] the 1st file has fewer sequences.\n", "bseq_read_orig");
-                free(tmp.name); free(tmp.comment); free(tmp.seq); free(tmp.qual);
+            Ev tmp;
+            if (c->s2) {
+                c->s2->next(&tmp);
+                if (tmp.rc >= 0) {
+                    fprintf(stderr, "[W::%s] the 1st file has fewer sequences.\n", "bseq_read_orig");
+                    free_rec(tmp.r);
+                }
             }
         }
         double blocked = c->s1->q.wait_pop + (c->s2 ? c->s2->q.wait_pop : 0) - blocked0;
@@ -181,7 +264,7 @@ void *batcher_thread(void *arg)
 
         fprintf(stderr, "[0000] read_chunk: %ld, work_chunk_size: %ld, nseq: %d\n",
                 aux->task_size, size, (int) n);
-        if (seqs == 0) { c->tokens->release(); break; }
+        if (seqs == 0) { c->tokens->release(); if (++empties >= PIPEIO_STOCK_WORKERS) break; continue; }
         {
             int64_t sz = 0;
             for (int i = 0; i < n; ++i) sz += seqs[i].l_seq;
@@ -191,6 +274,9 @@ void *batcher_thread(void *arg)
         d->n_seqs = (int) n; d->seqs = seqs;
         c->to_compute->push(d);
     }
+    // release parsers that may be blocked on full queues (e.g. unequal mate counts)
+    c->s1->q.cancel();
+    if (c->s2) c->s2->q.cancel();
     c->to_compute->close();
     return 0;
 }
@@ -199,6 +285,7 @@ void *writer_thread(void *arg)
 {
     Ctx *c = (Ctx*) arg;
     FILE *fp = c->aux->fp;
+    if (c->gate->wait() < 0) return 0;
     char *buf = (char*) malloc(WBUF_SZ);
     size_t used = 0;
     ktp_data_t *d;
@@ -240,7 +327,8 @@ void *writer_thread(void *arg)
 
 } // namespace
 
-/* Debug/measurement only: align nothing, emit unmapped records. */
+#ifdef BWAOPT_MEASURE
+/* Measurement builds only: align nothing, emit unmapped records. */
 static void fake_compute(ktp_data_t *d)
 {
     for (int i = 0; i < d->n_seqs; ++i) {
@@ -251,34 +339,58 @@ static void fake_compute(ktp_data_t *d)
     }
 }
 
-int pipeio_enabled(int no_mt_io, int argc_files, char **files)
+#endif
+
+/* Use the pipelined path only for regular-file inputs; anything streaming
+   (stdin, FIFO, /dev/stdin, process substitution, kopen command pipes) keeps
+   the stock pipeline. Decided from the opened descriptors. */
+int pipeio_enabled(int no_mt_io, int nfds, int *fds)
 {
     if (no_mt_io) return 0;
     const char *e = getenv("BWA_IO_STOCK");
     if (e && *e && *e != '0') return 0;
-    for (int i = 0; i < argc_files; ++i)
-        if (strcmp(files[i], "-") == 0) return 0;   // keep stock behaviour for stdin
+    for (int i = 0; i < nfds; ++i) {
+        struct stat st;
+        if (fds[i] < 0 || fstat(fds[i], &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+    }
     return 1;
 }
 
+/* Returns 0 on success. Returns non-zero if the pipeline could not be started;
+   in that case no input has been consumed and the caller falls back to the stock pipeline. */
 int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w)
 {
+#ifdef BWAOPT_MEASURE
     const char *sk = getenv("BWAOPT_SKIP_COMPUTE");
     bool skip = sk && *sk && *sk != '0';
-
-    Stream s1(aux->ks, aux->copy_comment);
-    Stream *s2 = aux->ks2 ? new Stream(aux->ks2, aux->copy_comment) : 0;
+#endif
+    Gate gate;
+    Stream s1(aux->ks, aux->copy_comment, &gate);
+    Stream *s2 = aux->ks2 ? new Stream(aux->ks2, aux->copy_comment, &gate) : 0;
     BQ<ktp_data_t*> toc(PIPEIO_MAX_LIVE), tow(PIPEIO_MAX_LIVE + 1);
     Tokens tokens(PIPEIO_MAX_LIVE);
     Ctx c; memset((void*)&c, 0, sizeof(c));
-    c.aux = aux; c.s1 = &s1; c.s2 = s2; c.to_compute = &toc; c.to_write = &tow; c.tokens = &tokens;
+    c.aux = aux; c.s1 = &s1; c.s2 = s2; c.to_compute = &toc; c.to_write = &tow; c.tokens = &tokens; c.gate = &gate;
 
     double tstart = now_s();
     pthread_t tb, tw;
-    pthread_create(&s1.th, 0, stream_thread, &s1);
-    if (s2) pthread_create(&s2->th, 0, stream_thread, s2);
-    pthread_create(&tb, 0, batcher_thread, &c);
-    pthread_create(&tw, 0, writer_thread, &c);
+    bool st_b = false, st_w = false;
+    bool ok = pthread_create(&s1.th, 0, stream_thread, &s1) == 0;
+    s1.started = ok;
+    if (ok && s2) { ok = pthread_create(&s2->th, 0, stream_thread, s2) == 0; s2->started = ok; }
+    if (ok) { ok = pthread_create(&tb, 0, batcher_thread, &c) == 0; st_b = ok; }
+    if (ok) { ok = pthread_create(&tw, 0, writer_thread, &c) == 0; st_w = ok; }
+    if (!ok) {
+        fprintf(stderr, "[W::pipeio] could not start I/O threads; using the stock pipeline\n");
+        gate.set(-1);
+        if (s1.started) pthread_join(s1.th, 0);
+        if (s2 && s2->started) pthread_join(s2->th, 0);
+        if (st_b) pthread_join(tb, 0);
+        if (st_w) pthread_join(tw, 0);
+        delete s2;
+        return 1;
+    }
+    gate.set(1);
 
     double pool_wait = 0, compute_busy = 0;
     ktp_data_t *d;
@@ -287,10 +399,13 @@ int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w)
         if (!toc.pop(d)) break;
         double t1 = now_s();
         pool_wait += t1 - t0;
+#ifdef BWAOPT_MEASURE
         if (skip) {
             fake_compute(d);
             aux->n_processed += d->n_seqs;
-        } else {
+        } else
+#endif
+        {
             d = kt_pipeline(aux, 1, d, opt, w);
         }
         compute_busy += now_s() - t1;
@@ -302,6 +417,7 @@ int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w)
     pthread_join(tw, 0);
     pthread_join(s1.th, 0);
     if (s2) pthread_join(s2->th, 0);
+    s1.drain(); if (s2) s2->drain();
     double total = now_s() - tstart;
 
     fprintf(stderr, "[P4-IO] batches %ld, total %.2fs, compute busy %.2fs, pool wait on reader %.2fs (%.3fs/batch, %.1f%%)\n",

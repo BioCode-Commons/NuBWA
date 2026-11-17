@@ -366,7 +366,7 @@ static void *ktp_worker(void *data)
 }
 
 extern int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w);
-extern int pipeio_enabled(int no_mt_io, int argc_files, char **files);
+extern int pipeio_enabled(int no_mt_io, int nfds, int *fds);
 
 static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads, int use_pipeio)
 {
@@ -475,10 +475,12 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads, int 
     w.nreads  = nreads;
     // w.memSize = nreads;
 
+    int pio_rc = 1;
     if (use_pipeio) {
         fprintf(stderr, "* Pipelined I/O: parser per input file + batcher + writer\n\n");
-        pipeio_run(aux, opt, w);
-    } else {
+        pio_rc = pipeio_run(aux, opt, w);   // non-zero: not started, input untouched
+    }
+    if (pio_rc != 0) {
     aux_.n_workers = p_nt;
     aux_.n_steps = n_steps;
     aux_.shared = aux;
@@ -960,8 +962,8 @@ int main_mem(int argc, char *argv[])
 
     /* Relay process function */
     {
-        char *in_files[2] = { argv[optind + 1], aux.ks2 ? argv[optind + 2] : (char*)"x" };
-        process(&aux, fp, fp2, no_mt_io? 1:2, pipeio_enabled(no_mt_io, aux.ks2 ? 2 : 1, in_files));
+        int in_fds[2] = { fd, aux.ks2 ? fd2 : -1 };
+        process(&aux, fp, fp2, no_mt_io? 1:2, pipeio_enabled(no_mt_io, aux.ks2 ? 2 : 1, in_fds));
     }
 
     tprof[PROCESS][0] += __rdtsc() - tim;
