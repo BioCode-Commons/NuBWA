@@ -74,6 +74,18 @@ static inline void kseq2bseq1(const kseq_t *ks, bseq1_t *s)
     s->l_seq = strlen(s->seq);
 }
 
+/* Read and convert one record exactly as bseq_read_orig does (P4 pipelined I/O).
+   Returns 0 on success, <0 at end of input. The id field is left to the caller. */
+int bseq_read_one(void *ks_, bseq1_t *s, int copy_comment)
+{
+    kseq_t *ks = (kseq_t*)ks_;
+    if (kseq_read(ks) < 0) return -1;
+    trim_readno(&ks->name);
+    kseq2bseq1(ks, s);
+    if (!copy_comment) { free(s->comment); s->comment = 0; }
+    return 0;
+}
+
 /* Customized for MPI processing */
 bseq1_t *bseq_read(int64_t chunk_size, int *n_, void *ks1_, void *ks2_,
                    FILE* fpp, int len, int64_t *s)
