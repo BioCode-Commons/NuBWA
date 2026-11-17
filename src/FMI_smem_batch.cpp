@@ -51,6 +51,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 #include <vector>
 #include "FMI_search.h"
 
@@ -97,11 +98,20 @@ namespace {
 enum { KIND_ALLPOS = 0, KIND_ONEPOS = 1, KIND_SEED = 2 };
 enum { PH_FWD = 0, PH_BWD = 1 };
 
+// Pass 1: one non-empty SMEM search ("round") of a read: its ordinal among
+// the read's rounds and the number of SMEMs it produced.
+struct RoundRec {
+    int32_t round;
+    int32_t count;
+};
+
 struct SmemSlot {
     SMEM smem;              // current forward SMEM / pass-3 seed
-    SMEM *prev;             // per-slot prev array (max_readlength + 1)
+    SMEM *prev;             // prev array (passes 1/2), sized for the current item
     std::vector<SMEM> *out; // per-slot outputs of the current item
-    std::vector<int32_t> *rounds; // pass 1: per-round output counts of the current read
+    std::vector<RoundRec> *rounds; // pass 1: non-empty rounds of the current read
+    int32_t sid;            // index of this slot's buffers in SmemScratch
+    int32_t round;          // pass 1: ordinal of the current round
     int32_t numPrev;
     int32_t item;
     int32_t rid;
@@ -115,19 +125,50 @@ struct SmemSlot {
     int32_t roundStart;     // pass 1: out->size() at the start of the current round
 };
 
+// Per-thread scratch, kept across blocks (kt_for recreates the worker threads
+// for every batch, so this lives for one batch) but trimmed to
+// SMEM_SCRATCH_BUDGET bytes after every call.
+#define SMEM_SCRATCH_BUDGET (4L << 20)
+
+template<typename T> static inline size_t vbytes(const std::vector<T> &v)
+{
+    return v.capacity() * sizeof(T);
+}
+template<typename T> static inline void vfree(std::vector<T> &v)
+{
+    std::vector<T>().swap(v);
+}
+
 struct SmemScratch {
-    std::vector<SMEM> prevBuf;
+    std::vector<std::vector<SMEM> > slotPrev;     // passes 1/2 only, sized per item
     std::vector<std::vector<SMEM> > slotOut;
-    std::vector<std::vector<int32_t> > slotRounds;
+    std::vector<std::vector<RoundRec> > slotRounds; // pass 1 only
     std::vector<SMEM> arena;        // finished items' outputs, contiguous per item
     std::vector<int64_t> itemStart; // per item: start in arena
     std::vector<int32_t> itemCount; // per item: #outputs
-    std::vector<int32_t> roundArena;    // pass 1: per-round counts, contiguous per read
-    std::vector<int32_t> itemRoundStart;
-    std::vector<int32_t> itemNumRounds;
-    std::vector<int32_t> activeList;
-    std::vector<int64_t> cursor;
-    std::vector<int32_t> roundCursor;
+    std::vector<RoundRec> roundArena;    // pass 1: non-empty rounds, contiguous per read
+    std::vector<int32_t> itemRoundStart; // pass 1
+    std::vector<int32_t> itemNumRounds;  // pass 1
+    std::vector<int32_t> activeList;     // pass 1 emission
+    std::vector<int64_t> cursor;         // pass 1 emission
+    std::vector<int32_t> roundCursor;    // pass 1 emission
+
+    size_t bytes() const {
+        size_t b = vbytes(slotPrev) + vbytes(slotOut) + vbytes(slotRounds) + vbytes(arena) +
+                   vbytes(itemStart) + vbytes(itemCount) + vbytes(roundArena) +
+                   vbytes(itemRoundStart) + vbytes(itemNumRounds) + vbytes(activeList) +
+                   vbytes(cursor) + vbytes(roundCursor);
+        for (size_t i = 0; i < slotPrev.size(); i++) b += vbytes(slotPrev[i]);
+        for (size_t i = 0; i < slotOut.size(); i++) b += vbytes(slotOut[i]);
+        for (size_t i = 0; i < slotRounds.size(); i++) b += vbytes(slotRounds[i]);
+        return b;
+    }
+    void trim() {
+        if (bytes() <= (size_t)SMEM_SCRATCH_BUDGET) return;
+        vfree(slotPrev); vfree(slotOut); vfree(slotRounds); vfree(arena);
+        vfree(itemStart); vfree(itemCount); vfree(roundArena); vfree(itemRoundStart);
+        vfree(itemNumRounds); vfree(activeList); vfree(cursor); vfree(roundCursor);
+    }
 };
 
 thread_local SmemScratch tls_smem;
@@ -249,27 +290,37 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
     const int K = smem_batch_k();
     const CP_OCC *cp = cp_occ;
 
-    if ((int64_t)S.prevBuf.size() < (int64_t)K * (max_readlength + 1))
-        S.prevBuf.resize((size_t)K * (max_readlength + 1));
-    if ((int)S.slotOut.size() < K) {
-        S.slotOut.resize(K);
-        S.slotRounds.resize(K);
-    }
+    (void)max_readlength;  // prev arrays are sized per item
+    if ((int)S.slotOut.size() < K) S.slotOut.resize(K);
+    if (KIND != KIND_SEED && (int)S.slotPrev.size() < K) S.slotPrev.resize(K);
+    if (KIND == KIND_ALLPOS && (int)S.slotRounds.size() < K) S.slotRounds.resize(K);
     S.arena.clear();
-    S.roundArena.clear();
     if ((int)S.itemStart.size() < numItems) {
         S.itemStart.resize(numItems);
         S.itemCount.resize(numItems);
-        S.itemRoundStart.resize(numItems);
-        S.itemNumRounds.resize(numItems);
+    }
+    if (KIND == KIND_ALLPOS) {
+        S.roundArena.clear();
+        if ((int)S.itemRoundStart.size() < numItems) {
+            S.itemRoundStart.resize(numItems);
+            S.itemNumRounds.resize(numItems);
+        }
     }
 
     SmemSlot slots[SMEM_BATCH_K_MAX];
     for (int s = 0; s < K; s++) {
-        slots[s].prev = &S.prevBuf[(size_t)s * (max_readlength + 1)];
+        slots[s].sid = s;
+        slots[s].prev = NULL;
         slots[s].out = &S.slotOut[s];
-        slots[s].rounds = &S.slotRounds[s];
+        slots[s].rounds = (KIND == KIND_ALLPOS) ? &S.slotRounds[s] : NULL;
     }
+    // prev[] holds at most one entry per forward step from x plus the final
+    // SMEM: (len - x) + 1 entries.
+    auto ensurePrev = [&](SmemSlot &t, int32_t need) {
+        std::vector<SMEM> &v = S.slotPrev[t.sid];
+        if ((int64_t)v.size() < (int64_t)need) v.resize(need);
+        t.prev = v.data();
+    };
 
     // ------------------------------------------------------------------
     // State-machine helpers.  Each "prepare" function either issues the
@@ -486,7 +537,14 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
     // the next one.  Returns true when the read is completely done.
     auto allPosContinue = [&](SmemSlot &t) -> bool {
         for (;;) {
-            t.rounds->push_back((int32_t)(t.out->size() - t.roundStart));
+            int32_t c = (int32_t)(t.out->size() - t.roundStart);
+            if (c > 0) {
+                RoundRec rr;
+                rr.round = t.round;
+                rr.count = c;
+                t.rounds->push_back(rr);
+            }
+            t.round++;
             t.roundStart = (int32_t)t.out->size();
             t.x = t.nextX;
             if (t.x >= t.len) return true;
@@ -517,6 +575,7 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             t.offset = query_cum_len_ar[rid];
             t.minIntv = intv_array[it];
             t.x = query_pos_array[it];
+            ensurePrev(t, (t.len > t.x ? t.len - t.x : 0) + 1);
             return startOnePos(t);
         } else {
             t.rid = it;
@@ -526,7 +585,9 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             if (KIND == KIND_ALLPOS) {
                 t.rounds->clear();
                 t.roundStart = 0;
+                t.round = 0;
                 t.x = 0;
+                ensurePrev(t, t.len + 1);
                 if (t.x >= t.len) return true;
                 if (!startOnePos(t)) return false;
                 return allPosContinue(t);
@@ -582,37 +643,46 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
     int64_t n = *numOut;
     const SMEM *arena = S.arena.data();
     if (KIND == KIND_ALLPOS) {
-        // Round-major, read order within a round.
+        // Round-major, read order within a round.  Only non-empty rounds
+        // are stored; r walks the distinct round ordinals in increasing order.
         S.activeList.clear();
         if ((int)S.cursor.size() < numItems) {
             S.cursor.resize(numItems);
             S.roundCursor.resize(numItems);
         }
+        const RoundRec *ra = S.roundArena.data();
+        int32_t r = INT32_MAX;
         for (int32_t i = 0; i < numItems; i++) {
             if (S.itemNumRounds[i] > 0) {
                 S.activeList.push_back(i);
                 S.cursor[i] = S.itemStart[i];
                 S.roundCursor[i] = S.itemRoundStart[i];
+                if (ra[S.itemRoundStart[i]].round < r) r = ra[S.itemRoundStart[i]].round;
             }
         }
         int32_t *al = S.activeList.data();
         int32_t numActive = (int32_t)S.activeList.size();
         while (numActive > 0) {
             int32_t tail = 0;
+            int32_t nextR = INT32_MAX;
             for (int32_t h = 0; h < numActive; h++) {
                 int32_t i = al[h];
                 int32_t rc = S.roundCursor[i];
-                int32_t c = S.roundArena[rc];
-                if (c > 0) {
+                if (ra[rc].round == r) {
+                    int32_t c = ra[rc].count;
                     memcpy(&matchArray[n], &arena[S.cursor[i]], c * sizeof(SMEM));
                     n += c;
                     S.cursor[i] += c;
+                    rc++;
+                    S.roundCursor[i] = rc;
                 }
-                S.roundCursor[i] = rc + 1;
-                if (rc + 1 < S.itemRoundStart[i] + S.itemNumRounds[i])
+                if (rc < S.itemRoundStart[i] + S.itemNumRounds[i]) {
                     al[tail++] = i;
+                    if (ra[rc].round < nextR) nextR = ra[rc].round;
+                }
             }
             numActive = tail;
+            r = nextR;
         }
     } else {
         for (int32_t i = 0; i < numItems; i++) {
@@ -624,6 +694,7 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         }
     }
     *numOut = n;
+    S.trim();
 }
 
 #define SMEM_DISPATCH(KIND_, ...)                                   \
