@@ -2846,6 +2846,33 @@ static BandedPairWiseSW &bsw_get(int tid, int side, const mem_opt_t *opt)
 }
 
 
+// Order of the tasks given to the 8/16-bit kernels: by (len2 / 4, len1)
+// instead of stock's len1 alone.  Lanes of one SIMD group then have similar
+// query lengths and therefore similar bands, so fewer computed lane-cells are
+// outside a lane's band (about 14% less kernel time on GRCh38 tasks).  Exact:
+// a task's result does not depend on the other tasks of its group (F[ncol]
+// is zeroed, see smithWaterman512_16), and the post-processing of each task
+// only touches that task's alignment.
+// On the second band try, stock passes pairArray == tempArray (the retries
+// are collected in seqPairArrayAux).  Stock's len1 sort is harmless there
+// because the retries are already in len1 order; here they are not, so a
+// separate scratch array is used.
+int bsw_sort_stock_order = 0;
+std::atomic<long> bsw_second_try_tasks(0);   // tasks extended again with w << 1 (tests)   // tests (test/bsw/lazy_test): 1 = stock order and aliasing
+inline void sortPairsQlen(SeqPair *pairArray, int32_t count, SeqPair *tempArray, int32_t *hist)
+{
+    if (bsw_sort_stock_order) { sortPairsLen(pairArray, count, tempArray, hist); return; }
+    std::vector<SeqPair> scratch;
+    if (tempArray == pairArray) { scratch.resize(count); tempArray = scratch.data(); }
+    sortPairsLen(pairArray, count, tempArray, hist);        // by len1 (stable)
+    const int nb = (MAX_SEQ_LEN16 >> 2) + 1;                // hist has >= nb + 1 entries
+    for (int i = 0; i <= nb; i++) hist[i] = 0;
+    for (int i = 0; i < count; i++) hist[(pairArray[i].len2 >> 2) + 1]++;
+    for (int i = 1; i <= nb; i++) hist[i] += hist[i - 1];
+    for (int i = 0; i < count; i++) tempArray[hist[pairArray[i].len2 >> 2]++] = pairArray[i];
+    for (int i = 0; i < count; i++) pairArray[i] = tempArray[i];
+}
+
 /* Restructured BSW parent function */
 #define FAC 8
 #define PFD 2
@@ -3326,7 +3353,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
 #if ((!__AVX512BW__) && (!__AVX2__) && (!__SSE2__))
         bswLeft.scalarBandedSWAWrapper(pair_ar, seqBufLeftRef, seqBufLeftQer, nump, nthreads, w);
 #else
-        sortPairsLen(pair_ar, nump, seqPairArrayAux, hist);
+        sortPairsQlen(pair_ar, nump, seqPairArrayAux, hist);
         bswLeft.getScores16(pair_ar,
                             seqBufLeftRef,
                             seqBufLeftQer,
@@ -3337,6 +3364,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
         bsw_dump(opt, 0, 16, w, pair_ar, nump, seqBufLeftRef, seqBufLeftQer);
 
         tprof[PE5][tid] += nump;
+        if (i > 0) bsw_second_try_tasks.fetch_add(nump, std::memory_order_relaxed);
         tprof[PE6][tid] ++;
         // tprof[MEM_ALN2_B][tid] += __rdtsc() - tim;
 
@@ -3396,7 +3424,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
 #if ((!__AVX512BW__) && (!__AVX2__) && (!__SSE2__))
         bswLeft.scalarBandedSWAWrapper(pair_ar, seqBufLeftRef, seqBufLeftQer, nump, nthreads, w);
 #else
-        sortPairsLen(pair_ar, nump, seqPairArrayAux, hist);
+        sortPairsQlen(pair_ar, nump, seqPairArrayAux, hist);
         bswLeft.getScores8(pair_ar,
                            seqBufLeftRef,
                            seqBufLeftQer,
@@ -3407,6 +3435,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
         bsw_dump(opt, 0, 8, w, pair_ar, nump, seqBufLeftRef, seqBufLeftQer);
 
         tprof[PE1][tid] += nump;
+        if (i > 0) bsw_second_try_tasks.fetch_add(nump, std::memory_order_relaxed);
         tprof[PE2][tid] ++;
         // tprof[MEM_ALN2_D][tid] += __rdtsc() - tim;
 
@@ -3542,7 +3571,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
 #if ((!__AVX512BW__) && (!__AVX2__) && (!__SSE2__))
         bswRight.scalarBandedSWAWrapper(pair_ar, seqBufRightRef, seqBufRightQer, nump, nthreads, w);
 #else
-        sortPairsLen(pair_ar, nump, seqPairArrayAux, hist);
+        sortPairsQlen(pair_ar, nump, seqPairArrayAux, hist);
         bswRight.getScores16(pair_ar,
                              seqBufRightRef,
                              seqBufRightQer,
@@ -3553,6 +3582,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
         bsw_dump(opt, 1, 16, w, pair_ar, nump, seqBufRightRef, seqBufRightQer);
 
         tprof[PE7][tid] += nump;
+        if (i > 0) bsw_second_try_tasks.fetch_add(nump, std::memory_order_relaxed);
         tprof[PE8][tid] ++;
         // tprof[MEM_ALN2_C][tid] += __rdtsc() - tim;
 
@@ -3614,7 +3644,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
 #if ((!__AVX512BW__) && (!__AVX2__) && (!__SSE2__))
         bswRight.scalarBandedSWAWrapper(pair_ar, seqBufRightRef, seqBufRightQer, nump, nthreads, w);
 #else
-        sortPairsLen(pair_ar, nump, seqPairArrayAux, hist);
+        sortPairsQlen(pair_ar, nump, seqPairArrayAux, hist);
         bswRight.getScores8(pair_ar,
                             seqBufRightRef,
                             seqBufRightQer,
@@ -3625,6 +3655,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
         bsw_dump(opt, 1, 8, w, pair_ar, nump, seqBufRightRef, seqBufRightQer);
 
         tprof[PE3][tid] += nump;
+        if (i > 0) bsw_second_try_tasks.fetch_add(nump, std::memory_order_relaxed);
         tprof[PE4][tid] ++;
         // tprof[MEM_ALN2_E][tid] += __rdtsc() - tim;
         int num = 0;

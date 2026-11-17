@@ -17,6 +17,7 @@
 #include <string.h>
 #include <vector>
 #include <string>
+#include <array>
 #include <random>
 #include <algorithm>
 #include <string>
@@ -430,6 +431,67 @@ static int synth(uint64_t seed, long nbatches)
     return (bad || bad_state) ? 1 : 0;
 }
 
+// Regrouping experiment: run every 8/16-bit batch through the src/ kernel in
+// two task orders, the stock one (sorted by len1) and order <key>, timing
+// both interleaved and checking that every task gets the same result.
+//   key 1: (len2, len1)   key 2: (len2 / 8, len1)   key 3: (len1 / 16, len2)
+//   key 4: (len2 / 4, len1)   key 5: (min(len2, len1) / 8, len1)
+static bool regroup_less(int key, const Task *a, const Task *b)
+{
+    auto k = [key](const Task *t) -> std::pair<long, long> {
+        switch (key) {
+        case 1: return {t->len2, t->len1};
+        case 2: return {t->len2 / 8, t->len1};
+        case 3: return {t->len1 / 16, t->len2};
+        case 4: return {t->len2 / 4, t->len1};
+        case 5: return {std::min(t->len2, t->len1) / 8, t->len1};
+        case 6: return {t->len2 / 2, t->len1};
+        case 7: return {t->len2 / 16, t->len1};
+        case 8: return {(long)t->len2 * 1000 / (t->len1 + 1), t->len1};  // query/reference ratio
+        default: return {t->len1, 0};
+        }
+    };
+    return k(a) < k(b);
+}
+
+static int regroup(const char *path, int key, int bitsel, long maxtasks)
+{
+    FILE *f = open_dump(path);
+    Batch b;
+    long n = 0, bad = 0, tot = 0;
+    double tt[2] = {0, 0};
+    while (read_batch(f, b) && n < maxtasks) {
+        if (b.bits == 0 || (bitsel && b.bits != bitsel)) continue;
+        n += b.t.size();
+        std::vector<const Task *> v0, v1;
+        for (auto &t : b.t) v0.push_back(&t);
+        v1 = v0;
+        std::stable_sort(v1.begin(), v1.end(), [key](const Task *x, const Task *y) { return regroup_less(key, x, y); });
+        int par[8]; params(b.side, par);
+        Packed p0, p1; p0.build(v0); p1.build(v1);
+        for (int q = 0; q < 2; q++) {
+            int which = (q + n) & 1;
+            Packed &pk = which ? p1 : p0;
+            auto t0 = std::chrono::steady_clock::now();
+            new_run(par, b.bits, b.w, pk.p.data(), pk.n, pk.ref.data(), pk.qer.data());
+            tt[which] += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        }
+        // same result per task
+        std::vector<std::array<int, 6>> r0(b.t.size());
+        for (int i = 0; i < p0.n; i++) p0.out(i, r0[v0[i] - &b.t[0]].data());
+        for (int i = 0; i < p1.n; i++) {
+            int o[6]; p1.out(i, o);
+            if (memcmp(o, r0[v1[i] - &b.t[0]].data(), sizeof(o)) && bad++ < 10)
+                fprintf(stderr, "REGROUP differs: len1 %d len2 %d\n", v1[i]->len1, v1[i]->len2);
+        }
+        tot += p1.n;
+    }
+    fclose(f);
+    printf("regroup key %d bits %d: tasks %ld, len1 order %.3f s, key order %.3f s (%.3f), result mismatches %ld\n",
+           key, bitsel, tot, tt[0], tt[1], tt[1] / tt[0], bad);
+    return bad ? 1 : 0;
+}
+
 // Deterministic regressions: signed-wrap parameter cases, scores at the
 // routing bounds, the longest 16-bit query, F[ncol] = 0 at ncol = 32767.
 static int regress()
@@ -545,6 +607,8 @@ int main(int argc, char **argv)
 
     if (argc >= 3 && !strcmp(argv[1], "stats")) return stats(argv[2]);
     if (argc >= 2 && !strcmp(argv[1], "regress")) return regress();
+    if (argc >= 4 && !strcmp(argv[1], "regroup"))
+        return regroup(argv[2], atoi(argv[3]), argc > 4 ? atoi(argv[4]) : 0, argc > 5 ? atol(argv[5]) : 1L << 40);
     if (argc >= 3 && !strcmp(argv[1], "verify")) return verify(argv[2], argc > 3 && !strcmp(argv[3], "indep"));
     if (argc >= 4 && !strcmp(argv[1], "bench"))
         return bench(argv[2], argv[3], argc > 4 ? atoi(argv[4]) : 1, argc > 5 ? atol(argv[5]) : 1L << 40);

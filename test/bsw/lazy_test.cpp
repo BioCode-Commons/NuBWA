@@ -23,6 +23,9 @@
 
 uint64_t proc_freq, tprof[LIM_R][LIM_C], prof[LIM_R];
 extern int bsw_lazy_test_waves;
+extern int bsw_sort_stock_order;
+#include <atomic>
+extern std::atomic<long> bsw_second_try_tasks;
 
 int main(int argc, char **argv)
 {
@@ -56,7 +59,9 @@ int main(int argc, char **argv)
     mmc.wsize[0] = wsize;
     mmc.lim[0] = (int32_t *)_mm_malloc((BATCH_SIZE + 32) * sizeof(int32_t), 64);
 
-    const int waves[] = {0, 1, 2, 3, 5};   // 0 = default path
+    // mode 0: stock schedule and stock task order (the reference);
+    // modes 1..5: (len2/4, len1) task order with 0, 1, 2, 3, 5 lazy waves
+    const int waves[] = {0, 0, 1, 2, 3, 5};
     long nreads = 0, nseeds = 0, npurged = 0, bad = 0, nregs = 0;
     for (long bi = 0; bi < nbatches; bi++) {
         int nseq = 1 + rng() % 200;
@@ -70,8 +75,13 @@ int main(int argc, char **argv)
             int64_t pos;
             do { pos = 1000 + rng() % (l_pac - 2000); } while (0);
             std::string q(L, 0);
-            for (int i = 0; i < L; i++) {
-                int b = ref[pos + i];
+            // some reads carry a large deletion / insertion (alignments then
+            // move far off the diagonal: second band try with w = 200)
+            int gap = rng() % 4 == 0 ? 60 + rng() % 70 : 0, gpos = L / 3 + rng() % (L / 3);
+            bool ins = rng() & 1;
+            for (int i = 0, r = 0; i < L; i++, r++) {
+                if (gap && i == gpos) { if (ins) { for (int g = 0; g < gap && i < L; g++, i++) q[i] = rng() % 4; if (i >= L) break; } else r += gap; }
+                int b = ref[pos + r];
                 if (b > 3 || rng() % 25 == 0) b = rng() % 4;
                 q[i] = b;
             }
@@ -117,6 +127,7 @@ int main(int argc, char **argv)
         std::vector<std::vector<mem_alnreg_t>> base;
         for (int wi = 0; wi < (int)(sizeof(waves) / sizeof(waves[0])); wi++) {
             bsw_lazy_test_waves = waves[wi];
+            bsw_sort_stock_order = wi == 0;
             std::vector<std::vector<std::vector<mem_seed_t>>> sd = seeds;
             std::vector<mem_chain_v> cv(nseq);
             std::vector<std::vector<mem_chain_t>> cc = chains;
@@ -152,8 +163,9 @@ int main(int argc, char **argv)
             }
         }
     }
-    printf("lazy_test: %ld batches, %ld reads, %ld seeds, %ld purged; waves 1,2,3,5 vs default: %ld differing reads\n",
-           nbatches, nreads, nseeds, npurged, bad);
+    printf("lazy_test: %ld batches, %ld reads, %ld seeds, %ld purged, %ld second band tries; "
+           "new task order with 0/1/2/3/5 lazy waves vs stock order and schedule: %ld differing reads\n",
+           nbatches, nreads, nseeds, npurged, (long)bsw_second_try_tasks, bad);
     printf("%s\n", bad ? "LAZY TEST FAILED" : "LAZY TEST OK");
     return bad ? 1 : 0;
 }
