@@ -2446,14 +2446,41 @@ void BandedPairWiseSW::smithWaterman512_8(uint8_t seq1SoA[],
     r.ambp = _mm512_set1_epi8(-this->w_ambig);
     r.match_s = match512; r.mismatch_s = mismatch512; r.ambig_s = w_ambig_512;
     r.oe_ins = oe_ins512; r.e_ins = e_ins512; r.oe_del = oe_del512; r.e_del = e_del512;
-    // Fast modes need non-negative penalties that fit the lane type (the
-    // saturating subtractions treat them as unsigned); otherwise stock arithmetic.
-    const bool generic = !(this->w_match >= 0 && this->w_mismatch <= 0 && this->w_ambig <= 0 &&
-                           this->e_ins >= 0 && this->o_ins + this->e_ins >= 0 &&
-                           this->e_del >= 0 && this->o_del + this->e_del >= 0 &&
-                           this->w_match <= 127 && -this->w_mismatch <= 127 && -this->w_ambig <= 127 &&
-                           this->o_ins + this->e_ins <= 127 && this->o_del + this->e_del <= 127 &&
-                           this->e_ins <= 127 && this->e_del <= 127);
+    // The fast modes (unsigned saturating arithmetic, see bsw8_cols) equal the stock
+    // signed wrapping arithmetic only if no stock intermediate wraps.  The
+    // parameters must be non-negative and fit the lane type, and:
+    //  - m11 - (o+e) >= -128: m11 >= 1 - mismatch (or 1 - ambig) when h00 > 0;
+    //  - per lane, no value exceeds 127: every H/E/F value is at most the
+    //    largest boundary value that enters the arithmetic (H_h rows 0..ncol,
+    //    H_v rows 0..nrow-1; H_v[nrow] is only stored) plus match times the
+    //    number of matches on a path, at most min(len1, len2) (padding bases
+    //    and N never count as matches).  The boundary rows are taken from
+    //    memory, so a stock wrap during their initialisation is accounted for.
+    // Otherwise the group runs in generic mode, which is the stock arithmetic.
+    bool generic = !(this->w_match >= 0 && this->w_mismatch <= 0 && this->w_ambig <= 0 &&
+                     this->e_ins >= 0 && this->o_ins + this->e_ins >= 0 &&
+                     this->e_del >= 0 && this->o_del + this->e_del >= 0 &&
+                     this->w_match <= 127 && -this->w_mismatch <= 127 && -this->w_ambig <= 127 &&
+                     this->o_ins + this->e_ins <= 127 && this->o_del + this->e_del <= 127 &&
+                     this->e_ins <= 127 && this->e_del <= 127 &&
+                     1 - (-this->w_mismatch) - (this->o_ins + this->e_ins) >= -128 &&
+                     1 - (-this->w_mismatch) - (this->o_del + this->e_del) >= -128 &&
+                     1 - (-this->w_ambig) - (this->o_ins + this->e_ins) >= -128 &&
+                     1 - (-this->w_ambig) - (this->o_del + this->e_del) >= -128);
+    if (!generic)
+    {
+        __m512i m0 = zero512;
+        for (int rr = 0; rr <= ncol; rr++)
+            m0 = _mm512_max_epi8(m0, _mm512_load_si512((__m512i *)(H_h + rr * SIMD_WIDTH8)));
+        for (int rr = 0; rr < nrow; rr++)
+            m0 = _mm512_max_epi8(m0, _mm512_load_si512((__m512i *)(H_v + rr * SIMD_WIDTH8)));
+        int8_t m0a[SIMD_WIDTH8] __attribute__((aligned(64)));
+        _mm512_store_si512((__m512i *) m0a, m0);
+        for (int l = 0; l < SIMD_WIDTH8 && !generic; l++) {
+            int ml = p[l].len1 < p[l].len2 ? p[l].len1 : p[l].len2;
+            if (m0a[l] < 0 || (int64_t)m0a[l] + (int64_t)this->w_match * ml > 127) generic = true;
+        }
+    }
     const bool sameoe = this->o_ins + this->e_ins == this->o_del + this->e_del;
     bool qamb = false;  // any ambiguous query base in this group
     {
@@ -3040,13 +3067,27 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
 //  - GS: the gscore/max_ie update, which the stock loop runs for j >= minq.
 // ---------------------------------------------------------------------------
 #ifdef BSW_STATS
+#include <mutex>
 // Opt-in (compile with -DBSW_STATS) work counters of smithWaterman512_16, for
 // test/bsw/bsw_test stats: see BSW16_STAT_* below.
+// Counted per thread; a thread's counts are added to bsw16_stat when it exits
+// or calls bsw16_stat_flush().
 uint64_t bsw16_stat[16];
+static std::mutex bsw16_stat_mu;
+struct Bsw16StatTL {
+    uint64_t v[16] = {0};
+    void flush() {
+        std::lock_guard<std::mutex> g(bsw16_stat_mu);
+        for (int k = 0; k < 16; k++) { bsw16_stat[k] += v[k]; v[k] = 0; }
+    }
+    ~Bsw16StatTL() { flush(); }
+};
+static thread_local Bsw16StatTL bsw16_tl;
+void bsw16_stat_flush() { bsw16_tl.flush(); }
 enum { BSW16_STAT_GROUPS, BSW16_STAT_ROWS, BSW16_STAT_ROWS_DEAD, BSW16_STAT_COLS,
        BSW16_STAT_COLS_DEAD, BSW16_STAT_TRIM, BSW16_STAT_NARROW, BSW16_STAT_HEADTAIL,
        BSW16_STAT_LANE_LIVE, BSW16_STAT_ROWS_MAX };
-#define BSW16_STAT(k, v) (bsw16_stat[k] += (v))
+#define BSW16_STAT(k, v) (bsw16_tl.v[k] += (v))
 #else
 #define BSW16_STAT(k, v) ((void)0)
 #endif
@@ -3230,8 +3271,10 @@ void BandedPairWiseSW::smithWaterman512_16(uint16_t seq1SoA[],
     // update with end = nend = ncol) before any row writes it, so the result
     // depends on what an earlier group or allocation left there.
     // bsw_fncol_zero = 1 zeroes it: results then depend only on the task.
-    for(j = 0; j < ncol + bsw_fncol_zero; j++)
+    for(j = 0; j < ncol; j++)
         _mm512_store_si512((__m512i *)(F + j * SIMD_WIDTH16), zero512);
+    if (bsw_fncol_zero)
+        _mm512_store_si512((__m512i *)(F + (int32_t) ncol * SIMD_WIDTH16), zero512);
 
     // Constants of the column loop (bsw16_cols).
     Bsw16Row r;
@@ -3241,14 +3284,41 @@ void BandedPairWiseSW::smithWaterman512_16(uint16_t seq1SoA[],
     r.ambp = _mm512_set1_epi16(-this->w_ambig);
     r.match_s = match512; r.mismatch_s = mismatch512; r.ambig_s = w_ambig_512;
     r.oe_ins = oe_ins512; r.e_ins = e_ins512; r.oe_del = oe_del512; r.e_del = e_del512;
-    // Fast modes need non-negative penalties that fit the lane type (the
-    // saturating subtractions treat them as unsigned); otherwise stock arithmetic.
-    const bool generic = !(this->w_match >= 0 && this->w_mismatch <= 0 && this->w_ambig <= 0 &&
-                           this->e_ins >= 0 && this->o_ins + this->e_ins >= 0 &&
-                           this->e_del >= 0 && this->o_del + this->e_del >= 0 &&
-                           this->w_match <= 32767 && -this->w_mismatch <= 32767 && -this->w_ambig <= 32767 &&
-                           this->o_ins + this->e_ins <= 32767 && this->o_del + this->e_del <= 32767 &&
-                           this->e_ins <= 32767 && this->e_del <= 32767);
+    // The fast modes (unsigned saturating arithmetic, see bsw16_cols) equal the stock
+    // signed wrapping arithmetic only if no stock intermediate wraps.  The
+    // parameters must be non-negative and fit the lane type, and:
+    //  - m11 - (o+e) >= -32768: m11 >= 1 - mismatch (or 1 - ambig) when h00 > 0;
+    //  - per lane, no value exceeds 32767: every H/E/F value is at most the
+    //    largest boundary value that enters the arithmetic (H_h rows 0..ncol,
+    //    H_v rows 0..nrow-1; H_v[nrow] is only stored) plus match times the
+    //    number of matches on a path, at most min(len1, len2) (padding bases
+    //    and N never count as matches).  The boundary rows are taken from
+    //    memory, so a stock wrap during their initialisation is accounted for.
+    // Otherwise the group runs in generic mode, which is the stock arithmetic.
+    bool generic = !(this->w_match >= 0 && this->w_mismatch <= 0 && this->w_ambig <= 0 &&
+                     this->e_ins >= 0 && this->o_ins + this->e_ins >= 0 &&
+                     this->e_del >= 0 && this->o_del + this->e_del >= 0 &&
+                     this->w_match <= 32767 && -this->w_mismatch <= 32767 && -this->w_ambig <= 32767 &&
+                     this->o_ins + this->e_ins <= 32767 && this->o_del + this->e_del <= 32767 &&
+                     this->e_ins <= 32767 && this->e_del <= 32767 &&
+                     1 - (-this->w_mismatch) - (this->o_ins + this->e_ins) >= -32768 &&
+                     1 - (-this->w_mismatch) - (this->o_del + this->e_del) >= -32768 &&
+                     1 - (-this->w_ambig) - (this->o_ins + this->e_ins) >= -32768 &&
+                     1 - (-this->w_ambig) - (this->o_del + this->e_del) >= -32768);
+    if (!generic)
+    {
+        __m512i m0 = zero512;
+        for (int rr = 0; rr <= ncol; rr++)
+            m0 = _mm512_max_epi16(m0, _mm512_load_si512((__m512i *)(H_h + rr * SIMD_WIDTH16)));
+        for (int rr = 0; rr < nrow; rr++)
+            m0 = _mm512_max_epi16(m0, _mm512_load_si512((__m512i *)(H_v + rr * SIMD_WIDTH16)));
+        int16_t m0a[SIMD_WIDTH16] __attribute__((aligned(64)));
+        _mm512_store_si512((__m512i *) m0a, m0);
+        for (int l = 0; l < SIMD_WIDTH16 && !generic; l++) {
+            int ml = p[l].len1 < p[l].len2 ? p[l].len1 : p[l].len2;
+            if (m0a[l] < 0 || (int64_t)m0a[l] + (int64_t)this->w_match * ml > 32767) generic = true;
+        }
+    }
     const bool sameoe = this->o_ins + this->e_ins == this->o_del + this->e_del;
     bool qamb = false;  // any ambiguous query base in this group
     {

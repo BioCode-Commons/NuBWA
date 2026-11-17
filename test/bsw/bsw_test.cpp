@@ -19,6 +19,7 @@
 #include <string>
 #include <random>
 #include <algorithm>
+#include <string>
 #include <chrono>
 #include "bandedSWA.h"
 
@@ -27,8 +28,10 @@ extern uint64_t bsw16_stat[16] __attribute__((weak));
 
 extern "C" void stock_run(const int *par, int bits, int w, SeqPair *p, int n, uint8_t *ref, uint8_t *qer);
 extern "C" void new_run(const int *par, int bits, int w, SeqPair *p, int n, uint8_t *ref, uint8_t *qer);
-extern "C" const void *stock_run_fbuf(int bits, size_t *bytes);
-extern "C" const void *new_run_fbuf(int bits, size_t *bytes);
+extern "C" size_t stock_run_bufs(int bits, const void **f, const void **h, const void **hv);
+extern "C" size_t new_run_bufs(int bits, const void **f, const void **h, const void **hv);
+extern int bsw_fncol_zero;            // src/bandedSWA.cpp (new kernels only)
+void bsw16_stat_flush() __attribute__((weak));
 typedef void (*run_fn)(const int *, int, int, SeqPair *, int, uint8_t *, uint8_t *);
 
 struct Task { int len1, len2, h0; int out[6]; std::vector<uint8_t> ref, qer; };
@@ -102,6 +105,27 @@ struct Packed {
 
 static const char *FN[6] = {"score", "tle", "gtle", "qle", "gscore", "max_off"};
 
+// Replay mismatches (against the dumped outputs) that the stale F[ncol] read
+// of the stock 16-bit kernel cannot explain: it needs a 16-bit group whose
+// longest query exceeds w + 1 (see smithWaterman512_16).
+static long unexplained = 0;
+
+// Complete DP-buffer state (F, H_h, H_v) of the last stock and new objects.
+static long bad_state = 0;
+static void compare_state(int bits, const char *where, long id)
+{
+    if (bits == 0) return;
+    const void *f[2], *h[2], *v[2];
+    size_t na = stock_run_bufs(bits, &f[0], &h[0], &v[0]);
+    size_t nb = new_run_bufs(bits, &f[1], &h[1], &v[1]);
+    const char *what = NULL;
+    if (na != nb) what = "size";
+    else if (memcmp(f[0], f[1], na)) what = "F";
+    else if (memcmp(h[0], h[1], na)) what = "H_h";
+    else if (memcmp(v[0], v[1], na)) what = "H_v";
+    if (what && bad_state++ < 5) fprintf(stderr, "STATE %s buffer differs after %s %ld (bits %d)\n", what, where, id, bits);
+}
+
 static long run_check(run_fn fn, const char *name, int side, int bits, int w,
                       const std::vector<const Task *> &ts, long &bad, bool verbose)
 {
@@ -109,10 +133,14 @@ static long run_check(run_fn fn, const char *name, int side, int bits, int w,
     Packed pk; pk.build(ts);
     fn(par, bits, w, pk.p.data(), pk.n, pk.ref.data(), pk.qer.data());
     long nbad = 0;
+    const int W = bits == 8 ? 64 : 32;
     for (int i = 0; i < pk.n; i++) {
         int o[6]; pk.out(i, o);
         if (memcmp(o, ts[i]->out, sizeof(o))) {
             nbad++;
+            int ncol = 0;
+            for (int k = i / W * W; k < pk.n && k < (i / W + 1) * W; k++) ncol = std::max(ncol, ts[k]->len2);
+            if (!(bits == 16 && ncol > w + 1)) unexplained++;
             if (verbose && bad + nbad <= 20) {
                 fprintf(stderr, "MISMATCH %s side=%d bits=%d w=%d n=%d lane=%d len1=%d len2=%d h0=%d:",
                         name, side, bits, w, pk.n, i, ts[i]->len1, ts[i]->len2, ts[i]->h0);
@@ -128,10 +156,10 @@ static long run_check(run_fn fn, const char *name, int side, int bits, int w,
 
 // Run stock and new on the same batch (same buffer fill when BSW_TEST_FILL is
 // set) and compare all outputs and the F buffer left behind.
-static long bad_direct = 0, bad_fbuf = 0;
+static long bad_direct = 0, nbatch_direct = 0;
 static void run_direct(int side, int bits, int w, const std::vector<const Task *> &ts)
 {
-    if (bits == 0) return;
+    if (bits == 0 || bsw_fncol_zero) return;
     int par[8]; params(side, par);
     Packed a, b; a.build(ts); b.build(ts);
     stock_run(par, bits, w, a.p.data(), a.n, a.ref.data(), a.qer.data());
@@ -147,17 +175,15 @@ static void run_direct(int side, int bits, int w, const std::vector<const Task *
             }
         }
     }
-    size_t na, nb;
-    const void *fa = stock_run_fbuf(bits, &na), *fb = new_run_fbuf(bits, &nb);
-    if (getenv("BSW_TEST_FILL") && (na != nb || memcmp(fa, fb, na))) {
-        if (bad_fbuf++ < 5) fprintf(stderr, "FBUF differs after batch side=%d bits=%d n=%d\n", side, bits, a.n);
-    }
+    compare_state(bits, "dumped batch", nbatch_direct++);
 }
 
 static int verify(const char *path, bool indep)
 {
-    // BSW_TEST_INDEP=new: run the re-batching checks with the src/ kernel.
-    run_fn indep_fn = (getenv("BSW_TEST_INDEP") && !strcmp(getenv("BSW_TEST_INDEP"), "new")) ? new_run : stock_run;
+    // BSW_TEST_INDEP=new (implied by BSW_TEST_FNCOL0): run the re-batching
+    // checks with the src/ kernel.
+    run_fn indep_fn = (bsw_fncol_zero || (getenv("BSW_TEST_INDEP") && !strcmp(getenv("BSW_TEST_INDEP"), "new")))
+                      ? new_run : stock_run;
     FILE *f = open_dump(path);
     Batch b;
     long nb = 0, nt[3] = {0, 0, 0}, bad_stock = 0, bad_new = 0, bad_single = 0, bad_shuf = 0, nsingle = 0, nshuf = 0;
@@ -188,10 +214,18 @@ static int verify(const char *path, bool indep)
         for (auto &t : b.t) v.push_back(&t);
         int ci = b.bits == 8 ? 0 : b.bits == 16 ? 1 : 2;
         nt[ci] += v.size();
-        run_check(stock_run, "stock", b.side, b.bits, b.w, v, bad_stock, !getenv("BSW_TEST_FILL"));
-        run_check(new_run, "new", b.side, b.bits, b.w, v, bad_new, !getenv("BSW_TEST_FILL"));
-        run_direct(b.side, b.bits, b.w, v);
+        run_check(stock_run, "stock", b.side, b.bits, b.w, v, bad_stock, true);
+        run_check(new_run, "new", b.side, b.bits, b.w, v, bad_new, true);
+        if (!indep) run_direct(b.side, b.bits, b.w, v);   // (re-batching runs change one object's history)
         if (indep && b.bits != 0) {
+            // reference: the in-batch outputs of the kernel under test (with
+            // F[ncol] = 0 they can differ from the dumped stock outputs)
+            {
+                int par[8]; params(b.side, par);
+                Packed pk; pk.build(v);
+                indep_fn(par, b.bits, b.w, pk.p.data(), pk.n, pk.ref.data(), pk.qer.data());
+                for (int i = 0; i < pk.n; i++) pk.out(i, b.t[i].out);
+            }
             for (auto t : v) {
                 std::vector<const Task *> one(1, t);
                 nsingle += run_check(indep_fn, "single", b.side, b.bits, b.w, one, bad_single, true);
@@ -205,12 +239,19 @@ static int verify(const char *path, bool indep)
     for (int k = 0; k < 4; k++) flush(k);
     fclose(f);
     printf("batches %ld tasks8 %ld tasks16 %ld scalar %ld\n", nb, nt[0], nt[1], nt[2]);
-    printf("stock-replay mismatches %ld\nnew mismatches %ld\n", bad_stock, bad_new);
-    printf("direct new-vs-stock output mismatches %ld, F-buffer mismatches %ld%s\n", bad_direct, bad_fbuf,
-           getenv("BSW_TEST_FILL") ? "" : " (F not compared: set BSW_TEST_FILL)");
-    if (indep) printf("stock single-lane mismatches %ld / %ld\nstock shuffled mismatches %ld / %ld\n",
-                      bad_single, nsingle, bad_shuf, nshuf);
-    return (bad_direct || bad_fbuf || bad_single || bad_shuf) ? 1 : 0;
+    bool allow = getenv("BSW_TEST_ALLOW_STALE") && atoi(getenv("BSW_TEST_ALLOW_STALE"));
+    printf("replay vs dumped outputs: stock %ld, new %ld mismatches (%ld not explained by the stale F[ncol] read)%s\n",
+           bad_stock, bad_new, unexplained,
+           (bad_stock || bad_new) && allow && !unexplained ? " [allowed: BSW_TEST_ALLOW_STALE]" : "");
+    if (!bsw_fncol_zero && !indep)
+        printf("direct new-vs-stock: output mismatches %ld, DP-state (F, H_h, H_v) mismatches %ld\n", bad_direct, bad_state);
+    if (indep) printf("%s single-lane mismatches %ld / %ld\n%s shuffled mismatches %ld / %ld\n",
+                      indep_fn == new_run ? "new" : "stock", bad_single, nsingle,
+                      indep_fn == new_run ? "new" : "stock", bad_shuf, nshuf);
+    bool fail = bad_direct || bad_state || bad_single || bad_shuf || unexplained ||
+                ((bad_stock || bad_new) && !allow);
+    printf("%s\n", fail ? "VERIFY FAILED" : "VERIFY OK");
+    return fail ? 1 : 0;
 }
 
 static int bench(const char *path, const char *impl, int reps, long maxtasks)
@@ -242,6 +283,7 @@ static int bench(const char *path, const char *impl, int reps, long maxtasks)
     }
     printf("%s: 8-bit %.3f s (%ld tasks)  16-bit %.3f s (%ld tasks)  total %.3f s\n",
            impl, tt[0], cnt[0], tt[1], cnt[1], tt[0] + tt[1]);
+    if (bsw16_stat_flush) bsw16_stat_flush();
     if (fn == new_run && bsw16_stat) {
         const char *nm[] = {"groups", "rows", "rows_all_lanes_exited", "col_iters", "col_iters_all_exited",
                             "trim_iters", "narrow_iters", "headtail_iters", "live_lane_cells", "rows_max(nrow)"};
@@ -300,7 +342,11 @@ static int synth(uint64_t seed, long nbatches)
         // occasionally vary scoring parameters; sometimes out of the range of
         // the kernels' fast paths (generic mode), e.g. a positive mismatch
         // score, zero or large penalties
-        if (rng() % 16 == 0) {
+        if (rng() % 32 == 0) {   // signed-wrap regime: large mismatch and gap open
+            hdr[1] = 60 + rng() % 140; hdr[2] = 1 + rng() % 3; hdr[3] = 60 + rng() % 140; hdr[4] = 1 + rng() % 3;
+            hdr[5] = rng() % 150; hdr[6] = rng() % 10; hdr[7] = rng() % 10;
+            hdr[8] = 1 + rng() % 2; hdr[9] = 40 + rng() % 100;
+        } else if (rng() % 16 == 0) {
             hdr[1] = rng() % 200; hdr[2] = 1 + rng() % 3; hdr[3] = rng() % 200; hdr[4] = 1 + rng() % 3;  // (e = 0 divides by zero in the stock wrappers)
             hdr[5] = rng() % 150; hdr[6] = rng() % 10; hdr[7] = rng() % 10;
             hdr[8] = 1 + rng() % 2; hdr[9] = (int)(rng() % 7) - 2;
@@ -314,23 +360,29 @@ static int synth(uint64_t seed, long nbatches)
         int w = (rng() % 4 == 0) ? 1 + rng() % 400 : (100 << (rng() % 3));
         int n = 1 + rng() % (rng() % 4 == 0 ? 3 : 150);
         int mode = rng() % 6;
-        int maxlen = bits == 8 ? 127 : (mode == 5 ? 3000 : 400);
+        // up to the longest 16-bit sequence the routing admits (32767), rarely
+        bool huge = bits == 16 && rng() % 400 == 0;
+        int maxlen = bits == 8 ? 127 : huge ? 32767 : (mode == 5 ? 3000 : 400);
+        if (huge) n = 1 + rng() % 3;
+        bool exact = rng() % 6 == 0;   // reference = query: scores reach the routing bound
         std::vector<Task> ts(n);
         for (auto &t : ts) {
             int lq, lr;
             for (;;) {
                 lq = rng() % (maxlen + 1); lr = rng() % (maxlen + 1);
+                if (huge && rng() % 2) lq = maxlen - rng() % 3;
                 if (rng() % 4 == 0) lq = rng() % 20;
                 if (rng() % 8 == 0) lq = 0;
                 if (rng() % 8 == 0) lr = 0;
                 if (rng() % 3 == 0) lr = std::min(maxlen, lq + (int)(rng() % 120));
                 int h0;
-                int cap = bits == 8 ? 127 : 32767;
+                // routing: h0 + min(len1, len2) * a < 128 (8-bit) / 32768 (16-bit)
+                int cap = bits == 8 ? 128 : 32768;
                 int mn = std::min(lr, lq) * hdr[8];
                 if (cap - mn <= 0) continue;
                 switch (rng() % 4) {
                     case 0: h0 = rng() % (cap - mn); break;            // anything that fits
-                    case 1: h0 = std::max(0, cap - mn - 1 - (int)(rng() % 3)); break;  // near the limit
+                    case 1: h0 = std::max(0, cap - mn - 1 - (int)(rng() % 3)); break;  // at / near the limit (127, 32767)
                     case 2: h0 = 1 + rng() % 60; break;
                     default: h0 = rng() % 200; break;
                 }
@@ -343,7 +395,10 @@ static int synth(uint64_t seed, long nbatches)
             int nrate = rng() % 5 == 0 ? 20 : 0;  // percent of N
             for (auto &c : t.qer) c = (int)(rng() % 100) < nrate ? 4 : rng() % 4;
             t.ref.clear();
-            if (rng() % 5 == 0) {
+            if (exact) {
+                t.ref.assign(t.qer.begin(), t.qer.begin() + std::min(lq, lr));
+                while ((int)t.ref.size() < lr) t.ref.push_back(rng() % 4);
+            } else if (rng() % 5 == 0) {
                 t.ref.resize(lr);
                 for (auto &c : t.ref) c = (int)(rng() % 100) < nrate ? 4 : rng() % 4;
             } else {
@@ -372,15 +427,76 @@ static int synth(uint64_t seed, long nbatches)
             for (int i = 0; i < pk.n; i++) pk.out(i, const_cast<Task *>(v[i])->out);
         }
         tot += run_check(new_run, "new-synth", side, bits, w, v, bad, true);
-        if (getenv("BSW_TEST_FILL")) {  // same fill before both calls: F state must match too
-            size_t na, nb;
-            const void *fa = stock_run_fbuf(bits, &na), *fb = new_run_fbuf(bits, &nb);
-            if (na != nb || memcmp(fa, fb, na)) { if (bad_fbuf++ < 5) fprintf(stderr, "FBUF differs (synthetic batch %ld)\n", bi); }
-        }
+        compare_state(bits, "synthetic batch", bi);
     }
-    printf("synthetic tasks %ld, new vs stock mismatches %ld, F-buffer mismatches %ld%s\n", tot, bad, bad_fbuf,
-           getenv("BSW_TEST_FILL") ? "" : " (F not compared: set BSW_TEST_FILL)");
-    return (bad || bad_fbuf) ? 1 : 0;
+    printf("synthetic tasks %ld, new vs stock output mismatches %ld, DP-state mismatches %ld\n", tot, bad, bad_state);
+    return (bad || bad_state) ? 1 : 0;
+}
+
+// Deterministic regressions: signed-wrap parameter cases, scores at the
+// routing bounds, the longest 16-bit query, F[ncol] = 0 at ncol = 32767.
+static int regress()
+{
+    struct Case { const char *name; int bits, w, o_del, e_del, o_ins, e_ins, a, b, h0; std::string ref, qer; };
+    auto seq = [](int n, int seed) { std::string x(n, 0); std::mt19937 r(seed); for (auto &c : x) c = r() % 4; return x; };
+    std::string q100 = seq(100, 1), q300 = seq(300, 2), qlong = seq(32767, 3);
+    std::vector<Case> cs = {
+        {"8-bit wrap (h0 20, mismatch 100, gap open 100)", 8, 100, 100, 1, 100, 1, 1, 100, 20, std::string("\0\1", 2), std::string("\2\3", 2)},
+        {"16-bit wrap (o+e = 32767)", 16, 100, 32766, 1, 32766, 1, 1, 4, 100, std::string("\0\1\2", 3), std::string("\3\3\3", 3)},
+        {"8-bit score 127", 8, 100, 6, 1, 6, 1, 1, 4, 27, q100, q100},
+        {"16-bit score 32767", 16, 100, 6, 1, 6, 1, 1, 4, 32467, q300, q300},
+        {"16-bit query length 32767", 16, 100, 6, 1, 6, 1, 1, 4, 30, seq(60, 4), qlong},
+        {"16-bit lengths 32767 / 32766, score 32767", 16, 100, 6, 1, 6, 1, 1, 4, 1, qlong, qlong.substr(0, 32766)},
+    };
+    long bad = 0;
+    for (auto &c : cs) {
+        hdr[1] = c.o_del; hdr[2] = c.e_del; hdr[3] = c.o_ins; hdr[4] = c.e_ins; hdr[5] = 100;
+        hdr[6] = 5; hdr[7] = 5; hdr[8] = c.a; hdr[9] = c.b;
+        Task t; t.h0 = c.h0;
+        t.ref.assign(c.ref.begin(), c.ref.end()); t.qer.assign(c.qer.begin(), c.qer.end());
+        t.len1 = t.ref.size(); t.len2 = t.qer.size();
+        std::vector<const Task *> v(1, &t);
+        int par[8]; params(0, par);
+        Packed a, b; a.build(v); b.build(v);
+        stock_run(par, c.bits, c.w, a.p.data(), 1, a.ref.data(), a.qer.data());
+        new_run(par, c.bits, c.w, b.p.data(), 1, b.ref.data(), b.qer.data());
+        int oa[6], ob[6]; a.out(0, oa); b.out(0, ob);
+        long sb = bad_state;
+        compare_state(c.bits, c.name, 0);
+        bool ok = !memcmp(oa, ob, sizeof(oa)) && sb == bad_state;
+        printf("%-44s stock score %d tle %d qle %d gscore %d gtle %d max_off %d | new %s\n", c.name,
+               oa[0], oa[1], oa[3], oa[4], oa[2], oa[5], ok ? "identical (outputs and DP state)" : "DIFFERENT");
+        if (!ok) bad++;
+    }
+    // F[ncol] = 0 at ncol = 32767 (bsw_fncol_zero): no overrun; with the stock
+    // buffers refilled with 0 before the call the stock result is the same.
+    {
+        hdr[1] = 6; hdr[2] = 1; hdr[3] = 6; hdr[4] = 1; hdr[8] = 1; hdr[9] = 4;
+        Task t; t.h0 = 30;
+        std::string r = seq(60, 4);
+        t.ref.assign(r.begin(), r.end()); t.qer.assign(qlong.begin(), qlong.end());
+        t.len1 = t.ref.size(); t.len2 = t.qer.size();
+        std::vector<const Task *> v(1, &t);
+        int par[8]; params(0, par);
+        Packed a, b; a.build(v); b.build(v);
+        const void *f[2], *h[2], *hv[2];
+        size_t n = stock_run_bufs(16, &f[0], &h[0], &hv[0]);   // last objects: same parameters as above
+        new_run_bufs(16, &f[1], &h[1], &hv[1]);
+        memset((void *)f[0], 0, n);
+        memset((void *)f[1], 0x55, n);
+        bsw_fncol_zero = 1;
+        stock_run(par, 16, 100, a.p.data(), 1, a.ref.data(), a.qer.data());
+        new_run(par, 16, 100, b.p.data(), 1, b.ref.data(), b.qer.data());
+        bsw_fncol_zero = 0;
+        int oa[6], ob[6]; a.out(0, oa); b.out(0, ob);
+        new_run_bufs(16, &f[1], &h[1], &hv[1]);
+        const int16_t *F = (const int16_t *)f[1];
+        bool ok = !memcmp(oa, ob, sizeof(oa)) && F[32767 * 32] == 0 && F[32767 * 32 + 31] == 0;
+        printf("%-44s %s\n", "F[ncol] = 0 at ncol 32767", ok ? "ok" : "FAILED");
+        if (!ok) bad++;
+    }
+    printf("%s\n", bad ? "REGRESS FAILED" : "REGRESS OK");
+    return bad ? 1 : 0;
 }
 
 // Task statistics: routing between the 8- and 16-bit kernels, band retries,
@@ -429,13 +545,16 @@ static int stats(const char *path)
 
 int main(int argc, char **argv)
 {
+    // BSW_TEST_FNCOL0=1: the src/ 16-bit kernel zeroes F[ncol] (bsw_fncol_zero).
+    if (getenv("BSW_TEST_FNCOL0") && atoi(getenv("BSW_TEST_FNCOL0"))) bsw_fncol_zero = 1;
     if (argc >= 3 && !strcmp(argv[1], "stats")) return stats(argv[2]);
+    if (argc >= 2 && !strcmp(argv[1], "regress")) return regress();
     if (argc >= 3 && !strcmp(argv[1], "verify")) return verify(argv[2], argc > 3 && !strcmp(argv[3], "indep"));
     if (argc >= 4 && !strcmp(argv[1], "bench"))
         return bench(argv[2], argv[3], argc > 4 ? atoi(argv[4]) : 1, argc > 5 ? atol(argv[5]) : 1L << 40);
     if (argc >= 3 && !strcmp(argv[1], "abbench"))
         return abbench(argv[2], argc > 3 ? atoi(argv[3]) : 1, argc > 4 ? atol(argv[4]) : 1L << 40);
     if (argc >= 4 && !strcmp(argv[1], "synth")) return synth(strtoull(argv[2], 0, 10), atol(argv[3]));
-    fprintf(stderr, "usage: bsw_test verify <dump> [indep] | bench <dump> <stock|new> [reps] [maxtasks] | synth <seed> <batches>\n");
+    fprintf(stderr, "usage: bsw_test verify <dump> [indep] | bench <dump> <stock|new> [reps] [maxtasks] | synth <seed> <batches> | regress | stats <dump> | abbench <dump> [reps]\n");
     return 2;
 }
