@@ -364,9 +364,15 @@ static int synth(uint64_t seed, long nbatches)
             for (int i = 0; i < pk.n; i++) pk.out(i, const_cast<Task *>(v[i])->out);
         }
         tot += run_check(new_run, "new-synth", side, bits, w, v, bad, true);
+        if (getenv("BSW_TEST_FILL")) {  // same fill before both calls: F state must match too
+            size_t na, nb;
+            const void *fa = stock_run_fbuf(bits, &na), *fb = new_run_fbuf(bits, &nb);
+            if (na != nb || memcmp(fa, fb, na)) { if (bad_fbuf++ < 5) fprintf(stderr, "FBUF differs (synthetic batch %ld)\n", bi); }
+        }
     }
-    printf("synthetic tasks %ld, new vs stock mismatches %ld\n", tot, bad);
-    return bad ? 1 : 0;
+    printf("synthetic tasks %ld, new vs stock mismatches %ld, F-buffer mismatches %ld%s\n", tot, bad, bad_fbuf,
+           getenv("BSW_TEST_FILL") ? "" : " (F not compared: set BSW_TEST_FILL)");
+    return (bad || bad_fbuf) ? 1 : 0;
 }
 
 // Task statistics: routing between the 8- and 16-bit kernels, band retries,
