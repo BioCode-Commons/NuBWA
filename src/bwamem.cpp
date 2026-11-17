@@ -309,6 +309,12 @@ struct ars_scratch {
     std::vector<ars_hash_key> kh;
     std::vector<mem_alnreg_t*> pp, fin;
     std::vector<mem_alnreg_t> tmp;
+    // rescue cache: for the list identified by ckey (n == cn regions), cord[t]
+    // is the array index of the region with the t-th smallest end; all ends
+    // are distinct. Valid until the next rescue dedup or pair.
+    const void *ckey = 0;
+    int cn = 0;
+    std::vector<int> cord, posmap;
 };
 static inline ars_scratch &ars_tls() { static thread_local ars_scratch s; return s; }
 
@@ -320,10 +326,15 @@ static inline ars_scratch &ars_tls() { static thread_local ars_scratch s; return
  * full pass. */
 static int sort_dedup_impl(const mem_opt_t *opt, const bntseq_t *bns,
                            const uint8_t *pac, uint8_t *query, int n,
-                           mem_alnreg_t *a, int newi)
+                           mem_alnreg_t *a, int newi, const void *key, int *fixed_point)
 {
     int m, i, j;
-    if (n <= 1) return n;
+    if (fixed_point) *fixed_point = 0;
+    if (n <= 1) {
+        if (key) ars_tls().ckey = 0;
+        if (fixed_point) *fixed_point = 1; // f() leaves n <= 1 lists untouched
+        return n;
+    }
 #if P5_COUNTERS
     if (bns == 0) {
         int srt = 1;
@@ -334,14 +345,38 @@ static int sort_dedup_impl(const mem_opt_t *opt, const bntseq_t *bns,
     ars_scratch &S = ars_tls();
     if ((int)S.k1.size() < n) {
         S.k1.resize(n); S.k2.resize(n); S.pp.resize(n); S.fin.resize(n); S.tmp.resize(n);
+        S.posmap.resize(n);
     }
     ars_re_key *k1 = S.k1.data();
     mem_alnreg_t **pp = S.pp.data();
 
+    /* Fast path (rescue insertion into a cached fixed point y): y's end order
+     * is cached and all its ends are distinct; if a[newi]'s end differs from
+     * all of them too, the end-sorted order is unique, hence equal to what the
+     * introsort below produces, and is obtained by inserting a[newi]. */
+    int fast = 0;
+    if (newi >= 0 && key && S.ckey == key && S.cn == n - 1) {
+        const int *cord = S.cord.data();
+        const int64_t bre = a[newi].re;
+        int lo = 0, hi = n - 1; // first t with re(y_t) > bre
+        while (lo < hi) {
+            int mid = (lo + hi) >> 1, c = cord[mid];
+            if (a[c < newi? c : c + 1].re > bre) hi = mid; else lo = mid + 1;
+        }
+        int c0 = lo > 0? cord[lo - 1] : -1;
+        if (lo == 0 || a[c0 < newi? c0 : c0 + 1].re != bre) {
+            for (i = 0; i < lo; ++i) { int c = cord[i]; pp[i] = &a[c < newi? c : c + 1]; }
+            pp[lo] = &a[newi];
+            for (i = lo; i < n - 1; ++i) { int c = cord[i]; pp[i + 1] = &a[c < newi? c : c + 1]; }
+            fast = 1;
+        }
+    }
+    if (!fast) {
     // sort by the END position, not START! (same permutation as ks_introsort(mem_ars2))
     for (i = 0; i < n; ++i) k1[i].re = a[i].re, k1[i].idx = i;
     ksx::introsort((size_t)n, k1, [](const ars_re_key &x, const ars_re_key &y) { return x.re < y.re; });
     for (i = 0; i < n; ++i) pp[i] = &a[k1[i].idx];
+    }
 #if P5_COUNTERS
     if (bns == 0) {
         int tie = 0;
@@ -362,7 +397,7 @@ static int sort_dedup_impl(const mem_opt_t *opt, const bntseq_t *bns,
     if (newi >= 0) {
         assert(bns == 0);
         int pb = 0;
-        while (k1[pb].idx != newi) ++pb;
+        while (pp[pb] != &a[newi]) ++pb;
         mem_alnreg_t *b = pp[pb];
         // b as p: the full backward scan
         if (pb > 0 && !(b->rid != pp[pb-1]->rid || b->rb >= pp[pb-1]->re + opt->max_chain_gap)) {
@@ -451,6 +486,33 @@ static int sort_dedup_impl(const mem_opt_t *opt, const bntseq_t *bns,
         P5C_ADD(P5C_SORT_ARS, 1); P5C_ADD(P5C_SORT_ARS_N, n); P5C_ADD(P5C_SORT_ARS_SORTED, srt);
     }
 #endif
+    mem_alnreg_t **fin = S.fin.data();
+    /* Fast path: y's surviving regions keep their (mem_ars-sorted, distinct-key)
+     * array order; a[newi], if kept and if its (score, rb, qb) key differs
+     * from all of theirs, is merged in. With distinct keys the sorted order is
+     * unique (== the introsort result) and nothing is marked identical. */
+    int fast2 = 0;
+    if (fast) {
+        mem_alnreg_t *b = &a[newi];
+        int bkeep = b->qe > b->qb, placed = !bkeep, tie = 0;
+        m = 0;
+        for (int k = 0; k < (int)S.cn + 1; ++k) {
+            if (k == newi) continue;
+            mem_alnreg_t *q = &a[k];
+            if (!(q->qe > q->qb)) continue;
+            if (!placed) {
+                if (alnreg_slt(*b, *q)) { fin[m++] = b; placed = 1; }
+                else if (!alnreg_slt(*q, *b)) { tie = 1; break; } // equal key
+            }
+            fin[m++] = q;
+        }
+        if (!tie) {
+            if (!placed) fin[m++] = b;
+            fast2 = 1;
+        }
+    }
+    P5C_ADD(P5C_DEDUP_CACHED1, fast); P5C_ADD(P5C_DEDUP_CACHED2, fast2);
+    if (!fast2) {
     // same permutation as ks_introsort(mem_ars) on the compacted array
     ars_sc_key *k2 = S.k2.data();
     for (i = 0; i < n; ++i)
@@ -465,12 +527,46 @@ static int sort_dedup_impl(const mem_opt_t *opt, const bntseq_t *bns,
 #endif
     // mark identical hits (equal score, rb, qb as the previous one) and exclude them;
     // the first element is always kept.
-    mem_alnreg_t **fin = S.fin.data();
     if (n > 0) fin[0] = pp[k2[0].idx];
     for (i = 1, m = n > 0? 1 : 0; i < n; ++i) {
         if (k2[i].score == k2[i-1].score && k2[i].rb == k2[i-1].rb && k2[i].qb == k2[i-1].qb)
             continue;
         fin[m++] = pp[k2[i].idx];
+    }
+    }
+    /* Fixed-point test for the output (see rescue_dedup()): no patching,
+     * 0 <= mask_level_redun < 1, every kept region has re > rb and qe > qb,
+     * nothing was marked identical (so pp[0..n) is the kept set in end order),
+     * and the rid layout is consistent: whenever a region r precedes p in end
+     * order with r->re > p->rb, r has p's rid. Then each pair that could be
+     * redundant was compared by the backward scan in this pass, so the kept
+     * regions are pairwise non-redundant and their keys distinct. */
+    if (fixed_point && bns == 0 && m == n && opt->mask_level_redun >= 0.0f && opt->mask_level_redun < 1.0f) {
+        int ok = 1, run = 0; // run: start of the maximal equal-rid run ending at i-1
+        for (i = 0; i < n && ok; ++i)
+            if (!(pp[i]->re > pp[i]->rb && pp[i]->qe > pp[i]->qb)) ok = 0;
+        for (i = 1; i < n && ok; ++i) {
+            if (pp[i-1]->rid != (i >= 2? pp[i-2]->rid : pp[i-1]->rid)) run = i - 1;
+            int lo2 = 0, hi2 = i; // first index s < i with pp[s]->re > pp[i]->rb
+            while (lo2 < hi2) { int mid = (lo2 + hi2) >> 1; if (pp[mid]->re > pp[i]->rb) hi2 = mid; else lo2 = mid + 1; }
+            if (lo2 < i && (pp[i-1]->rid != pp[i]->rid || run > lo2)) ok = 0;
+        }
+        *fixed_point = ok;
+    }
+    // rescue cache for the next insertion: end order of the final array
+    if (key) {
+        S.ckey = 0;
+        if (m == n) { // nothing marked identical: pp[0..n) are exactly the kept regions
+            int strict = 1;
+            for (i = 1; i < n && strict; ++i) if (!(pp[i-1]->re < pp[i]->re)) strict = 0;
+            if (strict) {
+                int *pos = S.posmap.data();
+                if ((int)S.cord.size() < n) S.cord.resize(n);
+                for (i = 0; i < m; ++i) pos[fin[i] - a] = i;
+                for (i = 0; i < n; ++i) S.cord[i] = pos[pp[i] - a];
+                S.ckey = key; S.cn = n;
+            }
+        }
     }
     // write the final order; slots that already hold their final region are kept
     int lo = 0, hi = m - 1;
@@ -488,13 +584,21 @@ int mem_sort_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns,
                          const uint8_t *pac, uint8_t *query, int n,
                          mem_alnreg_t *a)
 {
-    return sort_dedup_impl(opt, bns, pac, query, n, a, -1);
+    return sort_dedup_impl(opt, bns, pac, query, n, a, -1, 0, 0);
 }
 
-// rescue dedup after inserting a[newi] into a mem_sort_dedup_patch fixed point
-int mem_sort_dedup_insert(const mem_opt_t *opt, int n, mem_alnreg_t *a, int newi)
+/* Rescue dedup (bns == 0) of the list identified by key. newi >= 0: a[newi]
+ * was inserted into a mem_sort_dedup_patch fixed point. Same result as
+ * mem_sort_dedup_patch(opt, 0, 0, 0, n, a). */
+int mem_sort_dedup_rescue(const mem_opt_t *opt, int n, mem_alnreg_t *a, int newi,
+                          const void *key, int *fixed_point)
 {
-    return sort_dedup_impl(opt, 0, 0, 0, n, a, newi);
+    return sort_dedup_impl(opt, 0, 0, 0, n, a, newi, key, fixed_point);
+}
+
+void mem_sort_dedup_cache_reset()
+{
+    ars_tls().ckey = 0;
 }
 
 

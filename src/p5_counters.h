@@ -56,6 +56,11 @@ enum {
     P5C_T_POST_OTHER,       // rdtsc ticks: rest of post (primary marking, pairing, SAM)
     P5C_T_DEDUP,            // rdtsc ticks: rescue dedup calls (part of post_rescue)
     P5C_T_SKIPCHK,          // rdtsc ticks: orientation skip checks in post (part of post_rescue)
+    P5C_T_DEDUP_INS1,       // rdtsc ticks: mem_sort_dedup_insert calls (part of ticks_dedup)
+    P5C_DEDUP_N2,           // sum of n^2 over rescue dedups (skew)
+    P5C_DEDUP_NMAX,         // max n (max, not sum)
+    P5C_DEDUP_CACHED1,      // insertion dedups that used the cached end order
+    P5C_DEDUP_CACHED2,      // ... and the merge instead of the second sort
     P5C_N
 };
 
@@ -68,7 +73,7 @@ static const char *p5c_names[P5C_N] = {
     "sort_ars", "sort_ars_n", "sort_ars_sorted", "sort_ars_ties", "dedup_n_ge17",
     "kswv_obj", "kswv_batches", "kswv_lanes8_p0", "kswv_pairs8_p0", "kswv_pairs8_p1",
     "kswv_pairs16", "rev_malloc", "ticks_pre", "ticks_ksw", "ticks_post_rescue",
-    "ticks_post_other", "ticks_dedup", "ticks_skipchk"
+    "ticks_post_other", "ticks_dedup", "ticks_skipchk", "ticks_dedup_ins1", "dedup_n2", "dedup_nmax", "dedup_cached1", "dedup_cached2"
 };
 
 struct p5c_block { uint64_t v[P5C_N]; uint64_t pad[8]; };
@@ -81,7 +86,7 @@ inline void p5c_dump()
     uint64_t t[P5C_N] = {0};
     std::lock_guard<std::mutex> g(p5c_mutex());
     for (p5c_block *b : p5c_list())
-        for (int i = 0; i < P5C_N; ++i) t[i] += b->v[i];
+        for (int i = 0; i < P5C_N; ++i) t[i] = (i == P5C_DEDUP_NMAX)? (t[i] > b->v[i]? t[i] : b->v[i]) : t[i] + b->v[i];
     fprintf(stderr, "[P5C] counters\n");
     for (int i = 0; i < P5C_N; ++i)
         fprintf(stderr, "[P5C] %-20s %llu\n", p5c_names[i], (unsigned long long) t[i]);

@@ -76,6 +76,8 @@ static void rescue_pair_begin(const bseq1_t s[2])
         T.src[k] = ms; T.len[k] = l_ms;
     }
     T.fx_ma = 0; T.ins_ma = 0;
+    extern void mem_sort_dedup_cache_reset();
+    mem_sort_dedup_cache_reset();
 }
 
 static inline const uint8_t *rescue_rev(const uint8_t *ms, int l_ms)
@@ -87,22 +89,23 @@ static inline const uint8_t *rescue_rev(const uint8_t *ms, int l_ms)
     return 0;
 }
 
-/* Rescue dedup. mem_sort_dedup_patch with bns == 0 never patches, and its output
- * y satisfies: every region has qe > qb, the regions are pairwise non-redundant
- * (each surviving pair was compared in the end-sorted pass, and for equal ends
- * the redundancy test is symmetric when all ref/query lengths are positive and
- * mask_level_redun < 1), and (score, rb, qb) keys are distinct, so the final
- * introsort has a unique result. Running it again on y therefore removes
- * nothing and reproduces y's order: f(y) == y. When nothing has been inserted
- * into the list since the previous rescue dedup of the same list and all
- * regions have re > rb, the call is skipped. When exactly one region was
- * inserted into such a fixed point, only the comparisons involving it can
- * exclude anything (mem_sort_dedup_insert). */
+/* Rescue dedup. mem_sort_dedup_patch with bns == 0 never patches. When its
+ * output y passes the test in sort_dedup_impl() (all regions have re > rb and
+ * qe > qb, 0 <= mask_level_redun < 1, nothing marked identical, consistent rid
+ * layout in end order), every pair of kept regions that could be redundant was
+ * compared in that pass (for equal ends the redundancy test is symmetric), so
+ * y is pairwise non-redundant and its (score, rb, qb) keys are distinct: a
+ * second call removes nothing and its final introsort has a unique result,
+ * i.e. f(y) == y. So when nothing was inserted since the previous rescue dedup
+ * of the same list, the call is skipped; when exactly one region was inserted,
+ * only the comparisons involving it are evaluated (newi). */
 static inline void rescue_dedup(const mem_opt_t *opt, mem_alnreg_v *ma)
 {
     extern int mem_sort_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns,
                                     const uint8_t *pac, uint8_t *query, int n, mem_alnreg_t *a);
-    extern int mem_sort_dedup_insert(const mem_opt_t *opt, int n, mem_alnreg_t *a, int newi);
+    extern int mem_sort_dedup_rescue(const mem_opt_t *opt, int n, mem_alnreg_t *a, int newi,
+                                     const void *key, int *fixed_point);
+    int fxp = 0;
     rescue_tls_t &T = rescue_tls();
     P5C_ADD(P5C_DEDUP_CALLS, 1);
     if (T.fx_ma == ma) { P5C_ADD(P5C_DEDUP_NOINSERT, 1); return; }
@@ -111,17 +114,22 @@ static inline void rescue_dedup(const mem_opt_t *opt, mem_alnreg_v *ma)
 #endif
     P5C_ADD(P5C_DEDUP_N, ma->n);
     P5C_ONLY(if (ma->n >= 17) P5C_ADD(P5C_DEDUP_N_GE17, 1); int n0 = ma->n;)
+#if P5_COUNTERS
+    P5C_ADD(P5C_DEDUP_N2, (uint64_t)ma->n * ma->n);
+    if (ma->n > p5c_get()->v[P5C_DEDUP_NMAX]) p5c_get()->v[P5C_DEDUP_NMAX] = ma->n;
+#endif
     if (T.ins_ma == ma) {
         P5C_ADD(P5C_DEDUP_INSERT1, 1);
-        ma->n = mem_sort_dedup_insert(opt, ma->n, ma->a, T.ins_idx);
+        P5C_TICK(p5i);
+        ma->n = mem_sort_dedup_rescue(opt, ma->n, ma->a, T.ins_idx, ma, &fxp);
+#if P5_COUNTERS
+        P5C_ADD(P5C_T_DEDUP_INS1, __rdtsc() - p5i);
+#endif
     } else
-        ma->n = mem_sort_dedup_patch(opt, 0, 0, 0, ma->n, ma->a);
+        ma->n = mem_sort_dedup_rescue(opt, ma->n, ma->a, -1, ma, &fxp);
     T.ins_ma = 0;
     P5C_ADD(P5C_DEDUP_REMOVED, n0 - ma->n);
-    int ok = opt->mask_level_redun < 1.0f;
-    for (size_t k = 0; ok && k < ma->n; ++k)
-        if (!(ma->a[k].re > ma->a[k].rb && ma->a[k].qe > ma->a[k].qb)) ok = 0;
-    T.fx_ma = ok? ma : 0;
+    T.fx_ma = fxp? ma : 0;
 }
 #if P5_COUNTERS
 #include <vector>
