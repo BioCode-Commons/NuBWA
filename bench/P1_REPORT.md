@@ -8,8 +8,10 @@ Times are seconds; RSS is GiB. SMEM, SAL, and BSW are per-worker averages; SAM i
 | B2 initial parallel reads | yes | 153.55 | 139.58 | 40.43 | 9.50 | 30.01 | 46.65 | 12.07 | 103.58 | 18.63 | -9.51% | -10.37% |
 | B2 + parallel first touch | yes | 140.78 | 136.53 | 40.63 | 9.42 | 29.11 | 46.48 | 3.09 | 35.07 | 18.68 | -17.04% | -12.33% |
 | B3 SAL prefetch | yes | 142.19 | 137.58 | 40.10 | 9.44 | 29.94 | 47.04 | 3.46 | 38.36 | 18.66 | -16.21% | -11.65% |
+| B11 znver4 | yes | 134.71 | 132.92 | 38.39 | 9.21 | 28.99 | 45.71 | 0.65 | 16.36 | 18.60 | -20.61% | -14.65% |
+| B11 znver4 + LTO | yes | 165.37 | 139.23 | 39.96 | 10.17 | 29.91 | 46.59 | 23.96 | 190.93 | 18.64 | -2.55% | -10.60% |
 
-MEM_SA measurements: b2-L-t16: 4.79, b2-touch-L-t16: 4.72, b3-L-t16: 4.76.
+MEM_SA measurements: b2-L-t16: 4.79, b2-touch-L-t16: 4.72, b3-L-t16: 4.76, b11-znver4-L-t16: 4.60, b11-lto-L-t16: 5.42.
 
 ## Final scaling
 
@@ -29,3 +31,7 @@ Per-item results are single samples and may include host noise. The final matrix
 B3 corrects all three SAL prefetch precedence expressions (two `pos`, one `sp`). The loop already interleaves 20 independent lookups, prefetching the next LF step before the next full round. That distance is retained; no additional data-dependent logic or layout change was introduced.
 
 Review corrected chunk rounding to ceil(bytes / threads) before rounding to 2 MiB, so one-byte tails after an exact chunk boundary are included. The GRCh38 array sizes do not hit this edge; the initial B2/B3 timings use the equivalent chunk sizes for those inputs. A targeted boundary/short-read test validates the corrected helper, and every later L run uses it.
+
+B11 introduces opt-in `arch=znver4` with `-O3 -march=znver4 -mavx512bw -ffp-contract=off` and optional `lto=1` (`-flto=auto`, FP contraction off). The AVX-512BW kernels remain enabled. The link recipe exposes make’s four-job jobserver to GCC LTO. Default architecture flags are unchanged. Both candidates are measured and compared to the fixed-K golden before selecting the final build.
+
+Selected B11: **arch=znver4, lto disabled**. Zen 4 without LTO measured 134.71 s wall / 132.92 s PROCESS; LTO measured 165.37 / 139.23 s and passed identity. The LTO sample suffered 23.96 s index loading and 190.93 s system CPU, so its wall regression cannot be attributed solely to compilation. Its PROCESS result also did not improve on the non-LTO sample. The optional LTO switch remains available but is not used in the final build.

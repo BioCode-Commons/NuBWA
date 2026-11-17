@@ -81,6 +81,9 @@ else ifeq ($(arch),avx512)
 	else	
 		ARCH_FLAGS=-mavx512bw
 	endif
+else ifeq ($(arch),znver4)
+	# Zen 4 tuning retains the AVX-512BW kernels and strict FP evaluation.
+	ARCH_FLAGS=-march=znver4 -mavx512bw -ffp-contract=off
 else ifeq ($(arch),native)
 	ARCH_FLAGS=-march=native
 else ifneq ($(arch),)
@@ -88,6 +91,10 @@ else ifneq ($(arch),)
 	ARCH_FLAGS=$(arch)
 else
 myall:multi
+endif
+
+ifeq ($(lto),1)
+	CXXFLAGS+=-flto=auto -ffp-contract=off
 endif
 
 CXXFLAGS+=	-g -O3 -fpermissive $(ARCH_FLAGS) #-Wall ##-xSSE2
@@ -115,7 +122,11 @@ multi:
 
 
 $(EXE):$(BWA_LIB) $(SAFE_STR_LIB) src/main.o
+ifeq ($(lto),1)
+	+$(CXX) $(CXXFLAGS) $(LDFLAGS) src/main.o $(BWA_LIB) $(LIBS) -o $@
+else
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) src/main.o $(BWA_LIB) $(LIBS) -o $@
+endif
 
 $(BWA_LIB):$(OBJS)
 	ar rcs $(BWA_LIB) $(OBJS)
