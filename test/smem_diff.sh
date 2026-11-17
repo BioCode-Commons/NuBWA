@@ -5,12 +5,14 @@
 #                          [threads] [independent stock binary] [K]
 # (R2 = "-" runs single-end)
 #
-# Runs the binary three times with an explicit configuration each
-# (BWAOPT_SMEM_IMPL / BWAOPT_SMEM_SIMD / BWAOPT_SMEM_K are always set, so an
+# Runs the binary four times with an explicit configuration each
+# (BWAOPT_SMEM_IMPL / _SIMD / _K / _KMER / _FASTSORT are always set, so an
 # inherited environment cannot change what is tested):
-#   ref    : BWAOPT_SMEM_IMPL=stock    (original kernels)
-#   simd   : BWAOPT_SMEM_IMPL=batched, BWAOPT_SMEM_SIMD=1
-#   scalar : BWAOPT_SMEM_IMPL=batched, BWAOPT_SMEM_SIMD=0
+#   ref    : BWAOPT_SMEM_IMPL=stock    (original kernels and sort, no k-mer table)
+#   simd   : batched, SIMD occ, k-mer table, fast sort
+#   scalar : batched, scalar occ, k-mer table, fast sort
+#   nokt   : batched, SIMD occ, no k-mer table, stock sort
+# Dumps hold passes 1-3 (before the sort) and pass 4 (the sorted array).
 # checks the "[SMEM]" configuration line each run prints, compares every
 # SMEM dump against ref (exact records, per block/pass order), and compares
 # the SAMs byte-for-byte (minus @PG) against ref and, if given, against the
@@ -22,9 +24,10 @@ here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$wd"
 rc=0
 
-run() { # tag impl simd
-  local tag=$1 impl=$2 simd=$3
+run() { # tag impl simd kmer fastsort
+  local tag=$1 impl=$2 simd=$3 kmer=$4 fsort=$5
   env BWAOPT_SMEM_IMPL="$impl" BWAOPT_SMEM_SIMD="$simd" BWAOPT_SMEM_K="$k" \
+      BWAOPT_SMEM_KMER="$kmer" BWAOPT_SMEM_FASTSORT="$fsort" \
       BWAOPT_SMEM_DUMP="$wd/dump.$tag.tsv" \
       "$bin" mem -t "$t" -K 100000000 "$idx" "${reads[@]}" > "$wd/out.$tag.sam" 2> "$wd/err.$tag.log"
 }
@@ -39,23 +42,25 @@ same_sam() { # a b label
   else echo "SAM $3: DIFFERENT"; rc=1; fi
 }
 
-run ref stock 0
-run simd batched 1
-run scalar batched 0
+run ref stock 0 0 0
+run simd batched 1 1 1
+run scalar batched 0 1 1
+run nokt batched 1 0 0
 sb=$(grep -m1 '^\[SMEM\]' "$wd/err.ref.log" | sed -n 's/.*simd_build=\([01]\).*/\1/p')
 check_cfg ref "[SMEM] kernels=stock simd_build=$sb"
 if [ "$sb" = 1 ]; then occ=simd; else occ=scalar; fi
-check_cfg simd "[SMEM] kernels=batched K=$k occ=$occ simd_build=$sb"
-check_cfg scalar "[SMEM] kernels=batched K=$k occ=scalar simd_build=$sb"
+check_cfg simd "[SMEM] kernels=batched K=$k occ=$occ simd_build=$sb kmer=12 sort=fast"
+check_cfg scalar "[SMEM] kernels=batched K=$k occ=scalar simd_build=$sb kmer=12 sort=fast"
+check_cfg nokt "[SMEM] kernels=batched K=$k occ=$occ simd_build=$sb kmer=0 sort=stock"
 
-for tag in simd scalar; do
+for tag in simd scalar nokt; do
   echo "== dump: ref vs $tag"
   python3 "$here/smem_dump_cmp.py" "$wd/dump.ref.tsv" "$wd/dump.$tag.tsv" "$wd" || rc=1
   same_sam "$wd/out.ref.sam" "$wd/out.$tag.sam" "ref vs $tag"
 done
 if [ -n "$stock" ]; then
   "$stock" mem -t "$t" -K 100000000 "$idx" "${reads[@]}" > "$wd/out.stockbin.sam" 2> "$wd/err.stockbin.log"
-  for tag in ref simd scalar; do same_sam "$wd/out.stockbin.sam" "$wd/out.$tag.sam" "stock binary vs $tag"; done
+  for tag in ref simd scalar nokt; do same_sam "$wd/out.stockbin.sam" "$wd/out.$tag.sam" "stock binary vs $tag"; done
 fi
 [ $rc = 0 ] && echo "ALL IDENTICAL" || echo "FAILURES"
 exit $rc
