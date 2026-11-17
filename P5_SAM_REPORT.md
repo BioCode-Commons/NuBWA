@@ -246,7 +246,7 @@ Other runs with the same p5 binary: L default K, 16T: wall 161.40, PROCESS 146.3
 
 ### 4.2 SAM-stage sub-timers
 
-These use the opt-in `P5_COUNTERS` builds of stock (841afee + timers only) and of p5. Values are rdtsc ticks summed over the 16 worker threads, converted to thread-seconds at 2.25 GHz.
+These use the opt-in `P5_COUNTERS` builds of stock (pre-rebase commit 841afee, the now-superseded 3fe9449, which is identical to stock for these reads, + timers only) and of p5. Values are rdtsc ticks summed over the 16 worker threads, converted to thread-seconds at 2.25 GHz.
 
 - `pre`: `mem_sam_pe_batch_pre` loop and `sort_classify`.
 - `ksw`: `mem_sam_pe_batch`, i.e. both kswv phases, packing and the restart post-processing.
