@@ -17,6 +17,10 @@
 
 namespace ksx {
 
+#ifdef KSX_TEST_HOOKS
+extern long combsort_calls; // test/p5: proves the depth-limit fallback is exercised
+#endif
+
 template <class T, class LT>
 static inline void insertsort(T *s, T *t, LT lt)
 {
@@ -34,6 +38,9 @@ static void combsort(size_t n, T a[], LT lt)
     int do_swap;
     size_t gap = n;
     T tmp, *i, *j;
+#ifdef KSX_TEST_HOOKS
+    ++combsort_calls;
+#endif
     do {
         if (gap > 2) {
             gap = (size_t)(gap / shrink_factor);
