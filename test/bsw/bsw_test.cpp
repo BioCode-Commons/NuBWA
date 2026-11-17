@@ -329,6 +329,23 @@ static int abbench(const char *path, int reps, long maxtasks)
 
 // Synthetic edge cases: random/related sequences, N bases, indels, long
 // sequences, h0 near the 8/16-bit routing limits, mixed lengths per batch.
+// Same conditions as bsw_params_batch_independent (src/bwamem.cpp) for the
+// current synthetic parameters (min_seed_len 19); checked for both widths.
+static bool synth_wrap_free(int)
+{
+    long a = hdr[8], b = hdr[9], od = hdr[1], ed = hdr[2], oi = hdr[3], ei = hdr[4];
+    if (a < 0 || b < 0 || oi < 0 || od < 0 || ei < 1 || ed < 1) return false;
+    long hmin = 19 * a, T[2] = {127, 32767}, B[2] = {-128, -32768};
+    for (int k = 0; k < 2; k++) {
+        if (a > T[k] || b > T[k] || oi + ei > T[k] || od + ed > T[k]) return false;
+        if (1 - b - (oi + ei) < B[k] || 1 - b - (od + ed) < B[k]) return false;
+        if (1 - 1 - (oi + ei) < B[k] || 1 - 1 - (od + ed) < B[k]) return false;
+        if (hmin - od - (T[k] - 1) * ed < B[k]) return false;
+    }
+    return true;
+}
+static long nindep = 0, bad_indep = 0;
+
 static int synth(uint64_t seed, long nbatches)
 {
     std::mt19937_64 rng(seed);
@@ -385,6 +402,7 @@ static int synth(uint64_t seed, long nbatches)
                     default: h0 = rng() % 200; break;
                 }
                 if (h0 + mn >= cap) continue;
+                if (getenv("BSW_TEST_SYNTH_INDEP") && h0 < 19 * hdr[8]) continue;   // seeds >= min_seed_len
                 t.h0 = h0;
                 break;
             }
@@ -425,10 +443,34 @@ static int synth(uint64_t seed, long nbatches)
             for (int i = 0; i < pk.n; i++) pk.out(i, const_cast<Task *>(v[i])->out);
         }
         tot += run_check(new_run, "new-synth", side, bits, w, v, bad, true);
-        compare_state(bits, "synthetic batch", bi);
+        // (the extra runs below change the new object's history; state is
+        // compared in normal synth runs)
+        if (!getenv("BSW_TEST_SYNTH_INDEP")) compare_state(bits, "synthetic batch", bi);
+        // BSW_TEST_SYNTH_INDEP=1: for batches whose parameters and h0 satisfy
+        // the run-level wrap-free conditions (bsw_params_batch_independent,
+        // h0 >= 19 * a), every task must give its in-batch result alone and in
+        // a shuffled regrouping (src/ kernel).
+        static const bool sindep = getenv("BSW_TEST_SYNTH_INDEP") && atoi(getenv("BSW_TEST_SYNTH_INDEP"));
+        if (sindep && synth_wrap_free(bits)) {
+            bool hok = true;
+            for (auto t : v) if (t->h0 < 19 * hdr[8]) hok = false;
+            if (hok) {
+                for (auto t : v) {
+                    std::vector<const Task *> one(1, t);
+                    nindep += run_check(new_run, "synth-alone", side, bits, w, one, bad_indep, true);
+                }
+                std::vector<const Task *> sh = v;
+                std::shuffle(sh.begin(), sh.end(), rng);
+                if (rng() & 1) std::stable_sort(sh.begin(), sh.end(), [](const Task *a, const Task *b) {
+                    return std::make_pair(a->len2 / 4, a->len1) < std::make_pair(b->len2 / 4, b->len1); });
+                nindep += run_check(new_run, "synth-regrouped", side, bits, w, sh, bad_indep, true);
+            }
+        }
     }
-    printf("synthetic tasks %ld, new vs stock output mismatches %ld, DP-state mismatches %ld\n", tot, bad, bad_state);
-    return (bad || bad_state) ? 1 : 0;
+    printf("synthetic tasks %ld, new vs stock output mismatches %ld, DP-state mismatches %ld", tot, bad, bad_state);
+    if (nindep) printf("; wrap-free batches alone/regrouped: %ld runs of tasks, %ld mismatches", nindep, bad_indep);
+    printf("\n");
+    return (bad || bad_state || bad_indep) ? 1 : 0;
 }
 
 // Regrouping experiment: run every 8/16-bit batch through the src/ kernel in
@@ -556,6 +598,45 @@ static int regress()
         bool ok = !memcmp(oa, ob, sizeof(oa)) && sb == bad_state && F[32767 * 32] == 0 && F[32767 * 32 + 31] == 0;
         printf("%-44s %s\n", "F[ncol] = 0 at ncol 32767", ok ? "ok" : "FAILED");
         if (!ok) bad++;
+    }
+    // Review counterexample (wrapping parameters): a = 1, mismatch 100, gap
+    // opens 100, extensions 1, end bonus 5, zdrop 100, w = 100.  Task A alone
+    // vs after 63 B tasks in one 64-lane 8-bit group: the stock(-z) kernel gives
+    // A different results (a wrapped m11 - 101 survives in F[4] only in the
+    // mixed group), so such runs must keep the stock grouping
+    // (bsw_params_batch_independent rejects these parameters; lazy_test checks
+    // the run-level fallback end to end).  Here: new == reference for both
+    // groupings, and the two groupings indeed differ.
+    {
+        hdr[1] = 100; hdr[2] = 1; hdr[3] = 100; hdr[4] = 1; hdr[5] = 100; hdr[6] = 5; hdr[7] = 5;
+        hdr[8] = 1; hdr[9] = 100;
+        Task A, B;
+        auto enc = [](const char *x) { std::vector<uint8_t> v; for (; *x; x++) v.push_back(*x == 'A' ? 0 : *x == 'C' ? 1 : *x == 'G' ? 2 : 3); return v; };
+        A.ref = enc("GTATT"); A.qer = enc("ACGG"); A.h0 = 19;
+        B.ref = enc("A"); B.qer = enc("GAAGTAAA"); B.h0 = 38;
+        A.len1 = A.ref.size(); A.len2 = A.qer.size(); B.len1 = B.ref.size(); B.len2 = B.qer.size();
+        int resA[2][6];
+        for (int g = 0; g < 2; g++) {
+            std::vector<const Task *> v;
+            if (g == 1) for (int k = 0; k < 63; k++) v.push_back(&B);
+            v.push_back(&A);
+            int par[8]; params(0, par);
+            Packed a, b; a.build(v); b.build(v);
+            stock_run(par, 8, 100, a.p.data(), a.n, a.ref.data(), a.qer.data());
+            new_run(par, 8, 100, b.p.data(), b.n, b.ref.data(), b.qer.data());
+            long sb = bad_state;
+            compare_state(8, "review counterexample", g);
+            bool ok = sb == bad_state;
+            for (int i = 0; i < a.n; i++) {
+                int oa[6], ob[6]; a.out(i, oa); b.out(i, ob);
+                if (memcmp(oa, ob, sizeof(oa))) ok = false;
+                if (i == a.n - 1) memcpy(resA[g], oa, sizeof(oa));
+            }
+            printf("%-44s A: score %d gscore %d gtle %d | new %s\n", g ? "counterexample, A after 63 x B" : "counterexample, A alone",
+                   resA[g][0], resA[g][4], resA[g][2], ok ? "identical (outputs and DP state)" : "DIFFERENT");
+            if (!ok) bad++;
+        }
+        printf("%-44s %s\n", "counterexample: A depends on its group", memcmp(resA[0], resA[1], sizeof(resA[0])) ? "yes (as reported; runs with such parameters keep the stock grouping)" : "no");
     }
     printf("%s\n", bad ? "REGRESS FAILED" : "REGRESS OK");
     return bad ? 1 : 0;

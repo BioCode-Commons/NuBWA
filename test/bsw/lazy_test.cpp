@@ -20,8 +20,11 @@
 #include <vector>
 #include "bwamem.h"
 #include "bntseq.h"
+#include "mech_scratch.h"
+#include "bwa.h"
 
-uint64_t proc_freq, tprof[LIM_R][LIM_C], prof[LIM_R];
+uint64_t proc_freq, prof[LIM_R];
+tprof_row tprof[LIM_R];
 extern int bsw_lazy_test_waves;
 extern int bsw_sort_stock_order;
 #include <atomic>
@@ -44,8 +47,8 @@ int main(int argc, char **argv)
     fclose(fr);
     const int64_t l_pac = bns->l_pac;
 
-    mem_opt_t *opt = mem_opt_init();
-    static mem_cache mmc;
+    static mem_cache mmc;   // zeroed: mmc.bsw[0] == NULL
+    mmc.scratch[0] = new mech_scratch;
     int64_t wsize = BATCH_SIZE * SEEDS_PER_READ;
     mmc.seqBufLeftRef[0]  = (uint8_t *)_mm_malloc(wsize * MAX_SEQ_LEN_REF + MAX_LINE_LEN, 64);
     mmc.seqBufLeftQer[0]  = (uint8_t *)_mm_malloc(wsize * MAX_SEQ_LEN_QER + MAX_LINE_LEN, 64);
@@ -63,7 +66,40 @@ int main(int argc, char **argv)
     // modes 1..5: (len2/4, len1) task order with 0, 1, 2, 3, 5 lazy waves
     const int waves[] = {0, 0, 1, 2, 3, 5};
     long nreads = 0, nseeds = 0, npurged = 0, bad = 0, nregs = 0;
+    // Parameter sets: default; other wrap-free ones; and wrapping ones (review
+    // counterexample regime), for which the run must fall back to the stock
+    // schedule and order.  Every batch gets a freshly allocated mem_opt_t
+    // (the previous one is freed), so the BSW object cache in mmc must notice
+    // new contents and must not keep pointers into a freed matrix.
+    struct P { int a, b, o, e; } sets[] = {{1, 4, 6, 1}, {2, 6, 8, 2}, {1, 3, 5, 1}, {1, 100, 100, 1}, {1, 9, 120, 1}};
+    long nindep[2] = {0, 0};
+    // Run-level decision: default and {1,3,5,1} may regroup; the review
+    // counterexample regime {1,100,100,1}, {1,9,120,1} (m11 - (o+e) can wrap)
+    // and {2,6,8,2} (the stock first-column values can wrap) may not.
+    {
+        const int expect[5] = {1, 0, 1, 0, 0};
+        for (int k = 0; k < 5; k++) {
+            mem_opt_t *o = mem_opt_init();
+            o->a = sets[k].a; o->b = sets[k].b; o->o_del = o->o_ins = sets[k].o; o->e_del = o->e_ins = sets[k].e;
+            bwa_fill_scmat(o->a, o->b, o->mat);
+            int got = bsw_params_batch_independent(o);
+            if (got != expect[k]) {
+                fprintf(stderr, "bsw_params_batch_independent(a=%d b=%d o=%d e=%d) = %d, expected %d\n",
+                        sets[k].a, sets[k].b, sets[k].o, sets[k].e, got, expect[k]);
+                bad++;
+            }
+            free(o);
+        }
+    }
+    mem_opt_t *opt = NULL;
     for (long bi = 0; bi < nbatches; bi++) {
+        mem_opt_t *nopt = mem_opt_init();
+        const P &ps = sets[rng() % 5 == 0 ? 1 + rng() % 4 : 0];
+        nopt->a = ps.a; nopt->b = ps.b; nopt->o_del = nopt->o_ins = ps.o; nopt->e_del = nopt->e_ins = ps.e;
+        bwa_fill_scmat(nopt->a, nopt->b, nopt->mat);
+        free(opt);
+        opt = nopt;
+        nindep[bsw_params_batch_independent(opt) != 0]++;
         int nseq = 1 + rng() % 200;
         std::vector<std::string> qs(nseq);
         std::vector<bseq1_t> seqs(nseq);
@@ -163,6 +199,7 @@ int main(int argc, char **argv)
             }
         }
     }
+    printf("lazy_test: batches with batch-independent parameters %ld, with stock fallback %ld\n", nindep[1], nindep[0]);
     printf("lazy_test: %ld batches, %ld reads, %ld seeds, %ld purged, %ld second band tries; "
            "new task order with 0/1/2/3/5 lazy waves vs stock order and schedule: %ld differing reads\n",
            nbatches, nreads, nseeds, npurged, (long)bsw_second_try_tasks, bad);

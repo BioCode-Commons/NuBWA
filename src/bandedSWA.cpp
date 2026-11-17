@@ -2027,6 +2027,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
         pairArray[ii].id = ii;
         pairArray[ii].len1 = 0;
         pairArray[ii].len2 = pairArray[numPairs - 1].len2;
+        if (zero_padding_h0) pairArray[ii].h0 = 0;
     }
 
 #if RDT
@@ -2811,6 +2812,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
         pairArray[ii].id = ii;
         pairArray[ii].len1 = 0;
         pairArray[ii].len2 = 0;
+        if (zero_padding_h0) pairArray[ii].h0 = 0;
     }
 
 #if RDT

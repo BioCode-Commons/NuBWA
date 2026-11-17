@@ -3,6 +3,8 @@
 # build of src/ (all objects except main.o).
 # Usage: test/bsw/build_lazy.sh [outdir]   (default: test/bsw/build-lazy)
 set -euo pipefail
+# compiler temporaries stay in the workspace (not /tmp)
+[ -d "$(dirname "$0")/../../../../tmp" ] && export TMPDIR=${TMPDIR:-$(cd "$(dirname "$0")/../../../../tmp" && pwd)}
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 out=${1:-$here/build-lazy}

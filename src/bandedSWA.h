@@ -114,6 +114,9 @@ class BandedPairWiseSW {
     
 public:
     uint64_t SW_cells;
+    // Set by bwamem.cpp in grouped mode: padding lanes of the AVX-512
+    // wrappers get h0 = 0 instead of a stale value from the task array.
+    bool zero_padding_h0 = false;
 
     BandedPairWiseSW(const int o_del, const int e_del, const int o_ins,
                      const int e_ins, const int zdrop,

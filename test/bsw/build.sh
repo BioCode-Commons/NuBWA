@@ -6,6 +6,8 @@
 # "j <= ncol", here an explicit store (no int16 wrap at ncol = 32767).
 # Usage: test/bsw/build.sh [outdir]   (default: test/bsw/build)
 set -euo pipefail
+# compiler temporaries stay in the workspace (not /tmp)
+[ -d "$(dirname "$0")/../../../../tmp" ] && export TMPDIR=${TMPDIR:-$(cd "$(dirname "$0")/../../../../tmp" && pwd)}
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 out=${1:-$here/build}

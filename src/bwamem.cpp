@@ -2696,9 +2696,10 @@ static int bsw_lazy_waves()
 #if __AVX512BW__
         int r = e ? atoi(e) : 2;
 #else
-        // Other ISAs keep the stock kernels, whose 16-bit kernels were not
-        // checked for batch independence: stock schedule by default.
-        int r = e ? atoi(e) : 0;
+        // Other ISAs keep the stock kernels and the stock schedule (their
+        // 16-bit kernels were not checked for batch independence).
+        if (e && atoi(e) > 0) fprintf(stderr, "[BSW] BWAOPT_BSW_LAZY ignored: not an AVX-512 build\n");
+        int r = 0;
 #endif
         if (r != 2) fprintf(stderr, "[BSW] lazy extension: %d decision wave(s)%s\n", r, r <= 0 ? " (off)" : "");
         return r;
@@ -2833,23 +2834,78 @@ static std::vector<char> bsw_lazy_extend(const mem_opt_t *opt, bseq1_t *seq_, in
 }
 
 
-// Per-thread (tid) BandedPairWiseSW objects for the left and right
-// extensions, created on first use and kept for the run.  Their DP and SoA
+// Per-thread BandedPairWiseSW objects for the left and right extensions,
+// owned by the run's mem_cache (mmc->bsw[tid]; fastmap.cpp frees them after
+// the workers have joined).  The scoring matrix is copied into the cache and
+// the key covers all constructor arguments including the matrix contents, so
+// a different or reallocated mem_opt_t gets fresh objects.  The DP and SoA
 // buffers carry no state that matters between groups (F[ncol] is zeroed).
-static BandedPairWiseSW *bsw_obj[MAX_THREADS][2];
-static int bsw_obj_key[MAX_THREADS][2][9];
-static BandedPairWiseSW &bsw_get(int tid, int side, const mem_opt_t *opt)
+struct bsw_cache {
+    BandedPairWiseSW *obj[2] = {NULL, NULL};
+    int key[2][9];
+    int8_t mat[2][25];
+};
+void bsw_cache_free(bsw_cache *c)
 {
+    if (c == NULL) return;
+    delete c->obj[0]; delete c->obj[1];
+    delete c;
+}
+static BandedPairWiseSW &bsw_get(mem_cache *mmc, int tid, int side, const mem_opt_t *opt)
+{
+    if (mmc->bsw[tid] == NULL) mmc->bsw[tid] = new bsw_cache;
+    bsw_cache *c = mmc->bsw[tid];
     int key[9] = {opt->o_del, opt->e_del, opt->o_ins, opt->e_ins, opt->zdrop,
                   side ? opt->pen_clip3 : opt->pen_clip5, opt->a, opt->b, 1};
-    BandedPairWiseSW *&o = bsw_obj[tid][side];
-    if (o == NULL || memcmp(bsw_obj_key[tid][side], key, sizeof(key))) {
+    BandedPairWiseSW *&o = c->obj[side];
+    if (o == NULL || memcmp(c->key[side], key, sizeof(key)) || memcmp(c->mat[side], opt->mat, 25)) {
         delete o;
+        memcpy(c->key[side], key, sizeof(key));
+        memcpy(c->mat[side], opt->mat, 25);
         o = new BandedPairWiseSW(opt->o_del, opt->e_del, opt->o_ins, opt->e_ins, opt->zdrop,
-                                 side ? opt->pen_clip3 : opt->pen_clip5, opt->mat, opt->a, opt->b, 1);
-        memcpy(bsw_obj_key[tid][side], key, sizeof(key));
+                                 side ? opt->pen_clip3 : opt->pen_clip5, c->mat[side], opt->a, opt->b, 1);
     }
     return *o;
+}
+
+/* ---- When may BSW batches be regrouped? ----
+ * Lazy extension and the (len2/4, len1) task order change which tasks share
+ * a SIMD group.  With F[ncol] zeroed a task's result is independent of its
+ * group as long as the stock kernel arithmetic does not wrap (a wrapped value
+ * can survive in a column that only a group with a longer query computes).
+ * A run uses them only if, for its scoring parameters, no routable 8/16-bit
+ * task can wrap (T = 127 / 32767, B = -128 / -32768; sequences shorter than
+ * T + 1):
+ *  - a, b, o >= 0, e >= 1, and a, b, o+e <= T;
+ *  - m11 - (o+e) >= 1 - b - (o+e) >= B, and for N 1 - 1 - (o+e) >= B;
+ *  - the stock wrappers' first-column values h0 - o_del - k*e_del for
+ *    k <= T-1, computed without clamping, are >= B for every h0 >= hmin =
+ *    min_seed_len * a: every seed is at least min_seed_len long (checked per
+ *    block in mem_chain2aln) and a right extension starts from at least its
+ *    seed's score;
+ *  - every other value lies in [0, h0 + a*min(len1, len2)] <= T (routing),
+ *    or, for E/F/m11 - (o+e), in [1 - b - (o+e), T].
+ * Otherwise (or on non-AVX-512 builds) the stock schedule and order are used
+ * for the whole run. */
+int bsw_params_batch_independent(const mem_opt_t *opt)
+{
+#if !__AVX512BW__
+    return 0;
+#else
+    const int64_t a = opt->a, b = opt->b, amb = 1;
+    const int64_t oi = opt->o_ins, ei = opt->e_ins, od = opt->o_del, ed = opt->e_del;
+    if (a < 0 || b < 0 || oi < 0 || od < 0 || ei < 1 || ed < 1) return 0;
+    if (opt->min_seed_len < 1) return 0;
+    const int64_t hmin = (int64_t) opt->min_seed_len * a;
+    const int64_t T[2] = {127, 32767}, B[2] = {-128, -32768};
+    for (int k = 0; k < 2; k++) {
+        if (a > T[k] || b > T[k] || oi + ei > T[k] || od + ed > T[k]) return 0;
+        if (1 - b - (oi + ei) < B[k] || 1 - b - (od + ed) < B[k]) return 0;
+        if (1 - amb - (oi + ei) < B[k] || 1 - amb - (od + ed) < B[k]) return 0;
+        if (hmin - od - (T[k] - 1) * ed < B[k]) return 0;
+    }
+    return 1;
+#endif
 }
 
 
@@ -2864,15 +2920,12 @@ static BandedPairWiseSW &bsw_get(int tid, int side, const mem_opt_t *opt)
 // are collected in seqPairArrayAux).  Stock's len1 sort is harmless there
 // because the retries are already in len1 order; here they are not, so a
 // separate scratch array is used.
-int bsw_sort_stock_order = 0;
-std::atomic<long> bsw_second_try_tasks(0);   // tasks extended again with w << 1 (tests)   // tests (test/bsw/lazy_test): 1 = stock order and aliasing
-inline void sortPairsQlen(SeqPair *pairArray, int32_t count, SeqPair *tempArray, int32_t *hist)
+int bsw_sort_stock_order = 0;   // tests (test/bsw/lazy_test): 1 = stock order and schedule
+std::atomic<long> bsw_second_try_tasks(0);   // tasks extended again with w << 1 (tests)
+inline void sortPairsQlen(SeqPair *pairArray, int32_t count, SeqPair *tempArray, int32_t *hist,
+                          bool regroup)
 {
-#if __AVX512BW__
-    if (bsw_sort_stock_order) { sortPairsLen(pairArray, count, tempArray, hist); return; }
-#else
-    sortPairsLen(pairArray, count, tempArray, hist); return;   // stock order (stock kernels)
-#endif
+    if (!regroup) { sortPairsLen(pairArray, count, tempArray, hist); return; }   // stock
     std::vector<SeqPair> scratch;
     if (tempArray == pairArray) { scratch.resize(count); tempArray = scratch.data(); }
     sortPairsLen(pairArray, count, tempArray, hist);        // by len1 (stable)
@@ -2926,6 +2979,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
         mech_mul(mech_mul(size_t(nseq), size_t(SEEDS_PER_READ)), size_t(FAC)), sizeof(uint32_t));
 
     size_t spos = 0;
+    int seed_len_min = INT_MAX;    // shortest seed of the block (bsw_params_batch_independent)
     std::vector<int64_t> b6_win;   // lazy extension / B6_SIM: reference window of every chain
 
     // uint64_t timUP = __rdtsc();
@@ -3031,6 +3085,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
             for (int k=c->n-1; k >= 0; k--)
             {
                 s = &c->seeds[(uint32_t)srt[k]];
+                if (s->len < seed_len_min) seed_len_min = s->len;
 
                 mem_alnreg_t *a;
                 // a = kv_pushp(mem_alnreg_t, *av);
@@ -3264,6 +3319,11 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
     // tprof[MEM_ALN2_UP][tid] += __rdtsc() - timUP;
 
 
+    // Regrouping (lazy waves, task order) only where every task is proven
+    // free of signed wraps (bsw_params_batch_independent); otherwise this
+    // block runs the stock schedule and order.
+    const bool indep = !bsw_sort_stock_order && bsw_params_batch_independent(opt) &&
+                       seed_len_min >= opt->min_seed_len;
     // Left and right extension of the tasks in seqPairArrayLeft128[0, numPairsLeft)
     // and seqPairArrayRight128[0, numPairsRight) (the stock code, unchanged).
 #if !__AVX512BW__
@@ -3286,8 +3346,11 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
     // Now, process all the collected seq-pairs
     // First, left alignment, move out these calls
 #if __AVX512BW__
-    BandedPairWiseSW &bswLeft = bsw_get(tid, 0, opt);    // stock: constructed here per call
-    BandedPairWiseSW &bswRight = bsw_get(tid, 1, opt);
+    BandedPairWiseSW &bswLeft = bsw_get(mmc, tid, 0, opt);    // stock: constructed here per call
+    BandedPairWiseSW &bswRight = bsw_get(mmc, tid, 1, opt);
+    // Grouped (not stock) mode: padding lanes start from h0 = 0 instead of a
+    // stale value left in the task array.
+    bswLeft.zero_padding_h0 = bswRight.zero_padding_h0 = indep;
 #else
     // Other ISAs: stock construction point; the objects live until the
     // function returns, as stock's locals (bsw_stock_objs below).
@@ -3379,7 +3442,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
 #if ((!__AVX512BW__) && (!__AVX2__) && (!__SSE2__))
         bswLeft.scalarBandedSWAWrapper(pair_ar, seqBufLeftRef, seqBufLeftQer, nump, nthreads, w);
 #else
-        sortPairsQlen(pair_ar, nump, seqPairArrayAux, hist);
+        sortPairsQlen(pair_ar, nump, seqPairArrayAux, hist, indep);
         bswLeft.getScores16(pair_ar,
                             seqBufLeftRef,
                             seqBufLeftQer,
@@ -3450,7 +3513,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
 #if ((!__AVX512BW__) && (!__AVX2__) && (!__SSE2__))
         bswLeft.scalarBandedSWAWrapper(pair_ar, seqBufLeftRef, seqBufLeftQer, nump, nthreads, w);
 #else
-        sortPairsQlen(pair_ar, nump, seqPairArrayAux, hist);
+        sortPairsQlen(pair_ar, nump, seqPairArrayAux, hist, indep);
         bswLeft.getScores8(pair_ar,
                            seqBufLeftRef,
                            seqBufLeftQer,
@@ -3597,7 +3660,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
 #if ((!__AVX512BW__) && (!__AVX2__) && (!__SSE2__))
         bswRight.scalarBandedSWAWrapper(pair_ar, seqBufRightRef, seqBufRightQer, nump, nthreads, w);
 #else
-        sortPairsQlen(pair_ar, nump, seqPairArrayAux, hist);
+        sortPairsQlen(pair_ar, nump, seqPairArrayAux, hist, indep);
         bswRight.getScores16(pair_ar,
                              seqBufRightRef,
                              seqBufRightQer,
@@ -3670,7 +3733,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
 #if ((!__AVX512BW__) && (!__AVX2__) && (!__SSE2__))
         bswRight.scalarBandedSWAWrapper(pair_ar, seqBufRightRef, seqBufRightQer, nump, nthreads, w);
 #else
-        sortPairsQlen(pair_ar, nump, seqPairArrayAux, hist);
+        sortPairsQlen(pair_ar, nump, seqPairArrayAux, hist, indep);
         bswRight.getScores8(pair_ar,
                             seqBufRightRef,
                             seqBufRightQer,
@@ -3731,7 +3794,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
     };
 
     std::vector<char> lazy_ext;   // lazy extension: extended alignment slots
-    if (bsw_lazy_waves() <= 0 || b6_sim_waves()) {   // B6_SIM needs every extension
+    if (!indep || bsw_lazy_waves() <= 0 || b6_sim_waves()) {   // B6_SIM needs every extension
 #ifdef BWAOPT_EXPERIMENTAL
         uint64_t t0 = __rdtsc();
 #endif
