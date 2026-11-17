@@ -29,6 +29,10 @@ class CompareTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
     def compare(self,a,b,ha=HEADER,hb=HEADER):
+        if policy._HEAVY_FD is None:
+            with policy.heavy_lock():
+                policy.check_memory()
+                return self.compare(a,b,ha,hb)
         (self.path/'a.sam').write_text(ha+a)
         (self.path/'b.sam').write_text(hb+b)
         p = policy.run_capped([str(ROOT/'bench/cmp_sam.sh'),str(self.path/'a.sam'),str(self.path/'b.sam')],capture_output=True,text=True)
@@ -74,7 +78,7 @@ class CompareTests(unittest.TestCase):
         a,b=row(),row(**{'0':'q2'})
         r=self.compare(a+b,b+a)
         # Diagnostics may sort, but the acceptance gate must reject reordering.
-        gate = subprocess.run([str(ROOT/'bench/cmp_strict.sh'),str(self.path/'a.sam'),str(self.path/'b.sam')],capture_output=True)
+        gate = policy.strict_compare(self.path/'a.sam', self.path/'b.sam')
         self.assertEqual(gate.returncode,1)
     def test_missing_extra_reads(self):
         r=self.compare(row()+row(**{'0':'q2'}),row())
