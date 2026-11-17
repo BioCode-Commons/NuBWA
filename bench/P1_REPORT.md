@@ -7,8 +7,9 @@ Times are seconds; RSS is GiB. SMEM, SAL, and BSW are per-worker averages; SAM i
 | Stock 16T median | yes | 169.69 | 155.73 | 56.27 | 11.13 | 29.14 | 47.03 | 11.08 | 24.06 | 18.65 | — | — |
 | B2 initial parallel reads | yes | 153.55 | 139.58 | 40.43 | 9.50 | 30.01 | 46.65 | 12.07 | 103.58 | 18.63 | -9.51% | -10.37% |
 | B2 + parallel first touch | yes | 140.78 | 136.53 | 40.63 | 9.42 | 29.11 | 46.48 | 3.09 | 35.07 | 18.68 | -17.04% | -12.33% |
+| B3 SAL prefetch | yes | 142.19 | 137.58 | 40.10 | 9.44 | 29.94 | 47.04 | 3.46 | 38.36 | 18.66 | -16.21% | -11.65% |
 
-MEM_SA measurements: b2-L-t16: 4.79, b2-touch-L-t16: 4.72.
+MEM_SA measurements: b2-L-t16: 4.79, b2-touch-L-t16: 4.72, b3-L-t16: 4.76.
 
 ## Final scaling
 
@@ -24,3 +25,7 @@ The root workspace harness and goldens are existing P0 artifacts. Evidence is un
 Resource-rule violation: the initial read-only `pwd`, `rg` discovery and `cat` of the required task/plan/baseline documents were unpinned and uncapped. No heavy work or writes occurred in those commands. All subsequent shell commands were explicitly pinned and capped with workspace TMPDIR/TMP/TEMP. This exception is reported, not treated as authorization to relax the rules.
 
 Per-item results are single samples and may include host noise. The final matrix uses three repetitions in 8/16/32 order. The supplied stock medians are historical measurements, so final speedups are not contemporaneous interleaved A/B estimates. No protected SMEM function is changed.
+
+B3 corrects all three SAL prefetch precedence expressions (two `pos`, one `sp`). The loop already interleaves 20 independent lookups, prefetching the next LF step before the next full round. That distance is retained; no additional data-dependent logic or layout change was introduced.
+
+Review corrected chunk rounding to ceil(bytes / threads) before rounding to 2 MiB, so one-byte tails after an exact chunk boundary are included. The GRCh38 array sizes do not hit this edge; the initial B2/B3 timings use the equivalent chunk sizes for those inputs. A targeted boundary/short-read test validates the corrected helper, and every later L run uses it.
