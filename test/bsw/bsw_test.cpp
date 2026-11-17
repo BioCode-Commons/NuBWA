@@ -23,9 +23,12 @@
 #include "bandedSWA.h"
 
 uint64_t prof[10][112];
+extern uint64_t bsw16_stat[16] __attribute__((weak));
 
 extern "C" void stock_run(const int *par, int bits, int w, SeqPair *p, int n, uint8_t *ref, uint8_t *qer);
 extern "C" void new_run(const int *par, int bits, int w, SeqPair *p, int n, uint8_t *ref, uint8_t *qer);
+extern "C" const void *stock_run_fbuf(int bits, size_t *bytes);
+extern "C" const void *new_run_fbuf(int bits, size_t *bytes);
 typedef void (*run_fn)(const int *, int, int, SeqPair *, int, uint8_t *, uint8_t *);
 
 struct Task { int len1, len2, h0; int out[6]; std::vector<uint8_t> ref, qer; };
@@ -123,6 +126,34 @@ static long run_check(run_fn fn, const char *name, int side, int bits, int w,
     return pk.n;
 }
 
+// Run stock and new on the same batch (same buffer fill when BSW_TEST_FILL is
+// set) and compare all outputs and the F buffer left behind.
+static long bad_direct = 0, bad_fbuf = 0;
+static void run_direct(int side, int bits, int w, const std::vector<const Task *> &ts)
+{
+    if (bits == 0) return;
+    int par[8]; params(side, par);
+    Packed a, b; a.build(ts); b.build(ts);
+    stock_run(par, bits, w, a.p.data(), a.n, a.ref.data(), a.qer.data());
+    new_run(par, bits, w, b.p.data(), b.n, b.ref.data(), b.qer.data());
+    for (int i = 0; i < a.n; i++) {
+        int oa[6], ob[6]; a.out(i, oa); b.out(i, ob);
+        if (memcmp(oa, ob, sizeof(oa))) {
+            if (bad_direct++ < 20) {
+                fprintf(stderr, "DIRECT side=%d bits=%d w=%d n=%d lane=%d len1=%d len2=%d h0=%d:",
+                        side, bits, w, a.n, i, ts[i]->len1, ts[i]->len2, ts[i]->h0);
+                for (int k = 0; k < 6; k++) if (oa[k] != ob[k]) fprintf(stderr, " %s stock %d new %d", FN[k], oa[k], ob[k]);
+                fprintf(stderr, "\n");
+            }
+        }
+    }
+    size_t na, nb;
+    const void *fa = stock_run_fbuf(bits, &na), *fb = new_run_fbuf(bits, &nb);
+    if (getenv("BSW_TEST_FILL") && (na != nb || memcmp(fa, fb, na))) {
+        if (bad_fbuf++ < 5) fprintf(stderr, "FBUF differs after batch side=%d bits=%d n=%d\n", side, bits, a.n);
+    }
+}
+
 static int verify(const char *path, bool indep)
 {
     FILE *f = open_dump(path);
@@ -155,8 +186,9 @@ static int verify(const char *path, bool indep)
         for (auto &t : b.t) v.push_back(&t);
         int ci = b.bits == 8 ? 0 : b.bits == 16 ? 1 : 2;
         nt[ci] += v.size();
-        run_check(stock_run, "stock", b.side, b.bits, b.w, v, bad_stock, true);
-        run_check(new_run, "new", b.side, b.bits, b.w, v, bad_new, true);
+        run_check(stock_run, "stock", b.side, b.bits, b.w, v, bad_stock, !getenv("BSW_TEST_FILL"));
+        run_check(new_run, "new", b.side, b.bits, b.w, v, bad_new, !getenv("BSW_TEST_FILL"));
+        run_direct(b.side, b.bits, b.w, v);
         if (indep && b.bits != 0) {
             for (auto t : v) {
                 std::vector<const Task *> one(1, t);
@@ -172,9 +204,11 @@ static int verify(const char *path, bool indep)
     fclose(f);
     printf("batches %ld tasks8 %ld tasks16 %ld scalar %ld\n", nb, nt[0], nt[1], nt[2]);
     printf("stock-replay mismatches %ld\nnew mismatches %ld\n", bad_stock, bad_new);
+    printf("direct new-vs-stock output mismatches %ld, F-buffer mismatches %ld%s\n", bad_direct, bad_fbuf,
+           getenv("BSW_TEST_FILL") ? "" : " (F not compared: set BSW_TEST_FILL)");
     if (indep) printf("stock single-lane mismatches %ld / %ld\nstock shuffled mismatches %ld / %ld\n",
                       bad_single, nsingle, bad_shuf, nshuf);
-    return (bad_stock || bad_new || bad_single || bad_shuf) ? 1 : 0;
+    return (bad_direct || bad_fbuf || bad_single || bad_shuf) ? 1 : 0;
 }
 
 static int bench(const char *path, const char *impl, int reps, long maxtasks)
@@ -206,6 +240,48 @@ static int bench(const char *path, const char *impl, int reps, long maxtasks)
     }
     printf("%s: 8-bit %.3f s (%ld tasks)  16-bit %.3f s (%ld tasks)  total %.3f s\n",
            impl, tt[0], cnt[0], tt[1], cnt[1], tt[0] + tt[1]);
+    if (fn == new_run && bsw16_stat) {
+        const char *nm[] = {"groups", "rows", "rows_all_lanes_exited", "col_iters", "col_iters_all_exited",
+                            "trim_iters", "narrow_iters", "headtail_iters", "live_lane_cells", "rows_max(nrow)"};
+        for (int k = 0; k < 10; k++) printf("  bsw16 %-24s %lu\n", nm[k], (unsigned long)bsw16_stat[k]);
+        printf("  live lane-cells / (col_iters*32) = %.3f\n", bsw16_stat[8] / (32.0 * bsw16_stat[3]));
+    }
+    return 0;
+}
+
+// Interleaved A/B timing: every batch runs through stock and new back to back
+// (order alternating), so host noise hits both alike.  Reports per-kernel
+// sums and the new/stock ratio.
+static int abbench(const char *path, int reps, long maxtasks)
+{
+    FILE *f = open_dump(path);
+    std::vector<Batch> bs;
+    Batch b;
+    long n = 0;
+    while (read_batch(f, b) && n < maxtasks) { if (b.bits) { n += b.t.size(); bs.push_back(b); } }
+    fclose(f);
+    std::vector<Packed> pk(bs.size());
+    for (size_t i = 0; i < bs.size(); i++) {
+        std::vector<const Task *> v;
+        for (auto &t : bs[i].t) v.push_back(&t);
+        pk[i].build(v);
+    }
+    double tt[2][2] = {{0, 0}, {0, 0}};  // [impl][bits16]
+    for (int r = 0; r < reps; r++)
+        for (size_t i = 0; i < bs.size(); i++) {
+            int par[8]; params(bs[i].side, par);
+            int k = bs[i].bits == 16;
+            for (int q = 0; q < 2; q++) {
+                int impl = (q + i + r) & 1;
+                run_fn fn = impl ? new_run : stock_run;
+                auto t0 = std::chrono::steady_clock::now();
+                fn(par, bs[i].bits, bs[i].w, pk[i].p.data(), pk[i].n, pk[i].ref.data(), pk[i].qer.data());
+                tt[impl][k] += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            }
+        }
+    printf("stock: 8-bit %.3f s 16-bit %.3f s | new: 8-bit %.3f s 16-bit %.3f s | new/stock 8-bit %.3f 16-bit %.3f total %.3f\n",
+           tt[0][0], tt[0][1], tt[1][0], tt[1][1], tt[1][0] / tt[0][0], tt[1][1] / tt[0][1],
+           (tt[1][0] + tt[1][1]) / (tt[0][0] + tt[0][1]));
     return 0;
 }
 
@@ -343,6 +419,8 @@ int main(int argc, char **argv)
     if (argc >= 3 && !strcmp(argv[1], "verify")) return verify(argv[2], argc > 3 && !strcmp(argv[3], "indep"));
     if (argc >= 4 && !strcmp(argv[1], "bench"))
         return bench(argv[2], argv[3], argc > 4 ? atoi(argv[4]) : 1, argc > 5 ? atol(argv[5]) : 1L << 40);
+    if (argc >= 3 && !strcmp(argv[1], "abbench"))
+        return abbench(argv[2], argc > 3 ? atoi(argv[3]) : 1, argc > 4 ? atol(argv[4]) : 1L << 40);
     if (argc >= 4 && !strcmp(argv[1], "synth")) return synth(strtoull(argv[2], 0, 10), atol(argv[3]));
     fprintf(stderr, "usage: bsw_test verify <dump> [indep] | bench <dump> <stock|new> [reps] [maxtasks] | synth <seed> <batches>\n");
     return 2;

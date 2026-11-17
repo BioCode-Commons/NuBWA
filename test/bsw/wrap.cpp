@@ -11,6 +11,19 @@
 #error WRAP_NAME must be defined
 #endif
 
+#define CAT2(a, b) a##b
+#define CAT(a, b) CAT2(a, b)
+static thread_local BandedPairWiseSW *last_obj = NULL;
+
+// Pointer to the persistent F buffer of the last object used (bits 8 or 16),
+// so that the test can compare the state stock and new leave behind.
+extern "C" const void *CAT(WRAP_NAME, _fbuf)(int bits, size_t *bytes)
+{
+    if (last_obj == NULL) { *bytes = 0; return NULL; }
+    if (bits == 16) { *bytes = (size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * 2; return last_obj->F16_; }
+    *bytes = (size_t)MAX_SEQ_LEN8 * SIMD_WIDTH8; return last_obj->F8_;
+}
+
 // par: o_del e_del o_ins e_ins zdrop end_bonus a b
 extern "C" void WRAP_NAME(const int *par, int bits, int w, SeqPair *p, int n,
                           uint8_t *ref, uint8_t *qer)
@@ -39,6 +52,7 @@ extern "C" void WRAP_NAME(const int *par, int bits, int w, SeqPair *p, int n,
         memset(obj->H8_, v, MAX_SEQ_LEN8 * SIMD_WIDTH8);
         memset(obj->H8__, v, MAX_SEQ_LEN8 * SIMD_WIDTH8);
     }
+    last_obj = obj;
     if (bits == 16) obj->getScores16(p, ref, qer, n, 1, w);
     else if (bits == 8) obj->getScores8(p, ref, qer, n, 1, w);
     else obj->scalarBandedSWAWrapper(p, ref, qer, n, 1, w);
