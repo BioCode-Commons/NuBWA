@@ -535,13 +535,16 @@ static int sort_dedup_impl(const mem_opt_t *opt, const bntseq_t *bns,
     }
     }
     /* Fixed-point test for the output (see rescue_dedup()): no patching,
+     * max_chain_gap >= 0 (so q->re > p->rb implies p->rb < q->re + gap and the
+     * backward scan reaches every candidate; -G may be negative),
      * 0 <= mask_level_redun < 1, every kept region has re > rb and qe > qb,
      * nothing was marked identical (so pp[0..n) is the kept set in end order),
      * and the rid layout is consistent: whenever a region r precedes p in end
      * order with r->re > p->rb, r has p's rid. Then each pair that could be
      * redundant was compared by the backward scan in this pass, so the kept
      * regions are pairwise non-redundant and their keys distinct. */
-    if (fixed_point && bns == 0 && m == n && opt->mask_level_redun >= 0.0f && opt->mask_level_redun < 1.0f) {
+    if (fixed_point && bns == 0 && m == n && opt->max_chain_gap >= 0 &&
+        opt->mask_level_redun >= 0.0f && opt->mask_level_redun < 1.0f) {
         int ok = 1, run = 0; // run: start of the maximal equal-rid run ending at i-1
         for (i = 0; i < n && ok; ++i)
             if (!(pp[i]->re > pp[i]->rb && pp[i]->qe > pp[i]->qb)) ok = 0;
