@@ -107,7 +107,8 @@ def main():
         if not golden and a.set != 'tiny' and os.environ.get('BWAOPT_SINK_NULL') != '1':
             fixed = any(a.extra[i:i+2] == ['-K', '100000000'] for i in range(len(a.extra)))
             candidate = ROOT/'bench/golden'/(f'K1e8/{a.set}.sam' if fixed else f'defK/{a.set}.t{a.threads}.sam')
-            if candidate.exists(): golden = str(candidate)
+            custom_chunk = any(x.startswith('-K') for x in a.extra) and not fixed
+            if not custom_chunk and candidate.exists(): golden = str(candidate)
         if golden:
             strict_gate(golden, out/'out.sam', out/'identity.json')
         disk_check()

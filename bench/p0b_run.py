@@ -14,6 +14,16 @@ def compare(a,b,name):
     dest=BASE/(name+'.json')
     return strict_gate(a, b, dest)
 
+def diagnose(a,b,name):
+    # Different default-K thread counts intentionally have different batching.
+    # This comparison describes differences; it is never an acceptance decision.
+    with heavy_lock():
+        check_memory()
+        p=run_capped([ROOT/'bench/cmp_sam.sh',a,b],capture_output=True,text=True)
+        if p.returncode not in (0,1): raise RuntimeError(p.stderr)
+        (BASE/(name+'.json')).write_text(p.stdout)
+
+
 def run(name,ds,t,fixed=True,golden=None,env=None,binary=STOCK,check=None):
     out=BASE/name
     if (out/'identity.json').exists() and json.loads((out/'identity.json').read_text()).get('exit_code', 0):
@@ -58,7 +68,7 @@ def main():
     for ds in ('M','L'):
         for t in (8,16,32): run(f'gold-def-{ds}-t{t}',ds,t,False,golden=f'defK/{ds}.t{t}.sam')
         for a,b in ((8,16),(8,32),(16,32)):
-            compare(ROOT/f'bench/golden/defK/{ds}.t{a}.sam',ROOT/f'bench/golden/defK/{ds}.t{b}.sam',f'{ds}-default-t{a}-t{b}')
+            diagnose(ROOT/f'bench/golden/defK/{ds}.t{a}.sam',ROOT/f'bench/golden/defK/{ds}.t{b}.sam',f'{ds}-default-t{a}-t{b}')
     for rep in range(1,4):
         for t in (8,16,32): run(f'baseline-L-t{t}-r{rep}','L',t)
     for t in (1,4): run(f'scaling-M-t{t}','M',t)
