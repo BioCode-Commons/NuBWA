@@ -1075,26 +1075,41 @@ int mem_kernel1_core(FMI_search *fmi,
     }
     // tot_len *= N_SMEM_KERNEL;
     // fprintf(stderr, "wsize: %d, tot_len: %d\n", mmc->wsize_mem[tid], tot_len);
-    // This covers enc_qdb/SMEM reallocs
+    // This covers enc_qdb/SMEM reallocs.  The three buffers are tracked
+    // separately: mem_collect_smem() may grow matchArray (wsize_mem) on its
+    // own, so wsize_mem is no longer a valid bound for enc_qdb or the
+    // per-item arrays (stock assumed it was and could overflow enc_qdb on
+    // the next block).
     if (tot_len >= mmc->wsize_mem[tid])
     {
         fprintf(stderr, "[%0.4d] Re-allocating SMEM data structures due to enc_qdb\n", tid);
         int64_t tmp = mmc->wsize_mem[tid];
         mmc->wsize_mem[tid] = tot_len;
-        mmc->wsize_mem_s[tid] = tot_len;
-        mmc->wsize_mem_r[tid] = tot_len;
         mmc->matchArray[tid]   = (SMEM *) _mm_realloc(mmc->matchArray[tid],
                                                       tmp, mmc->wsize_mem[tid], sizeof(SMEM));
             //realloc(mmc->matchArray[tid], mmc->wsize_mem[tid] *   sizeof(SMEM));
-        mmc->min_intv_ar[tid]  = (int32_t *) realloc(mmc->min_intv_ar[tid],
-                                                     mmc->wsize_mem[tid] *  sizeof(int32_t));
-        mmc->query_pos_ar[tid] = (int16_t *) realloc(mmc->query_pos_ar[tid],
-                                                     mmc->wsize_mem[tid] *  sizeof(int16_t));
-        mmc->enc_qdb[tid]      = (uint8_t *) realloc(mmc->enc_qdb[tid],
-                                                      mmc->wsize_mem[tid] * sizeof(uint8_t));
-        mmc->rid[tid]          = (int32_t *) realloc(mmc->rid[tid],
-                                                      mmc->wsize_mem[tid] * sizeof(int32_t));
         // w.mmc.lim[l]        = (int32_t *) _mm_malloc((BATCH_SIZE + 32) * sizeof(int32_t), 64);
+    }
+    // enc_qdb holds the concatenated reads of this block: tot_len bytes.
+    if (tot_len >= mmc->wsize_mem_s[tid])
+    {
+        mmc->wsize_mem_s[tid] = tot_len;
+        mmc->enc_qdb[tid]      = (uint8_t *) realloc(mmc->enc_qdb[tid],
+                                                      mmc->wsize_mem_s[tid] * sizeof(uint8_t));
+        assert(mmc->enc_qdb[tid] != NULL);
+    }
+    // min_intv_ar / query_pos_ar / rid are indexed by read (< nseq <= tot_len)
+    // and by re-seeding item (< num_smem1 <= matchArray capacity).
+    if (mmc->wsize_mem_r[tid] < mmc->wsize_mem[tid] || mmc->wsize_mem_r[tid] < nseq)
+    {
+        mmc->wsize_mem_r[tid] = mmc->wsize_mem[tid] > nseq ? mmc->wsize_mem[tid] : nseq;
+        mmc->min_intv_ar[tid]  = (int32_t *) realloc(mmc->min_intv_ar[tid],
+                                                     mmc->wsize_mem_r[tid] *  sizeof(int32_t));
+        mmc->query_pos_ar[tid] = (int16_t *) realloc(mmc->query_pos_ar[tid],
+                                                     mmc->wsize_mem_r[tid] *  sizeof(int16_t));
+        mmc->rid[tid]          = (int32_t *) realloc(mmc->rid[tid],
+                                                      mmc->wsize_mem_r[tid] * sizeof(int32_t));
+        assert(mmc->min_intv_ar[tid] != NULL && mmc->query_pos_ar[tid] != NULL && mmc->rid[tid] != NULL);
     }
 
     SMEM    *matchArray   = mmc->matchArray[tid];
