@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import subprocess
 
 ROOT = Path('/home/wxedward/bwa-opt')
@@ -173,30 +172,14 @@ def popen_capped(command, cpus=CPUS, **kwargs):
 
 
 def strict_compare(a, b):
-    """Run the lead's gate unchanged; reap its residual FIFO drainers on exit.
-
-    Those background readers can otherwise keep capture pipes and the inherited
-    lock open after the gate has returned its final status. A private process
-    group confines cleanup to this invocation, after cmp and filters finish.
-    """
+    """Run the lead's self-cleaning gate under the shared lock and resource cap."""
     if _HEAVY_FD is None:
         with heavy_lock():
             check_memory()
             return strict_compare(a, b)
     check_memory()
-    p = subprocess.Popen(scope_command([str(ROOT/'bench/cmp_strict.sh'), str(a), str(b)]),
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                         start_new_session=True,
-                         pass_fds=(() if _HEAVY_FD is None else (_HEAVY_FD,)))
-    try:
-        p.wait()
-    finally:
-        try:
-            os.killpg(p.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-    stdout, stderr = p.communicate()
-    return subprocess.CompletedProcess(p.args, p.returncode, stdout, stderr)
+    return run_capped([str(ROOT/'bench/cmp_strict.sh'), str(a), str(b)],
+                      capture_output=True, text=True)
 
 
 def strict_gate(a, b, log):

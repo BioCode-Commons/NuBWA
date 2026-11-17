@@ -39,6 +39,6 @@ lock inode before adopting it; diagnostic SAM sorts use `popen_capped`, and
 read-preparation idxstats uses `run_capped`. The launcher-kill regression checks
 both Python ancestors of a live sort and the separate idxstats path.
 
-The lead's `cmp_strict.sh` is used unchanged. Its caller runs it in a private
-process group and removes residual FIFO-reader helpers only after the gate has
-returned its final status, so completed comparisons release pipes and lock fds.
+The lead's `cmp_strict.sh` is used unchanged and owns filter cleanup and reaping.
+Its caller uses the ordinary capped subprocess runner with the inherited lock fd;
+no process-group cleanup wrapper is needed.
