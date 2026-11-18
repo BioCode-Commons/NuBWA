@@ -19,3 +19,9 @@
 | 3 | 91.21 / 89.59 (0.982) | 11.20 / 11.35 | 6.44 / 6.83 |
 Depth sweep (new code, 2 rounds, depth 20/32/64): MEM_SA 6.48/6.74/6.82 and 6.52/6.63/6.77; PROCESS 89.5/90.8/89.7 and 90.2/89.7/89.6. More in-flight lookups do not help (likely line-fill-buffer limit), so (a) is a negative result.
 The non-SA part of the SAL timer (chaining incl. rid lookup and tree) drops 4.79 -> 4.49 s per thread (about -6%). mem_chain_flt has no timer of its own; the net PROCESS gain is about 0.7-1.6 s (~1%) with depth 64, so roughly 1-2% expected with depth 20. Gains in this area are small: the remaining cost is cache misses on seeds, not allocation or search.
+
+## Review fixes (Astra)
+- kbtree is now owned by a thread_local holder whose destructor calls kb_destroy (no leak per kt_for worker). LeakSanitizer build, chr21 S, -t 2 -K 300001 (101 batches, workers recreated per batch): no leak report.
+- Chain dump: PRE hashes only pos/rid/n/seeds/frac_rep; w/kept/first are hashed in POST only. Re-run old vs new, GRCh38 S 16T K1e8: identical.
+- New tests: test/p7/bns_hint_test.cpp (exhaustive intervals over a synthetic bns with empty contigs, both strands, -1/-2, rb==re, boundary-spanning seed then next seed, bad hints) and test/p7/kbtree_reset_test.cpp (20k consecutive reads, single-node and split trees, vs fresh kb_init trees; ASan clean). Both pass.
+- Shipped depth 20 re-verified on GRCh38: L 16T K1e8 and L 16T defK strict-identical to goldens.

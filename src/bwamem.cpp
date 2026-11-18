@@ -1240,10 +1240,14 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
         assert(matchArray[smem_ptr].rid == l);
 
         // per-thread tree, emptied for each read (state identical to kb_init)
-        static thread_local kbtree_t(chn) *tls_tree = NULL;
-        if (tls_tree == NULL) tls_tree = kb_init(chn, KB_DEFAULT_SIZE + 8); // +8, due to addition of counters in chain
-        else tls_tree = kb_reset(chn, tls_tree, KB_DEFAULT_SIZE + 8);
-        kbtree_t(chn) *tree = tls_tree;
+        struct chn_tree_holder { // owns the tree; freed when the worker thread exits
+            kbtree_t(chn) *t = NULL;
+            ~chn_tree_holder() { if (t) kb_destroy(chn, t); }
+        };
+        static thread_local chn_tree_holder tls_tree;
+        if (tls_tree.t == NULL) tls_tree.t = kb_init(chn, KB_DEFAULT_SIZE + 8); // +8, due to addition of counters in chain
+        else tls_tree.t = kb_reset(chn, tls_tree.t, KB_DEFAULT_SIZE + 8);
+        kbtree_t(chn) *tree = tls_tree.t;
         mem_chain_v *chain = &chain_ar[l];
         size = 0;
 
@@ -1373,7 +1377,7 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
 // per read, the chains before and after mem_chain_flt.
 #include <mutex>
 #include <string>
-static void chain_dump(const char *tag, const bseq1_t *seq, const mem_chain_v *chn)
+static void chain_dump(const char *tag, const bseq1_t *seq, const mem_chain_v *chn, bool post)
 {
     // one line per read and phase: FNV-1a over every chain/seed field, in order
     static std::mutex mu;
@@ -1383,7 +1387,8 @@ static void chain_dump(const char *tag, const bseq1_t *seq, const mem_chain_v *c
     for (size_t i = 0; i < chn->n; ++i) {
         const mem_chain_t *c = &chn->a[i];
         float fr = c->frac_rep; uint32_t fb; memcpy(&fb, &fr, 4);
-        mix((uint64_t) c->pos); mix(c->rid); mix(c->n); mix(c->w); mix(c->kept); mix((uint64_t)(int64_t) c->first);
+        mix((uint64_t) c->pos); mix(c->rid); mix(c->n);
+        if (post) { mix(c->w); mix(c->kept); mix((uint64_t)(int64_t) c->first); } // set by mem_chain_flt only
         mix(c->is_alt); mix(c->seqid); mix(fb);
         for (int j = 0; j < c->n; ++j) {
             mix((uint64_t) c->seeds[j].rbeg); mix(c->seeds[j].qbeg); mix(c->seeds[j].len); mix(c->seeds[j].score);
@@ -1512,11 +1517,11 @@ int mem_kernel1_core(FMI_search *fmi,
     {
         chn = &chain_ar[l];
 #ifdef BWAOPT_CHAIN_DUMP
-        chain_dump("PRE", &seq_[l], chn);
+        chain_dump("PRE", &seq_[l], chn, false);
 #endif
         chn->n = mem_chain_flt(opt, chn->n, chn->a, tid);
 #ifdef BWAOPT_CHAIN_DUMP
-        chain_dump("POST", &seq_[l], chn);
+        chain_dump("POST", &seq_[l], chn, true);
 #endif
     }
     printf_(VER, "7. Done mem_chain_flt..\n");
