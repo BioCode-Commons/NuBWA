@@ -157,3 +157,6 @@ The following are the highlights of the ert based bwa-mem2 tool:
 Vasimuddin Md, Sanchit Misra, Heng Li, Srinivas Aluru.
 <b> Efficient Architecture-Aware Acceleration of BWA-MEM for Multicore Systems. </b>
 <i> IEEE Parallel and Distributed Processing Symposium (IPDPS), 2019. [10.1109/IPDPS.2019.00041](https://doi.org/10.1109/IPDPS.2019.00041) </i>
+
+See [OPTIMIZATION.md](OPTIMIZATION.md) for the optimized build contract,
+identity policy, retained controls, and resource and ownership details.
