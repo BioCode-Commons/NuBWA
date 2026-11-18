@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 # Runs test/smem_diff.sh once per alignment-option set, to cover option-
-# dependent kernel paths, in particular the pass-3 table path that stops
-# inside the table (minSeedLen = -k + 1 <= 12) and different pass-3
-# thresholds (-y = max_mem_intv; -y 0 skips pass 3).
+# dependent kernel paths and pass-3 thresholds (-y 0 skips pass 3).
 #
 # usage: test/smem_diff_opts.sh <binary> <index> <R1> <R2|-> <workdir> [threads] [stock binary]
 set -uo pipefail

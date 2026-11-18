@@ -975,7 +975,6 @@ static void smem_rot_init()
 }
 
 static pthread_once_t smem_config_once = PTHREAD_ONCE_INIT;
-static std::atomic<int> smem_kmer_k(0);  // set by mem_collect_smem before the config print
 static void smem_print_config()
 {
     if (smem_use_stock_impl())
@@ -986,10 +985,9 @@ static void smem_print_config()
         std::string rot;
         for (size_t i = 0; i < smem_rot.size(); i++)
             rot += (i ? "," : "") + std::to_string(smem_rot[i]);
-        fprintf(stderr, "[SMEM] kernels=batched K=%d occ=%s simd_build=%d kmer=%d passes=%d sort=%s rotate=%s\n",
+        fprintf(stderr, "[SMEM] kernels=batched K=%d occ=%s simd_build=%d sort=%s rotate=%s\n",
                 FMI_search::smem_batch_k(), FMI_search::smem_simd() ? "simd" : "scalar",
-                FMI_search::smem_simd_built(), smem_kmer_k.load(),
-                smem_kmer_k.load() ? FMI_search::smem_kmer_passes() : 0,
+                FMI_search::smem_simd_built(),
                 smem_fast_sort() ? "fast" : "stock", rot.empty() ? "none" : rot.c_str());
     }
 }
@@ -1109,7 +1107,6 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
         smem_rot_reads[rot] += nseq;
     }
 #define SMEM_ROT_ADD(pass_, cyc_) do { if (rot >= 0) smem_rot_cyc[rot][pass_] += (cyc_); } while (0)
-    smem_kmer_k.store(fmi->kmer_k, std::memory_order_relaxed);  // same value from every thread
     pthread_once(&smem_config_once, smem_print_config);
     uint64_t tim_smem = __rdtsc();
     if (use_stock)
