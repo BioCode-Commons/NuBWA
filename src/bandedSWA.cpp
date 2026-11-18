@@ -1494,6 +1494,8 @@ void BandedPairWiseSW::smithWaterman256_16(uint16_t seq1SoA[],
     __m256i maxScore256 = hval;
     for(j = 0; j < ncol; j++)
         _mm256_store_si256((__m256i *)(F + j * SIMD_WIDTH16), zero256);
+    // Adopted FNCOL0 reference semantics, including the tail boundary cell.
+    _mm256_store_si256((__m256i *)(F + (int32_t) ncol * SIMD_WIDTH16), zero256);
     
     __m256i x256 = zero256;
     __m256i y256 = zero256;
@@ -4108,6 +4110,8 @@ void BandedPairWiseSW::smithWaterman128_16(uint16_t seq1SoA[],
     __m128i maxScore128 = hval;
     for(j = 0; j < ncol; j++)
         _mm_store_si128((__m128i *)(F + j * SIMD_WIDTH16), zero128);
+    // Adopted FNCOL0 reference semantics, including the tail boundary cell.
+    _mm_store_si128((__m128i *)(F + (int32_t) ncol * SIMD_WIDTH16), zero128);
     
     __m128i x128 = zero128;
     __m128i y128 = zero128;
