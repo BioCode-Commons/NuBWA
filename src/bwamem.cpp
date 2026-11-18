@@ -39,6 +39,8 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "mech_scratch.h"
 #include <atomic>
 #include <optional>
+#include <climits>
+#include <cmath>
 #include <vector>
 
 //----------------
@@ -825,11 +827,82 @@ int mem_chain_flt(const mem_opt_t *opt, int n_chn_, mem_chain_t *a_, int tid)
         for (i = 0; i < n_chn; ++i) a[i] = sorted_tmp[keys[i].idx];
 
         if (cbeg.size() < (size_t) n_chn) { cbeg.resize(n_chn); cend.resize(n_chn); }
-        for (i = 0; i < n_chn; ++i) { cbeg[i] = chn_beg(a[i]); cend[i] = chn_end(a[i]); }
+        bool valid_intervals = true;
+        for (i = 0; i < n_chn; ++i) {
+            cbeg[i] = chn_beg(a[i]); cend[i] = chn_end(a[i]);
+            if (cbeg[i] < 0 || cend[i] < cbeg[i]) valid_intervals = false;
+        }
 
-        // pairwise chain comparisons
+        // Hoist the shift and spans only when they are representable; otherwise
+        // preserve the stock loop's conditional evaluation of these expressions.
+        // Stopping chains form a growing prefix of decreasing kept weights.
+        // Its first significant overlap stops the scan; without one, only unset
+        // first fields and the existence of a suffix overlap can change.
+        static thread_local std::vector<int> kept_beg, kept_end, kept_weight, unshadowed;
+        static thread_local std::vector<char> kept_alt;
         a[0].kept = 3;
         chains_v.push_back(0);
+        if (valid_intervals && opt->min_seed_len >= 0 && opt->min_seed_len <= INT_MAX / 2 &&
+            std::isfinite(opt->drop_ratio) && opt->drop_ratio >= 0)
+        {
+            kept_beg.clear(); kept_end.clear(); kept_weight.clear(); kept_alt.clear();
+            unshadowed.clear();
+            kept_beg.push_back(cbeg[0]); kept_end.push_back(cend[0]);
+            kept_weight.push_back((int) a[0].w); kept_alt.push_back(a[0].is_alt);
+            unshadowed.push_back(0);
+            int stop_prefix = 0;
+            for (i = 1; i < n_chn; ++i)
+            {
+                const int bi = cbeg[i], ei = cend[i], li = ei - bi;
+                const int wi = (int) a[i].w;
+                const int nch = (int) chains_v.size();
+                while (stop_prefix < nch &&
+                       wi < kept_weight[stop_prefix] * opt->drop_ratio &&
+                       kept_weight[stop_prefix] - wi >= (opt->min_seed_len << 1))
+                    ++stop_prefix;
+
+                const auto overlaps = [&](int j) {
+                    const int b_max = kept_beg[j] > bi? kept_beg[j] : bi;
+                    const int e_min = kept_end[j] < ei? kept_end[j] : ei;
+                    if (e_min <= b_max || (kept_alt[j] && !a[i].is_alt)) return false;
+                    const int lj = kept_end[j] - kept_beg[j];
+                    const int min_l = li < lj? li : lj;
+                    return e_min - b_max >= min_l * opt->mask_level && min_l < opt->max_chain_gap;
+                };
+
+                for (k = 0; k < stop_prefix; ++k)
+                    if (overlaps(k)) {
+                        mem_chain_t *c = &a[chains_v[k]];
+                        if (c->first < 0) c->first = i;
+                        break;
+                    }
+                if (k < stop_prefix) continue;
+
+                // No later chain can stop the scan. Only unset first fields
+                // and the existence of a significant overlap can change.
+                bool large_ovlp = false;
+                size_t n_unshadowed = 0;
+                for (int j : unshadowed) {
+                    mem_chain_t *c = &a[chains_v[j]];
+                    if (c->first >= 0) continue;
+                    if (j >= stop_prefix && overlaps(j)) {
+                        c->first = i;
+                        large_ovlp = true;
+                    } else unshadowed[n_unshadowed++] = j;
+                }
+                unshadowed.resize(n_unshadowed);
+                if (!large_ovlp)
+                    for (k = stop_prefix; k < nch; ++k)
+                        if (overlaps(k)) { large_ovlp = true; break; }
+
+                a[i].kept = large_ovlp? 2 : 3;
+                chains_v.push_back(i);
+                kept_beg.push_back(bi); kept_end.push_back(ei);
+                kept_weight.push_back(wi); kept_alt.push_back(a[i].is_alt);
+                unshadowed.push_back(nch);
+            }
+        }
+        else
         for (i = 1; i < n_chn; ++i)
         {
             int large_ovlp = 0;
