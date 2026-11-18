@@ -125,15 +125,4 @@ char* indexEle::bwa_idx_infer_prefix(const char *hint)
     }
 }
 
-#if TEST
-//int main(int argc, char* argv[])
-//{
-//  printf("Testing read_index_ele...\n");
-//  indexEle *bwaEle = new indexEle();
-//  
-//  bwaEle->bwa_idx_load_ele("/projects/PCL-GBB/wasim/read_and_ref_data_1/hgaa.fa",
-//                          BWA_IDX_ALL);
-//
-//  delete bwaEle;
-//}
-#endif
+

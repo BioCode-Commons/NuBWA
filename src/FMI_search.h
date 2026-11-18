@@ -74,7 +74,7 @@ GET_OCC(pp, c, occ_id_pp, y_pp, occ_pp, one_hot_bwt_str_c_pp, match_mask_pp) \
 
 typedef struct smem_struct
 {
-#ifdef DEBUG
+#ifdef BWAOPT_SMEM_DEBUG_LAYOUT
     uint64_t info; // for debug
 #endif
     uint32_t rid;
@@ -175,7 +175,9 @@ class FMI_search: public indexEle
     static int smem_batch_k();
     static int smem_simd();
     static int smem_simd_built();
+#ifdef BWAOPT_EXPERIMENTAL
     static void smem_set_variant(int v);
+#endif
     // Sort the SMEMs of one block into the order produced by the stock
     // qsort(compare_smem) + per-read ks_introsort(intv_lt1).  Returns false
     // (array untouched) if the stock sort has to be used instead.

@@ -36,12 +36,20 @@ extern ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *op
 #define PIPEIO_STOCK_WORKERS 2
 #define WBUF_SZ         (8u << 20)
 
+#ifdef BWAOPT_MEASURE
 static inline double now_s()
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec + ts.tv_nsec * 1e-9;
 }
+
+#endif
+#ifdef BWAOPT_MEASURE
+#define P4_MEASURE(...) __VA_ARGS__
+#else
+#define P4_MEASURE(...)
+#endif
 
 namespace {
 
@@ -76,8 +84,8 @@ template <class T> struct BQ {
     std::deque<size_t> w;
     size_t          cap, maxw, curw;
     bool            closed, cancelled;
-    double          wait_push, wait_pop;   // seconds blocked
-    BQ(size_t c, size_t mw = (size_t)-1) : cap(c), maxw(mw), curw(0), closed(false), cancelled(false), wait_push(0), wait_pop(0) {
+    P4_MEASURE(double wait_push, wait_pop;) // seconds blocked
+    BQ(size_t c, size_t mw = (size_t)-1) : cap(c), maxw(mw), curw(0), closed(false), cancelled(false) P4_MEASURE(, wait_push(0), wait_pop(0)) {
         pthread_mutex_init(&mu, 0); pthread_cond_init(&not_empty, 0); pthread_cond_init(&not_full, 0);
     }
     bool full(size_t add) { return q.size() >= cap || (!q.empty() && curw + add > maxw); }
@@ -85,9 +93,9 @@ template <class T> struct BQ {
     bool push(const T &v, size_t wt = 0) {
         pthread_mutex_lock(&mu);
         if (!cancelled && full(wt)) {
-            double t = now_s();
+    P4_MEASURE(double t = now_s();)
             while (!cancelled && full(wt)) pthread_cond_wait(&not_full, &mu);
-            wait_push += now_s() - t;
+    P4_MEASURE(wait_push += now_s() - t;)
         }
         if (cancelled) { pthread_mutex_unlock(&mu); return false; }
         q.push_back(v); w.push_back(wt); curw += wt;
@@ -107,9 +115,9 @@ template <class T> struct BQ {
     bool pop(T &v) {   // false when closed and drained
         pthread_mutex_lock(&mu);
         if (q.empty() && !closed) {
-            double t = now_s();
+    P4_MEASURE(double t = now_s();)
             while (q.empty() && !closed) pthread_cond_wait(&not_empty, &mu);
-            wait_pop += now_s() - t;
+    P4_MEASURE(wait_pop += now_s() - t;)
         }
         bool ok = !q.empty();
         if (ok) { v = q.front(); q.pop_front(); curw -= w.front(); w.pop_front(); pthread_cond_broadcast(&not_full); }
@@ -124,10 +132,10 @@ struct Stream {
     Gate *gate;
     BQ<Block*> q;
     pthread_t th; bool started;
-    double busy;           // total thread wall time (inflate+parse), s
+    P4_MEASURE(double busy;)           // total thread wall time (inflate+parse), s
     // consumer side
     Block *cur; size_t idx; bool ended;
-    Stream(void *k, int cc, Gate *g) : ks(k), copy_comment(cc), gate(g), q(PIPEIO_QBLOCKS, PIPEIO_Q_BYTES), started(false), busy(0), cur(0), idx(0), ended(false) {}
+    Stream(void *k, int cc, Gate *g) : ks(k), copy_comment(cc), gate(g), q(PIPEIO_QBLOCKS, PIPEIO_Q_BYTES), started(false) P4_MEASURE(, busy(0)), cur(0), idx(0), ended(false) {}
     ~Stream() { drain(); }
     /* free everything unconsumed; call after the parser thread has been joined */
     void drain() {
@@ -159,7 +167,7 @@ void *stream_thread(void *arg)
 {
     Stream *s = (Stream*) arg;
     if (s->gate->wait() < 0) return 0;
-    double t0 = now_s();
+    P4_MEASURE(double t0 = now_s();)
     Block *b = new Block(); b->v.reserve(PIPEIO_BLOCK);
     Ev e;
     bool run = true;
@@ -171,7 +179,7 @@ void *stream_thread(void *arg)
             b->bytes += (e.r.name ? strlen(e.r.name) : 0) + (e.r.comment ? strlen(e.r.comment) : 0) + 2 * (size_t) e.r.l_seq + 64;
         else if (e.rc == -1) run = false;
         if (!run || b->v.size() >= PIPEIO_BLOCK || b->bytes >= PIPEIO_BLOCK_BYTES) {
-            s->busy = now_s() - t0 - s->q.wait_push;
+    P4_MEASURE(s->busy = now_s() - t0 - s->q.wait_push;)
             size_t wt = b->bytes;
             if (!s->q.push(b, wt)) { free_block(b); b = 0; break; }   // cancelled
             b = 0;
@@ -180,18 +188,18 @@ void *stream_thread(void *arg)
         }
     }
     free_block(b);
-    s->busy = now_s() - t0 - s->q.wait_push;
+    P4_MEASURE(s->busy = now_s() - t0 - s->q.wait_push;)
     s->q.close();
     return 0;
 }
 
 /* live-batch token counter */
 struct Tokens {
-    pthread_mutex_t mu; pthread_cond_t cv; int n; double waited;
-    Tokens(int k) : n(k), waited(0) { pthread_mutex_init(&mu, 0); pthread_cond_init(&cv, 0); }
+    pthread_mutex_t mu; pthread_cond_t cv; int n; P4_MEASURE(double waited;)
+    Tokens(int k) : n(k) P4_MEASURE(, waited(0)) { pthread_mutex_init(&mu, 0); pthread_cond_init(&cv, 0); }
     void acquire() {
         pthread_mutex_lock(&mu);
-        if (n == 0) { double t = now_s(); while (n == 0) pthread_cond_wait(&cv, &mu); waited += now_s() - t; }
+        if (n == 0) { P4_MEASURE(double t = now_s();) while (n == 0) pthread_cond_wait(&cv, &mu); P4_MEASURE(waited += now_s() - t;) }
         --n; pthread_mutex_unlock(&mu);
     }
     void release() { pthread_mutex_lock(&mu); ++n; pthread_cond_signal(&cv); pthread_mutex_unlock(&mu); }
@@ -203,9 +211,9 @@ struct Ctx {
     BQ<ktp_data_t*> *to_compute, *to_write;
     Tokens *tokens;
     Gate *gate;
-    double batcher_busy, batcher_wait;   // service time / blocked on parsers+tokens
-    double writer_busy, writer_wait;
-    double write_only, free_only;
+    P4_MEASURE(double batcher_busy, batcher_wait;)   // service time / blocked on parsers+tokens
+    P4_MEASURE(double writer_busy, writer_wait;)
+    P4_MEASURE(double write_only, free_only;)
     int64_t nbatches;
 };
 
@@ -220,16 +228,16 @@ void *batcher_thread(void *arg)
     // empty results, keep reading after fewer.
     int empties = 0;
     for (;;) {
-        double tw = now_s();
+    P4_MEASURE(double tw = now_s();)
         c->tokens->acquire();
-        double t0 = now_s();
-        c->batcher_wait += t0 - tw;
+    P4_MEASURE(double t0 = now_s();)
+    P4_MEASURE(c->batcher_wait += t0 - tw;)
         uint64_t tim = __rdtsc();
 
         int64_t size = 0, n = 0, m = 0;
         bseq1_t *seqs = 0;
         Ev e1, e2;
-        double blocked0 = c->s1->q.wait_pop + (c->s2 ? c->s2->q.wait_pop : 0);
+    P4_MEASURE(double blocked0 = c->s1->q.wait_pop + (c->s2 ? c->s2->q.wait_pop : 0);)
         for (;;) {   // same control flow as bseq_read_orig
             c->s1->next(&e1);
             if (e1.rc < 0) break;
@@ -256,10 +264,10 @@ void *batcher_thread(void *arg)
                 }
             }
         }
-        double blocked = c->s1->q.wait_pop + (c->s2 ? c->s2->q.wait_pop : 0) - blocked0;
-        double t1 = now_s();
-        c->batcher_busy += (t1 - t0) - blocked;
-        c->batcher_wait += blocked;
+    P4_MEASURE(double blocked = c->s1->q.wait_pop + (c->s2 ? c->s2->q.wait_pop : 0) - blocked0;)
+    P4_MEASURE(double t1 = now_s();)
+    P4_MEASURE(c->batcher_busy += (t1 - t0) - blocked;)
+    P4_MEASURE(c->batcher_wait += blocked;)
         tprof[READ_IO][0] += __rdtsc() - tim;
 
         fprintf(stderr, "[0000] read_chunk: %ld, work_chunk_size: %ld, nseq: %d\n",
@@ -290,10 +298,10 @@ void *writer_thread(void *arg)
     size_t used = 0;
     ktp_data_t *d;
     for (;;) {
-        double tw = now_s();
+    P4_MEASURE(double tw = now_s();)
         if (!c->to_write->pop(d)) break;
-        double t0 = now_s();
-        c->writer_wait += t0 - tw;
+    P4_MEASURE(double t0 = now_s();)
+    P4_MEASURE(c->writer_wait += t0 - tw;)
         uint64_t tim = __rdtsc();
         for (int i = 0; i < d->n_seqs; ++i) {
             const char *s = d->seqs[i].sam;
@@ -306,7 +314,7 @@ void *writer_thread(void *arg)
             memcpy(buf + used, s, l); used += l;
         }
         if (used) { fwrite(buf, 1, used, fp); used = 0; }
-        double t1 = now_s();
+    P4_MEASURE(double t1 = now_s();)
         for (int i = 0; i < d->n_seqs; ++i) {
             free(d->seqs[i].name); free(d->seqs[i].comment);
             free(d->seqs[i].seq); free(d->seqs[i].qual);
@@ -314,9 +322,9 @@ void *writer_thread(void *arg)
         }
         free(d->seqs);
         free(d);
-        double t2 = now_s();
-        c->write_only += t1 - t0; c->free_only += t2 - t1;
-        c->writer_busy += t2 - t0;
+    P4_MEASURE(double t2 = now_s();)
+    P4_MEASURE(c->write_only += t1 - t0; c->free_only += t2 - t1;)
+    P4_MEASURE(c->writer_busy += t2 - t0;)
         tprof[SAM_IO][0] += __rdtsc() - tim;
         c->tokens->release();
     }
@@ -372,7 +380,7 @@ int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w)
     Ctx c; memset((void*)&c, 0, sizeof(c));
     c.aux = aux; c.s1 = &s1; c.s2 = s2; c.to_compute = &toc; c.to_write = &tow; c.tokens = &tokens; c.gate = &gate;
 
-    double tstart = now_s();
+    P4_MEASURE(double tstart = now_s();)
     pthread_t tb, tw;
     bool st_b = false, st_w = false;
     bool ok = pthread_create(&s1.th, 0, stream_thread, &s1) == 0;
@@ -392,13 +400,13 @@ int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w)
     }
     gate.set(1);
 
-    double pool_wait = 0, compute_busy = 0;
+    P4_MEASURE(double pool_wait = 0, compute_busy = 0;)
     ktp_data_t *d;
     for (;;) {
-        double t0 = now_s();
+    P4_MEASURE(double t0 = now_s();)
         if (!toc.pop(d)) break;
-        double t1 = now_s();
-        pool_wait += t1 - t0;
+    P4_MEASURE(double t1 = now_s();)
+    P4_MEASURE(pool_wait += t1 - t0;)
 #ifdef BWAOPT_MEASURE
         if (skip) {
             fake_compute(d);
@@ -408,7 +416,7 @@ int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w)
         {
             d = kt_pipeline(aux, 1, d, opt, w);
         }
-        compute_busy += now_s() - t1;
+    P4_MEASURE(compute_busy += now_s() - t1;)
         c.nbatches++;
         tow.push(d);
     }
@@ -418,6 +426,7 @@ int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w)
     pthread_join(s1.th, 0);
     if (s2) pthread_join(s2->th, 0);
     s1.drain(); if (s2) s2->drain();
+#ifdef BWAOPT_MEASURE
     double total = now_s() - tstart;
 
     fprintf(stderr, "[P4-IO] batches %ld, total %.2fs, compute busy %.2fs, pool wait on reader %.2fs (%.3fs/batch, %.1f%%)\n",
@@ -429,6 +438,7 @@ int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w)
             c.batcher_busy, c.batcher_wait - tokens.waited, tokens.waited);
     fprintf(stderr, "[P4-IO] writer service %.2fs (write %.2fs, free %.2fs), wait %.2fs\n",
             c.writer_busy, c.write_only, c.free_only, c.writer_wait);
+#endif
     delete s2;
     return 0;
 }

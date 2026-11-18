@@ -5,7 +5,7 @@ set -euo pipefail
 T=$(cd "$(dirname "$0")" && pwd); R=$(cd "$T/../.." && pwd)
 B=${1:-$T/build}; mkdir -p "$B"
 CXX=${CXX:-g++-15}
-F="-O2 -g -fpermissive -mavx512bw -DENABLE_PREFETCH -DV17=1 -DMATE_SORT=0 -DSAIS=1 -I$R/src -I$R/ext/safestringlib/include -I$T"
+F="-DBWAOPT_EXPERIMENTAL -std=c++17 -O2 -g -fpermissive -mavx512bw -DENABLE_PREFETCH -DV17=1 -DMATE_SORT=0 -DSAIS=1 -I$R/src -I$R/ext/safestringlib/include -I$T"
 L="-L$R -lbwa -L$R/ext/safestringlib -lsafestring -lz -lpthread -lm"
 [ -f "$R/libbwa.a" ] || { echo "build libbwa.a first (make arch=avx512 ...)"; exit 2; }
 "$T/build_kswv_stock.sh" "$B"

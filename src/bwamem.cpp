@@ -895,6 +895,7 @@ int mem_chain_flt(const mem_opt_t *opt, int n_chn_, mem_chain_t *a_, int tid)
     return n_numc;
 }
 
+#ifdef BWAOPT_EXPERIMENTAL
 /* ---- SMEM implementation selection and debug dump (opt-in) ----
  * BWAOPT_SMEM_IMPL=stock|batched : original one-read-at-a-time kernels, or
  *                                  the interleaved kernels (default).
@@ -1044,6 +1045,13 @@ static void smem_dump(const mem_opt_t *opt, const bseq1_t *seq_, int nseq,
     free(ks.s);
 }
 
+#else
+static constexpr int smem_use_stock_impl() { return 0; }
+static constexpr int smem_test_force_realloc() { return 0; }
+static constexpr int smem_fast_sort() { return 1; }
+#define smem_dump(...) ((void)0)
+#endif
+
 SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
                        const bseq1_t *seq_,
                        int nseq,
@@ -1097,6 +1105,7 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
     }
 
     const int use_stock = smem_use_stock_impl();
+#ifdef BWAOPT_EXPERIMENTAL
     pthread_once(&smem_rot_once, smem_rot_init);
     int rot = -1, rot_stock_sort = 0;
     if (!smem_rot.empty() && !use_stock) {
@@ -1108,6 +1117,10 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
     }
 #define SMEM_ROT_ADD(pass_, cyc_) do { if (rot >= 0) smem_rot_cyc[rot][pass_] += (cyc_); } while (0)
     pthread_once(&smem_config_once, smem_print_config);
+#else
+    constexpr int rot_stock_sort = 0;
+#define SMEM_ROT_ADD(pass_, cyc_) ((void)0)
+#endif
     uint64_t tim_smem = __rdtsc();
     if (use_stock)
         fmi->getSMEMsAllPosOneThread(enc_qdb, min_intv_ar, rid, nseq, nseq,
@@ -1738,7 +1751,9 @@ static void worker_bwt(void *data, int seq_id, int batch_size, int tid)
         // fprintf(stderr, "[%0.4d] Info: adjusted seedBufSz %d\n", tid, seedBufSz);
     }
 
+#ifdef BWAOPT_EXPERIMENTAL
     smem_dump_base = w->n_processed;  // for BWAOPT_SMEM_DUMP read ids
+#endif
     mem_kernel1_core(w->fmi, w->opt,
                      w->seqs + seq_id,
                      batch_size,

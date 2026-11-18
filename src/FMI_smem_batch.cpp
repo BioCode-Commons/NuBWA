@@ -73,12 +73,14 @@ int FMI_search::smem_batch_k()
 {
     static int k = []() {
         int v = SMEM_BATCH_K_DEFAULT;
+#ifdef BWAOPT_EXPERIMENTAL
         const char *e = getenv("BWAOPT_SMEM_K");
         if (e != NULL && *e) {
             v = atoi(e);
             if (v < 1) v = 1;
             if (v > SMEM_BATCH_K_MAX) v = SMEM_BATCH_K_MAX;
         }
+#endif
         return v;
     }();
     return k;
@@ -90,8 +92,12 @@ int FMI_search::smem_simd()
 {
     static int v = []() {
         if (!SMEM_HAVE_SIMD) return 0;
+#ifdef BWAOPT_EXPERIMENTAL
         const char *e = getenv("BWAOPT_SMEM_SIMD");
         return (e != NULL && *e) ? (atoi(e) != 0) : 1;
+#else
+        return 1;
+#endif
     }();
     return v;
 }
@@ -101,6 +107,7 @@ int FMI_search::smem_simd_built()
     return SMEM_HAVE_SIMD;
 }
 
+#ifdef BWAOPT_EXPERIMENTAL
 // Test-only A/B variant of the calling thread (see BWAOPT_SMEM_ROTATE in
 // bwamem.cpp): bits 4-6 = K override (8,12,24,32,4,48,64).
 static thread_local int tls_smem_variant = 0;
@@ -109,6 +116,7 @@ void FMI_search::smem_set_variant(int v)
     tls_smem_variant = v;
 }
 
+#endif
 namespace {
 
 enum { KIND_ALLPOS = 0, KIND_ONEPOS = 1, KIND_SEED = 2 };
@@ -321,9 +329,13 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
                                    int64_t *numOut)
 {
     SmemScratch &S = tls_smem;
+#ifdef BWAOPT_EXPERIMENTAL
     const int variant = tls_smem_variant;
     static const int kVar[8] = {0, 8, 12, 24, 32, 4, 48, 64};
     const int K = ((variant >> 4) & 7) ? kVar[(variant >> 4) & 7] : smem_batch_k();
+#else
+    const int K = SMEM_BATCH_K_DEFAULT;
+#endif
     const CP_OCC *cp = cp_occ;
 #ifdef SMEM_STATS
     uint64_t st[ST_N] = {0};

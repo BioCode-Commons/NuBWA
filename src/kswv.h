@@ -227,7 +227,9 @@ public:
 		return refLen + 16 <= maxRefLen && qerLen + 16 <= maxQerLen;
 	}
 	// 8-bit blocks recomputed by the exact DP after the fast DP (tests/stats)
+#ifdef BWAOPT_EXPERIMENTAL
 	uint64_t exactReruns8;
+#endif
 	bool fast8;            // fast 8-bit DP usable with these penalties
 	
 private:

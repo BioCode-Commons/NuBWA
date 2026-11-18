@@ -31,6 +31,7 @@ same_sam() { # a b label
 }
 
 run ref stock 0 0
+grep -q "^\[SMEM\] kernels=stock" "$wd/err.ref.log" || { echo "Requires a clean BWAOPT_EXPERIMENTAL build"; exit 2; }
 run simd batched 1 1
 run scalar batched 0 1
 run stocksort batched 1 0
