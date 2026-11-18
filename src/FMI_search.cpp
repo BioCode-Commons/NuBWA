@@ -54,6 +54,8 @@ FMI_search::FMI_search(const char *fname)
     sa_ms_byte = NULL;
     cp_occ = NULL;
     one_hot_mask_array = NULL;
+    kmer_k = 0;
+    kmer_tab = NULL;
 }
 
 FMI_search::~FMI_search()
@@ -66,6 +68,8 @@ FMI_search::~FMI_search()
         _mm_free(cp_occ);
     if(one_hot_mask_array)
         _mm_free(one_hot_mask_array);
+    if(kmer_tab)
+        free(kmer_tab);
 }
 
 int64_t FMI_search::pac_seq_len(const char *fn_pac)
@@ -486,6 +490,8 @@ void FMI_search::load_index(int nthreads)
         fprintf(stderr, "%ld,\t%lu\n", x, (unsigned long)count[x]);
     }
     fprintf(stderr, "\n");  
+
+    build_kmer_table(nthreads);
 
     fprintf(stderr, "* Reading other elements of the index from files %s\n",
             ref_file_name);
