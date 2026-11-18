@@ -5,6 +5,8 @@
 //     -ffunction-sections -fdata-sections -Isrc -Iext/safestringlib/include \
 //     test/chain_flt_test.cpp -Wl,--gc-sections -lpthread -o "$TMPDIR/chain_flt_test"
 //   taskset -c 158-161 nice -n 19 "$TMPDIR/chain_flt_test"
+// For undefined-arithmetic checks, add -fsanitize=undefined -fno-sanitize-recover=undefined
+// to the compile/link command and run the resulting binary on the same CPUs.
 // Include the implementation so section GC can isolate it without alignment dependencies.
 #include "../src/bwamem.cpp"
 #include <algorithm>
@@ -179,6 +181,42 @@ int main()
     opt.max_chain_extend = 50;
     opt.mask_level = 0.5f;
     check(opt, {});
+    // Disjoint chains must never evaluate the stock overlap-only shift, even
+    // when the weight comparison would pass. Keep the oracle defined under UBSan.
+    mem_seed_t disjoint_seeds[2] = {};
+    std::vector<mem_chain_t> disjoint(2);
+    for (int j = 0; j < 2; ++j) {
+        auto &s = disjoint_seeds[j];
+        s.qbeg = j * 200; s.rbeg = 1000 + j * 200; s.len = j == 0? 100 : 50;
+        auto &c = disjoint[j];
+        c.n = 1; c.m = SEEDS_PER_CHAIN; c.seeds = &s; c.rid = j;
+    }
+    opt.drop_ratio = 0.9f; opt.max_chain_gap = 10000;
+    for (int min_seed : {-1, INT_MIN, 0, INT_MAX / 2, INT_MAX / 2 + 1, INT_MAX}) {
+        opt.min_seed_len = min_seed;
+        check(opt, disjoint);
+        auto actual = disjoint;
+        int n = mem_chain_flt(&opt, (int)actual.size(), actual.data(), 0);
+        if (n != 2 || actual[0].kept != 3 || actual[1].kept != 3 ||
+            actual[0].first != -1 || actual[1].first != -1) abort();
+    }
+    opt.min_seed_len = 19;
+    // A reversed interval can have an unrepresentable span even though the
+    // endpoint and stock weight arithmetic are defined. No overlap uses it.
+    mem_seed_t reversed_seeds[2] = {};
+    reversed_seeds[0].qbeg = INT_MAX - 1; reversed_seeds[0].len = 1;
+    reversed_seeds[0].rbeg = 1000;
+    reversed_seeds[1].qbeg = INT_MIN; reversed_seeds[1].len = 1;
+    reversed_seeds[1].rbeg = 1100;
+    auto invalid = disjoint;
+    invalid[1].n = 2; invalid[1].seeds = reversed_seeds;
+    check(opt, invalid);
+    // A negative beginning with a positive end also makes a hoisted span
+    // overflow. The heavier ALT chain makes stock skip the overlap arithmetic.
+    std::swap(reversed_seeds[0].qbeg, reversed_seeds[1].qbeg);
+    invalid[0].is_alt = 1;
+    check(opt, invalid);
+
     // Exhaust every ordering of a set with overlapping/nonoverlapping chains,
     // an ALT/primary mix, equal weights and stop-test boundary weights.
     std::vector<mem_seed_t> adversarial_seeds(6);

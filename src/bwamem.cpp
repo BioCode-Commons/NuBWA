@@ -39,6 +39,8 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "mech_scratch.h"
 #include <atomic>
 #include <optional>
+#include <climits>
+#include <cmath>
 #include <vector>
 
 //----------------
@@ -825,15 +827,23 @@ int mem_chain_flt(const mem_opt_t *opt, int n_chn_, mem_chain_t *a_, int tid)
         for (i = 0; i < n_chn; ++i) a[i] = sorted_tmp[keys[i].idx];
 
         if (cbeg.size() < (size_t) n_chn) { cbeg.resize(n_chn); cend.resize(n_chn); }
-        for (i = 0; i < n_chn; ++i) { cbeg[i] = chn_beg(a[i]); cend[i] = chn_end(a[i]); }
+        bool valid_intervals = true;
+        for (i = 0; i < n_chn; ++i) {
+            cbeg[i] = chn_beg(a[i]); cend[i] = chn_end(a[i]);
+            if (cbeg[i] < 0 || cend[i] < cbeg[i]) valid_intervals = false;
+        }
 
-        // Kept weights decrease, so chains that can stop this scan form a
-        // prefix. As the current weight decreases, that prefix can only grow.
+        // Hoist the shift and spans only when they are representable; otherwise
+        // preserve the stock loop's conditional evaluation of these expressions.
+        // Stopping chains form a growing prefix of decreasing kept weights.
+        // Its first significant overlap stops the scan; without one, only unset
+        // first fields and the existence of a suffix overlap can change.
         static thread_local std::vector<int> kept_beg, kept_end, kept_weight, unshadowed;
         static thread_local std::vector<char> kept_alt;
         a[0].kept = 3;
         chains_v.push_back(0);
-        if (opt->drop_ratio >= 0)
+        if (valid_intervals && opt->min_seed_len >= 0 && opt->min_seed_len <= INT_MAX / 2 &&
+            std::isfinite(opt->drop_ratio) && opt->drop_ratio >= 0)
         {
             kept_beg.clear(); kept_end.clear(); kept_weight.clear(); kept_alt.clear();
             unshadowed.clear();
