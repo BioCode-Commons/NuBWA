@@ -231,7 +231,7 @@ thread at their high-water size until the run ends. SMEM scratch above 4 MiB is
 trimmed after each call. The pipeline holds up to three live batches plus
 bounded read-ahead (at most about 320 MiB per input file); a single record
 larger than the read-ahead bound is still admitted into an empty queue.
-`BWAOPT_THP=1` does not change the amount of memory used.
+`BWAOPT_THP=1` does not change the index format or results; resident memory changes only by alignment padding (a few MB).
 
 There is no fixed upper bound on RSS; with very long reads or very large `-K`
 it grows accordingly.
@@ -257,7 +257,23 @@ unchanged.
 
 ## Performance
 
-<!-- PERFORMANCE_TABLE -->
+Measured on an AMD EPYC 9634 (Zen 4) host with GRCh38 (no-ALT analysis set) and 3,975,198
+HG002 NovaSeq 2x151 bp read pairs, default `-K`, gzip FASTQ input, SAM written to a file.
+Stock bwa-mem2 and this build were run on the same CPU set with the same `-t`, alternating,
+three runs each; medians shown. Output was byte-identical (excluding `@PG`) in every run.
+
+| CPUs (`-t`) | stock wall (s) | this build wall (s) | speedup | peak RSS (GB) | RSS limit min(3.7 x cores, 100) GB |
+|---|---:|---:|---:|---:|---:|
+| 8 physical cores (8) | 313.1 | 153.6 | 2.04x | 19.4 | 29.6 |
+| 16 physical cores (16) | 166.5 | 82.4 | 2.02x | 21.7 | 59.2 |
+| 18 physical cores (18) | 149.0 | 73.4 | 2.03x | 22.2 | 66.6 |
+| 18 cores + 14 SMT threads (32) | 114.2 | 60.8 | 1.88x | 26.2 | 100 |
+| 32 physical cores (32), `-K 100000000` | 91.8 | 44.1 | 2.08x | 19.7 | 100 |
+
+Total CPU time (user) at 8-18 threads drops from about 2,290 s to about 1,150 s for this read set.
+Index loading takes about 1.7 s instead of about 12 s when the index files are in the page cache.
+On a larger 11.5M-pair set (16 threads) wall time was 367 s versus 790 s for stock.
+`BWAOPT_BSW_REGROUP=1` adds about 6% at 16 threads (not byte-identity guaranteed; see Options).
 
 ## Known limits
 
