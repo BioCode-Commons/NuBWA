@@ -84,7 +84,8 @@ typedef struct smem_struct
 
 #define SAL_PFD 16
 
-#define SMEM_KT_K 12
+#define SMEM_KT_K 12          // largest supported k-mer table k
+#define SMEM_KT_K_DEFAULT 12  // BWAOPT_SMEM_KMER_K overrides
 
 class FMI_search: public indexEle
 {

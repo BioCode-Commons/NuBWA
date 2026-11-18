@@ -104,6 +104,17 @@ int FMI_search::smem_simd_built()
     return SMEM_HAVE_SIMD;
 }
 
+// BWAOPT_SMEM_KMER_PASSES=<mask>: passes that use the k-mer table
+// (bit 0: pass 1, bit 1: pass 2, bit 2: pass 3; default 7).
+static int smem_kmer_passes()
+{
+    static int v = []() {
+        const char *e = getenv("BWAOPT_SMEM_KMER_PASSES");
+        return (e != NULL && *e) ? (atoi(e) & 7) : 7;
+    }();
+    return v;
+}
+
 // Test-only A/B variant of the calling thread (see BWAOPT_SMEM_ROTATE in
 // bwamem.cpp): bit 0 = no k-mer table, bits 4-6 = K override (8,12,24,32,4,48,64).
 static thread_local int tls_smem_variant = 0;
@@ -198,7 +209,7 @@ thread_local SmemScratch tls_smem;
 #define PF_LINE(cp, idx) _mm_prefetch((const char *)(&(cp)[(idx) >> CP_SHIFT]), _MM_HINT_T0)
 
 /* ---- k-mer forward-interval table ----
- * Level L (1 <= L <= SMEM_KT_K) holds, for every L-mer P (2-bit code, first
+ * Level L (1 <= L <= kmer_k, kmer_k <= SMEM_KT_K) holds, for every L-mer P (2-bit code, first
  * base most significant), the forward SMEM interval (k, l, s) that the
  * stepwise kernels hold after extending P[0] forward with P[1..L-1]:
  *   level 1: k = count[a], l = count[3-a], s = count[a+1] - count[a]
@@ -227,11 +238,11 @@ static inline int64_t kt_idx(uint32_t code, int tabLen, int i)
 {
     return KT_OFF[i] + (int64_t)(code >> (2 * (tabLen - i)));
 }
-// Number of leading ACGT bases of q[x..len) (capped at SMEM_KT_K) and their code.
-static inline int kt_prefix(const uint8_t *q, int32_t x, int32_t len, uint32_t *code)
+// Number of leading ACGT bases of q[x..len) (capped at ktk) and their code.
+static inline int kt_prefix(const uint8_t *q, int32_t x, int32_t len, int ktk, uint32_t *code)
 {
     int lim = len - x;
-    if (lim > SMEM_KT_K) lim = SMEM_KT_K;
+    if (lim > ktk) lim = ktk;
     uint32_t c = 0;
     int L = 0;
     for (; L < lim; L++) {
@@ -285,8 +296,17 @@ void FMI_search::build_kmer_table(int nthreads)
         fprintf(stderr, "[SMEM-KT] k-mer table: disabled (reference too long)\n");
         return;
     }
+    int K = SMEM_KT_K_DEFAULT;
+    const char *ek = getenv("BWAOPT_SMEM_KMER_K");
+    if (ek != NULL && *ek) {
+        K = atoi(ek);
+        if (K < 2 || K > SMEM_KT_K) {
+            fprintf(stderr, "ERROR: BWAOPT_SMEM_KMER_K must be 2..%d\n", SMEM_KT_K);
+            exit(EXIT_FAILURE);
+        }
+    }
     auto t0 = std::chrono::steady_clock::now();
-    const int64_t total = KT_OFF[SMEM_KT_K + 1];
+    const int64_t total = KT_OFF[K + 1];
     const size_t bytes = (size_t)total * 16;
     uint64_t *tab = (uint64_t *)index_malloc(bytes);
     {
@@ -313,7 +333,7 @@ void FMI_search::build_kmer_table(int nthreads)
         put(KT_OFF[1] + a, v);
     }
     int nt = nthreads < 1 ? 1 : (nthreads > 64 ? 64 : nthreads);
-    for (int L = 1; L < SMEM_KT_K; L++) {
+    for (int L = 1; L < K; L++) {
         const int64_t np = KT_OFF[L + 1] - KT_OFF[L];  // 4^L parents
         auto work = [&](int64_t p0, int64_t p1) {
             const int D = 16;
@@ -359,9 +379,9 @@ void FMI_search::build_kmer_table(int nthreads)
         return;
     }
     kmer_tab = tab;
-    kmer_k = SMEM_KT_K;
+    kmer_k = K;
     fprintf(stderr, "[SMEM-KT] k-mer table: k=%d, %.1f MiB, built in %.2f s with %d threads\n",
-            SMEM_KT_K, bytes / 1048576.0, sec, nt);
+            K, bytes / 1048576.0, sec, nt);
 }
 
 #if SMEM_HAVE_SIMD
@@ -484,7 +504,9 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
     static std::once_flag st_once;
     std::call_once(st_once, []() { atexit(smem_stats_print); });
 #endif
-    const bool useKT = (kmer_k == SMEM_KT_K) && (kt != NULL) && !(variant & 1);
+    const int ktk = kmer_k;
+    const bool useKT = (ktk >= 2) && (ktk <= SMEM_KT_K) && (kt != NULL) && !(variant & 1) &&
+                       ((smem_kmer_passes() >> KIND) & 1);
 
     (void)max_readlength;  // prev arrays are sized per item
     if ((int)S.slotOut.size() < K) S.slotOut.resize(K);
@@ -605,7 +627,7 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             t.numPrev = 0;
             if (useKT) {
                 uint32_t code;
-                int L = kt_prefix(q, x, t.len, &code);
+                int L = kt_prefix(q, x, t.len, ktk, &code);
                 if (L >= 2) {
                     t.code = code;
                     t.tabLen = L;
@@ -765,7 +787,7 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             }
             if (useKT) {
                 uint32_t code;
-                int L = kt_prefix(q, t.x, t.len, &code);
+                int L = kt_prefix(q, t.x, t.len, ktk, &code);
                 if (L >= 2) {
                     t.code = code;
                     t.tabLen = L;

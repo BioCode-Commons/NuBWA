@@ -2,7 +2,7 @@
 # SMEM-level and SAM-level differential test of the interleaved SMEM kernels.
 #
 # usage: test/smem_diff.sh <bwa-mem2 binary> <index prefix> <R1.fq[.gz]> <R2.fq[.gz] | -> <workdir>
-#                          [threads] [independent stock binary] [K]
+#                          [threads] [independent stock binary] [K] [k-mer table k]
 # (R2 = "-" runs single-end)
 #
 # Runs the binary four times with an explicit configuration each
@@ -18,7 +18,8 @@
 # the SAMs byte-for-byte (minus @PG) against ref and, if given, against the
 # output of an independent stock binary.
 set -euo pipefail
-bin=$1; idx=$2; r1=$3; r2=$4; wd=$5; t=${6:-1}; stock=${7:-}; k=${8:-16}
+bin=$1; idx=$2; r1=$3; r2=$4; wd=$5; t=${6:-1}; stock=${7:-}; k=${8:-16}; kk=${9:-KDEF}
+[ "$kk" = KDEF ] && kk=$(sed -n 's/^#define SMEM_KT_K_DEFAULT \([0-9]*\).*/\1/p' "$(dirname "$0")/../src/FMI_search.h")
 reads=("$r1"); [ "$r2" != "-" ] && reads+=("$r2")
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$wd"
@@ -27,7 +28,7 @@ rc=0
 run() { # tag impl simd kmer fastsort
   local tag=$1 impl=$2 simd=$3 kmer=$4 fsort=$5
   env BWAOPT_SMEM_IMPL="$impl" BWAOPT_SMEM_SIMD="$simd" BWAOPT_SMEM_K="$k" \
-      BWAOPT_SMEM_KMER="$kmer" BWAOPT_SMEM_FASTSORT="$fsort" \
+      BWAOPT_SMEM_KMER="$kmer" BWAOPT_SMEM_KMER_K="$kk" BWAOPT_SMEM_FASTSORT="$fsort" \
       BWAOPT_SMEM_DUMP="$wd/dump.$tag.tsv" \
       "$bin" mem -t "$t" -K 100000000 "$idx" "${reads[@]}" > "$wd/out.$tag.sam" 2> "$wd/err.$tag.log"
 }
@@ -49,8 +50,8 @@ run nokt batched 1 0 0
 sb=$(grep -m1 '^\[SMEM\]' "$wd/err.ref.log" | sed -n 's/.*simd_build=\([01]\).*/\1/p')
 check_cfg ref "[SMEM] kernels=stock simd_build=$sb"
 if [ "$sb" = 1 ]; then occ=simd; else occ=scalar; fi
-check_cfg simd "[SMEM] kernels=batched K=$k occ=$occ simd_build=$sb kmer=12 sort=fast"
-check_cfg scalar "[SMEM] kernels=batched K=$k occ=scalar simd_build=$sb kmer=12 sort=fast"
+check_cfg simd "[SMEM] kernels=batched K=$k occ=$occ simd_build=$sb kmer=$kk sort=fast"
+check_cfg scalar "[SMEM] kernels=batched K=$k occ=scalar simd_build=$sb kmer=$kk sort=fast"
 check_cfg nokt "[SMEM] kernels=batched K=$k occ=$occ simd_build=$sb kmer=0 sort=stock"
 
 for tag in simd scalar nokt; do
