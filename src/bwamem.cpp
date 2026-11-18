@@ -1496,7 +1496,12 @@ static void chain_dump(const char *tag, const bseq1_t *seq, const mem_chain_v *c
     char buf[512];
     snprintf(buf, sizeof buf, "%s %s %ld %016lx\n", seq->name, tag, (long) chn->n, (unsigned long) h);
     std::lock_guard<std::mutex> g(mu);
-    if (!fp) fp = fopen(getenv("BWAOPT_CHAIN_DUMP_FILE"), "w");
+    if (!fp) {
+        const char *path = getenv("BWAOPT_CHAIN_DUMP_FILE");
+        if (!path || !*path) { fprintf(stderr, "BWAOPT_CHAIN_DUMP_FILE must be set\n"); exit(EXIT_FAILURE); }
+        fp = fopen(path, "w");
+        if (!fp) { fprintf(stderr, "Cannot open BWAOPT_CHAIN_DUMP_FILE %s\n", path); exit(EXIT_FAILURE); }
+    }
     fputs(buf, fp);
 }
 #endif

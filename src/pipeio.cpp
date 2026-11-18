@@ -72,6 +72,7 @@ static void free_block(Block *b)
 struct Gate {
     pthread_mutex_t mu; pthread_cond_t cv; int state;   // 0 wait, 1 go, -1 abort
     Gate() : state(0) { pthread_mutex_init(&mu, 0); pthread_cond_init(&cv, 0); }
+    ~Gate() { pthread_cond_destroy(&cv); pthread_mutex_destroy(&mu); }
     int wait() { pthread_mutex_lock(&mu); while (!state) pthread_cond_wait(&cv, &mu); int s = state; pthread_mutex_unlock(&mu); return s; }
     void set(int s) { pthread_mutex_lock(&mu); state = s; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu); }
 };
@@ -88,6 +89,7 @@ template <class T> struct BQ {
     BQ(size_t c, size_t mw = (size_t)-1) : cap(c), maxw(mw), curw(0), closed(false), cancelled(false) P4_MEASURE(, wait_push(0), wait_pop(0)) {
         pthread_mutex_init(&mu, 0); pthread_cond_init(&not_empty, 0); pthread_cond_init(&not_full, 0);
     }
+    ~BQ() { pthread_cond_destroy(&not_empty); pthread_cond_destroy(&not_full); pthread_mutex_destroy(&mu); }
     bool full(size_t add) { return q.size() >= cap || (!q.empty() && curw + add > maxw); }
     /* false: cancelled, the item was NOT queued (caller keeps ownership) */
     bool push(const T &v, size_t wt = 0) {
@@ -197,6 +199,7 @@ void *stream_thread(void *arg)
 struct Tokens {
     pthread_mutex_t mu; pthread_cond_t cv; int n; P4_MEASURE(double waited;)
     Tokens(int k) : n(k) P4_MEASURE(, waited(0)) { pthread_mutex_init(&mu, 0); pthread_cond_init(&cv, 0); }
+    ~Tokens() { pthread_cond_destroy(&cv); pthread_mutex_destroy(&mu); }
     void acquire() {
         pthread_mutex_lock(&mu);
         if (n == 0) { P4_MEASURE(double t = now_s();) while (n == 0) pthread_cond_wait(&cv, &mu); P4_MEASURE(waited += now_s() - t;) }
