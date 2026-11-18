@@ -106,7 +106,7 @@ int FMI_search::smem_simd_built()
 
 // BWAOPT_SMEM_KMER_PASSES=<mask>: passes that use the k-mer table
 // (bit 0: pass 1, bit 1: pass 2, bit 2: pass 3; default 7).
-static int smem_kmer_passes()
+int FMI_search::smem_kmer_passes()
 {
     static int v = []() {
         const char *e = getenv("BWAOPT_SMEM_KMER_PASSES");
@@ -255,12 +255,14 @@ static inline int kt_prefix(const uint8_t *q, int32_t x, int32_t len, int ktk, u
 }
 /* Work counters for analysis builds (-DSMEM_STATS); compiled out otherwise. */
 enum { ST_ITEMS, ST_FWDC, ST_TABF, ST_TABLV, ST_BWDSTEP, ST_BWDOPS, ST_BWDLINES,
-       ST_SEEDF, ST_SEEDTAB, ST_SWEEPS, ST_N };
+       ST_SEEDF, ST_SEEDTAB, ST_SEEDTAB_LOOP, ST_SEEDTAB_STOP, ST_SEEDTAB_STOP_EMPTY,
+       ST_TABF_STOP, ST_N };
 #ifdef SMEM_STATS
 static std::atomic<uint64_t> g_smem_st[3][ST_N];
 static const char *st_names[ST_N] = {"items", "fwd_computed", "fwd_table_starts", "fwd_table_levels",
     "bwd_steps", "bwd_ops", "bwd_distinct_lines", "seed_fwd_computed",
-    "seed_table_starts", "sweeps"};
+    "seed_table_starts", "seed_table_level_loop", "seed_table_stops", "seed_table_stops_empty",
+    "fwd_table_stops"};
 static void smem_stats_print()
 {
     for (int k = 0; k < 3; k++) {
@@ -380,6 +382,8 @@ void FMI_search::build_kmer_table(int nthreads)
     }
     kmer_tab = tab;
     kmer_k = K;
+    const char *ev = getenv("BWAOPT_SMEM_KMER_VERIFY");
+    if (ev != NULL && *ev && atoi(ev) != 0) verify_kmer_table(nt);
     fprintf(stderr, "[SMEM-KT] k-mer table: k=%d, %.1f MiB, built in %.2f s with %d threads\n",
             K, bytes / 1048576.0, sec, nt);
 }
@@ -660,6 +664,7 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             t.prev[t.numPrev] = cur;
             t.numPrev += (nw.s != cur.s);
             if (nw.s < t.minIntv) {
+                STAT(ST_TABF_STOP, 1);
                 t.nextX = j;
                 t.smem = cur;
                 return endFwd(t);
@@ -821,12 +826,15 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
                 kt_get(kt, kt_idx(t.code, L, i), t.smem);
                 t.smem.n = j;
                 if ((t.smem.s < t.minIntv) && ((t.smem.n - t.smem.m + 1) >= minSeedLen)) {
+                    STAT(ST_SEEDTAB_STOP, 1);
+                    STAT(ST_SEEDTAB_STOP_EMPTY, t.smem.s == 0);
                     if (t.smem.s > 0)
                         t.out->push_back(t.smem);
                     t.j = t.len;
                     return seedPrepare(t);
                 }
             }
+            STAT(ST_SEEDTAB_LOOP, 1);
         }
         t.nextX = x + L;
         t.j = x + L;
@@ -1093,6 +1101,87 @@ int64_t FMI_search::bwtSeedStrategyBatched(const uint8_t *enc_qdb,
                                  query_cum_len_ar, max_readlength, minSeedLen,
                                  matchArray, &n);
     return n;
+}
+
+/* Test hook (BWAOPT_SMEM_KMER_VERIFY=1): exhaustive check of the table.
+ * Every k-mer P of every length 1..kmer_k is recomputed independently from
+ * scratch, exactly as the kernels walk it: the count-based start interval
+ * for P[0], then one forward step per base (swap k/l, backwardExt with 3-a,
+ * swap back) with the stock FMI_search::backwardExt, and, in AVX-512BW
+ * builds, also with the kernels' bwd_ext_simd.  Each result is compared
+ * with the table entry (k, l and s).  Aborts on any mismatch. */
+void FMI_search::verify_kmer_table(int nthreads)
+{
+    const int K = kmer_k;
+    auto t0 = std::chrono::steady_clock::now();
+    std::atomic<int64_t> bad(0), checked(0), empty(0);
+    for (int L = 1; L <= K; L++) {
+        const int64_t nk = KT_OFF[L + 1] - KT_OFF[L];
+        auto work = [&](int64_t c0, int64_t c1) {
+            int64_t b = 0, e = 0;
+            for (int64_t c = c0; c < c1; c++) {
+                int a0 = (int)((c >> (2 * (L - 1))) & 3);
+                SMEM v, w;
+                v.k = count[a0];
+                v.l = count[3 - a0];
+                v.s = count[a0 + 1] - count[a0];
+                w = v;
+                for (int i = 1; i < L; i++) {
+                    int a = (int)((c >> (2 * (L - 1 - i))) & 3);
+                    SMEM sv = v; sv.k = v.l; sv.l = v.k;
+                    SMEM r = backwardExt(sv, 3 - a);
+                    v.k = r.l; v.l = r.k; v.s = r.s;
+#if SMEM_HAVE_SIMD
+                    SMEM sw = w; sw.k = w.l; sw.l = w.k;
+                    SMEM rw = bwd_ext_simd(cp_occ, one_hot_mask_array, count, sentinel_index, sw, 3 - a);
+                    w.k = rw.l; w.l = rw.k; w.s = rw.s;
+#else
+                    w = v;
+#endif
+                }
+                SMEM t;
+                kt_get(kmer_tab, KT_OFF[L] + c, t);
+                if (t.k != v.k || t.l != v.l || t.s != v.s ||
+                    w.k != v.k || w.l != v.l || w.s != v.s) {
+                    if (b < 5)
+                        fprintf(stderr, "[SMEM-KT] verify MISMATCH L=%d code=%ld table=(%ld,%ld,%ld) "
+                                "stepwise=(%ld,%ld,%ld) simd=(%ld,%ld,%ld)\n", L, (long)c,
+                                (long)t.k, (long)t.l, (long)t.s, (long)v.k, (long)v.l, (long)v.s,
+                                (long)w.k, (long)w.l, (long)w.s);
+                    b++;
+                }
+                e += (v.s == 0);
+            }
+            bad += b;
+            empty += e;
+            checked += c1 - c0;
+        };
+        int use = (nk >= 4096) ? nthreads : 1;
+        std::vector<std::thread> th;
+        int64_t chunk = (nk + use - 1) / use;
+        for (int i = 0; i < use; i++) {
+            int64_t c0 = i * chunk, c1 = std::min(nk, c0 + chunk);
+            if (c0 < c1) th.emplace_back(work, c0, c1);
+        }
+        for (auto &x : th) x.join();
+    }
+    // Informational: the kernels start from the count-based 1-mer interval;
+    // report whether one backward step from the full interval agrees.
+    int full_ok = 1;
+    for (int a = 0; a < 4; a++) {
+        SMEM f; f.k = 0; f.l = 0; f.s = reference_seq_len;
+        SMEM r = backwardExt(f, a);
+        if (r.k != count[a] || r.s != count[a + 1] - count[a] || r.l != count[3 - a]) full_ok = 0;
+    }
+    fprintf(stderr, "[SMEM-KT] verify: 1-mer intervals from one backward step of the full interval %s the count-based start\n",
+            full_ok ? "equal" : "differ from");
+    double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    fprintf(stderr, "[SMEM-KT] verify: %ld k-mers (lengths 1..%d), %ld with empty interval, %ld mismatches, %.1f s\n",
+            (long)checked.load(), K, (long)empty.load(), (long)bad.load(), sec);
+    if (bad.load() != 0) {
+        fprintf(stderr, "[SMEM-KT] verify FAILED\n");
+        exit(EXIT_FAILURE);
+    }
 }
 
 /* Replacement for sortSMEMs (qsort with compare_smem: rid asc, m asc, n desc)

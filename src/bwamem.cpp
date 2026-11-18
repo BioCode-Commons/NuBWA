@@ -43,6 +43,7 @@ extern tprof_row tprof[LIM_R];
 //----------------
 #include "kbtree.h"
 #include <atomic>
+#include <string>
 
 #define chain_cmp(a, b) (((b).pos < (a).pos) - ((a).pos < (b).pos))
 KBTREE_INIT(chn, mem_chain_t, chain_cmp)
@@ -963,9 +964,17 @@ static void smem_print_config()
     if (smem_use_stock_impl())
         fprintf(stderr, "[SMEM] kernels=stock simd_build=%d\n", FMI_search::smem_simd_built());
     else
-        fprintf(stderr, "[SMEM] kernels=batched K=%d occ=%s simd_build=%d kmer=%d sort=%s\n",
+    {
+        // effective settings, including test-only overrides (rotation)
+        std::string rot;
+        for (size_t i = 0; i < smem_rot.size(); i++)
+            rot += (i ? "," : "") + std::to_string(smem_rot[i]);
+        fprintf(stderr, "[SMEM] kernels=batched K=%d occ=%s simd_build=%d kmer=%d passes=%d sort=%s rotate=%s\n",
                 FMI_search::smem_batch_k(), FMI_search::smem_simd() ? "simd" : "scalar",
-                FMI_search::smem_simd_built(), smem_kmer_k.load(), smem_fast_sort() ? "fast" : "stock");
+                FMI_search::smem_simd_built(), smem_kmer_k.load(),
+                smem_kmer_k.load() ? FMI_search::smem_kmer_passes() : 0,
+                smem_fast_sort() ? "fast" : "stock", rot.empty() ? "none" : rot.c_str());
+    }
 }
 
 static FILE *smem_dump_fp()
