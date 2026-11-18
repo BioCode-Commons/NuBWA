@@ -2,8 +2,8 @@
 // mem_chain2aln_across_reads_V2 is run on synthetic chains, once on the
 // default path and once per number of decision waves, and the alignment
 // regions it returns (including which ones the stock purge loop dropped)
-// must be identical.  (The kernel zeroes F[ncol], so extension results do not
-// depend on how the tasks are batched.)
+// must be identical for this test set. FNCOL0 removes stale state, but the
+// stock band tail can still depend on grouping (P5_BSW_REPORT.md section 1.5).
 //
 // Chains are built to stress the purge decisions: seeds along a true
 // diagonal and on shifted diagonals (overlap test), equal seed scores (ties),
@@ -201,7 +201,7 @@ int main(int argc, char **argv)
             }
         }
     }
-    printf("lazy_test: batches with batch-independent parameters %ld, with stock fallback %ld\n", nindep[1], nindep[0]);
+    printf("lazy_test: batches with no-wrap parameters %ld, with stock fallback %ld\n", nindep[1], nindep[0]);
     printf("lazy_test: %ld batches, %ld reads, %ld seeds, %ld purged, %ld second band tries; "
            "new task order with 0/1/2/3/5 lazy waves vs stock order and schedule: %ld differing reads\n",
            nbatches, nreads, nseeds, npurged, (long)bsw_second_try_tasks, bad);
