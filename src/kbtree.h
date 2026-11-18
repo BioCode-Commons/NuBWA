@@ -100,6 +100,20 @@ typedef struct {
 		free(b); free(stack);											\
 	} while (0)
 
+/* Empty a tree for reuse. A single-node tree is cleared in place (same state
+   as a fresh kb_init); a larger tree is torn down and rebuilt. */
+#define __KB_RESET(name)												\
+	kbtree_##name##_t *kb_reset_##name(kbtree_##name##_t *b, int size)	\
+	{																	\
+		if (b->n_nodes == 1) {											\
+			memset(b->root, 0, b->ilen);								\
+			b->n_keys = 0;												\
+			return b;													\
+		}																\
+		__kb_destroy(b);												\
+		return kb_init_##name(size);									\
+	}
+
 #define __kb_get_first(key_t, b, ret) do {	\
 		kbnode_t *__x = (b)->root;			\
 		while (__KB_PTR(b, __x)[0] != 0)	\
@@ -370,6 +384,7 @@ typedef struct {
 #define KBTREE_INIT(name, key_t, __cmp)			\
 	__KB_TREE_T(name)							\
 	__KB_INIT(name, key_t)						\
+	__KB_RESET(name)							\
 	__KB_GET_AUX1(name, key_t, __cmp)			\
 	__KB_GET(name, key_t)						\
 	__KB_INTERVAL(name, key_t)					\
@@ -380,6 +395,7 @@ typedef struct {
 
 #define kbtree_t(name) kbtree_##name##_t
 #define kb_init(name, s) kb_init_##name(s)
+#define kb_reset(name, b, s) kb_reset_##name(b, s)
 #define kb_destroy(name, b) __kb_destroy(b)
 #define kb_get(name, b, k) kb_get_##name(b, k)
 #define kb_put(name, b, k) kb_put_##name(b, k)

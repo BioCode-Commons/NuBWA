@@ -401,6 +401,31 @@ int bns_intv2rid(const bntseq_t *bns, int64_t rb, int64_t re)
 	return rid_b == rid_e? rid_b : -1;
 }
 
+// bns_pos2rid() with a last-hit cache. The binary search returns the unique
+// rid with anns[rid].offset <= pos_f < anns[rid+1].offset (last contig: up to
+// l_pac), so checking that bracket for the hinted rid gives the same answer.
+static inline int bns_pos2rid_hint(const bntseq_t *bns, int64_t pos_f, int *hint)
+{
+	if (pos_f >= bns->l_pac) return -1;
+	int h = *hint;
+	if (h >= 0 && h < bns->n_seqs && pos_f >= bns->anns[h].offset
+		&& (h == bns->n_seqs - 1 || pos_f < bns->anns[h+1].offset))
+		return h;
+	h = bns_pos2rid(bns, pos_f);
+	*hint = h;
+	return h;
+}
+
+int bns_intv2rid_hint(const bntseq_t *bns, int64_t rb, int64_t re, int *hint)
+{
+	int is_rev, rid_b, rid_e;
+	if (rb < bns->l_pac && re > bns->l_pac) return -2;
+	assert(rb <= re);
+	rid_b = bns_pos2rid_hint(bns, bns_depos(bns, rb, &is_rev), hint);
+	rid_e = rb < re? bns_pos2rid_hint(bns, bns_depos(bns, re - 1, &is_rev), hint) : rid_b;
+	return rid_b == rid_e? rid_b : -1;
+}
+
 int bns_cnt_ambi(const bntseq_t *bns, int64_t pos_f, int len, int *ref_id)
 {
 	int left, mid, right, nn;

@@ -79,6 +79,8 @@ extern "C" {
 	uint8_t *bns_get_seq(int64_t l_pac, const uint8_t *pac, int64_t beg, int64_t end, int64_t *len);
 	uint8_t *bns_fetch_seq(const bntseq_t *bns, const uint8_t *pac, int64_t *beg, int64_t mid, int64_t *end, int *rid);
 	int bns_intv2rid(const bntseq_t *bns, int64_t rb, int64_t re);
+	// Same result as bns_intv2rid(); *hint caches the last contig found (init to 0).
+	int bns_intv2rid_hint(const bntseq_t *bns, int64_t rb, int64_t re, int *hint);
 
 #ifdef __cplusplus
 }

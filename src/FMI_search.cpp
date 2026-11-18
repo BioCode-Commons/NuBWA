@@ -1261,6 +1261,9 @@ int64_t FMI_search::call_one_step(int64_t pos, int64_t &sa_entry, int64_t &offse
     } // else
 }
 
+#ifndef SA_PREFETCH_DEPTH
+#define SA_PREFETCH_DEPTH 20
+#endif
 void FMI_search::get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray,
                                          int64_t *coordCountArray, int64_t count,
                                          const int32_t max_occ, int tid, int64_t &id_)
@@ -1302,7 +1305,7 @@ void FMI_search::get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray,
     
     id_ += id;
     
-    const int32_t sa_batch_size = 20;
+    const int32_t sa_batch_size = SA_PREFETCH_DEPTH;
     int64_t working_set[sa_batch_size], map_pos[sa_batch_size];;
     int64_t offset[sa_batch_size] = {-1};
     
