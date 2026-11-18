@@ -54,12 +54,9 @@
 #include <stdint.h>
 #include <vector>
 #include <algorithm>
-#include <thread>
 #include <atomic>
-#include <chrono>
 #include <mutex>
 #include "FMI_search.h"
-#include "index_memory.h"
 
 // The SIMD occurrence count needs AVX-512BW (512-bit vpshufb/vpsadbw); other
 // builds (sse41/sse42/avx/avx2) always use the scalar batched path.
@@ -76,12 +73,14 @@ int FMI_search::smem_batch_k()
 {
     static int k = []() {
         int v = SMEM_BATCH_K_DEFAULT;
+#ifdef BWAOPT_EXPERIMENTAL
         const char *e = getenv("BWAOPT_SMEM_K");
         if (e != NULL && *e) {
             v = atoi(e);
             if (v < 1) v = 1;
             if (v > SMEM_BATCH_K_MAX) v = SMEM_BATCH_K_MAX;
         }
+#endif
         return v;
     }();
     return k;
@@ -93,8 +92,12 @@ int FMI_search::smem_simd()
 {
     static int v = []() {
         if (!SMEM_HAVE_SIMD) return 0;
+#ifdef BWAOPT_EXPERIMENTAL
         const char *e = getenv("BWAOPT_SMEM_SIMD");
         return (e != NULL && *e) ? (atoi(e) != 0) : 1;
+#else
+        return 1;
+#endif
     }();
     return v;
 }
@@ -104,29 +107,20 @@ int FMI_search::smem_simd_built()
     return SMEM_HAVE_SIMD;
 }
 
-// BWAOPT_SMEM_KMER_PASSES=<mask>: passes that use the k-mer table
-// (bit 0: pass 1, bit 1: pass 2, bit 2: pass 3; default 7).
-int FMI_search::smem_kmer_passes()
-{
-    static int v = []() {
-        const char *e = getenv("BWAOPT_SMEM_KMER_PASSES");
-        return (e != NULL && *e) ? (atoi(e) & 7) : 7;
-    }();
-    return v;
-}
-
+#ifdef BWAOPT_EXPERIMENTAL
 // Test-only A/B variant of the calling thread (see BWAOPT_SMEM_ROTATE in
-// bwamem.cpp): bit 0 = no k-mer table, bits 4-6 = K override (8,12,24,32,4,48,64).
+// bwamem.cpp): bits 4-6 = K override (8,12,24,32,4,48,64).
 static thread_local int tls_smem_variant = 0;
 void FMI_search::smem_set_variant(int v)
 {
     tls_smem_variant = v;
 }
 
+#endif
 namespace {
 
 enum { KIND_ALLPOS = 0, KIND_ONEPOS = 1, KIND_SEED = 2 };
-enum { PH_FWD = 0, PH_BWD = 1, PH_TAB = 2 };
+enum { PH_FWD = 0, PH_BWD = 1 };
 
 // Pass 1: one non-empty SMEM search ("round") of a read: its ordinal among
 // the read's rounds and the number of SMEMs it produced.
@@ -153,8 +147,6 @@ struct SmemSlot {
     int32_t nextX;
     int32_t phase;
     int32_t roundStart;     // pass 1: out->size() at the start of the current round
-    int32_t tabLen;         // PH_TAB: number of leading ACGT bases covered by the table
-    uint32_t code;          // PH_TAB: 2-bit code of those bases (first base most significant)
 };
 
 // Per-thread scratch, kept across blocks (kt_for recreates the worker threads
@@ -208,61 +200,11 @@ thread_local SmemScratch tls_smem;
 #define SMEM_INLINE __attribute__((always_inline))
 #define PF_LINE(cp, idx) _mm_prefetch((const char *)(&(cp)[(idx) >> CP_SHIFT]), _MM_HINT_T0)
 
-/* ---- k-mer forward-interval table ----
- * Level L (1 <= L <= kmer_k, kmer_k <= SMEM_KT_K) holds, for every L-mer P (2-bit code, first
- * base most significant), the forward SMEM interval (k, l, s) that the
- * stepwise kernels hold after extending P[0] forward with P[1..L-1]:
- *   level 1: k = count[a], l = count[3-a], s = count[a+1] - count[a]
- *   level L+1 = forward extension of level L, computed with the stock
- *               FMI_search::backwardExt exactly as the kernels do
- *               (swap k/l, backwardExt with 3-a, swap back).
- * Every value is what the stepwise extension produces, including intervals
- * that are already empty (s == 0) before length L; such entries are still
- * extended, as the pass-3 kernel would do.
- * Entries are 16 bytes: a = k | s[0:24) << 40, b = l | s[24:40) << 40. */
-
-#define KT_M40 ((1ULL << 40) - 1)
-static const int64_t KT_OFF[SMEM_KT_K + 2] = {
-    0, 0, 4, 20, 84, 340, 1364, 5460, 21844, 87380, 349524, 1398100, 5592404, 22369620
-};
-
-static inline void kt_get(const uint64_t *kt, int64_t idx, SMEM &o)
-{
-    uint64_t a = kt[2 * idx], b = kt[2 * idx + 1];
-    o.k = (int64_t)(a & KT_M40);
-    o.l = (int64_t)(b & KT_M40);
-    o.s = (int64_t)((a >> 40) | ((b >> 40) << 24));
-}
-// Entry of level i for a prefix of tabLen bases with code `code`.
-static inline int64_t kt_idx(uint32_t code, int tabLen, int i)
-{
-    return KT_OFF[i] + (int64_t)(code >> (2 * (tabLen - i)));
-}
-// Number of leading ACGT bases of q[x..len) (capped at ktk) and their code.
-static inline int kt_prefix(const uint8_t *q, int32_t x, int32_t len, int ktk, uint32_t *code)
-{
-    int lim = len - x;
-    if (lim > ktk) lim = ktk;
-    uint32_t c = 0;
-    int L = 0;
-    for (; L < lim; L++) {
-        uint8_t b = q[x + L];
-        if (b > 3) break;
-        c = (c << 2) | b;
-    }
-    *code = c;
-    return L;
-}
 /* Work counters for analysis builds (-DSMEM_STATS); compiled out otherwise. */
-enum { ST_ITEMS, ST_FWDC, ST_TABF, ST_TABLV, ST_BWDSTEP, ST_BWDOPS, ST_BWDLINES,
-       ST_SEEDF, ST_SEEDTAB, ST_SEEDTAB_LOOP, ST_SEEDTAB_STOP, ST_SEEDTAB_STOP_EMPTY,
-       ST_TABF_STOP, ST_N };
+enum { ST_ITEMS, ST_FWDC, ST_BWDSTEP, ST_BWDOPS, ST_BWDLINES, ST_SEEDF, ST_N };
 #ifdef SMEM_STATS
 static std::atomic<uint64_t> g_smem_st[3][ST_N];
-static const char *st_names[ST_N] = {"items", "fwd_computed", "fwd_table_starts", "fwd_table_levels",
-    "bwd_steps", "bwd_ops", "bwd_distinct_lines", "seed_fwd_computed",
-    "seed_table_starts", "seed_table_level_loop", "seed_table_stops", "seed_table_stops_empty",
-    "fwd_table_stops"};
+static const char *st_names[ST_N] = {"items", "fwd_computed", "bwd_steps", "bwd_ops", "bwd_distinct_lines", "seed_fwd_computed"};
 static void smem_stats_print()
 {
     for (int k = 0; k < 3; k++) {
@@ -275,118 +217,7 @@ static void smem_stats_print()
 #else
 #define STAT(i, v) ((void)0)
 #endif
-#define PF_KT(kt, idx) _mm_prefetch((const char *)(&(kt)[2 * (idx)]), _MM_HINT_T0)
-
 } // namespace
-
-void FMI_search::build_kmer_table(int nthreads)
-{
-    kmer_k = 0;
-    kmer_tab = NULL;
-    const char *e = getenv("BWAOPT_SMEM_KMER");
-    if (e != NULL && *e && atoi(e) == 0) {
-        fprintf(stderr, "[SMEM-KT] k-mer table: disabled (BWAOPT_SMEM_KMER=0)\n");
-        return;
-    }
-    const char *impl = getenv("BWAOPT_SMEM_IMPL");
-    if (impl != NULL && strcmp(impl, "stock") == 0) {
-        fprintf(stderr, "[SMEM-KT] k-mer table: not built (stock SMEM kernels)\n");
-        return;
-    }
-    // every k, l, s is in [0, reference_seq_len]; the packing needs < 2^40
-    if (reference_seq_len <= 0 || (uint64_t)reference_seq_len >= (1ULL << 40)) {
-        fprintf(stderr, "[SMEM-KT] k-mer table: disabled (reference too long)\n");
-        return;
-    }
-    int K = SMEM_KT_K_DEFAULT;
-    const char *ek = getenv("BWAOPT_SMEM_KMER_K");
-    if (ek != NULL && *ek) {
-        K = atoi(ek);
-        if (K < 2 || K > SMEM_KT_K) {
-            fprintf(stderr, "ERROR: BWAOPT_SMEM_KMER_K must be 2..%d\n", SMEM_KT_K);
-            exit(EXIT_FAILURE);
-        }
-    }
-    auto t0 = std::chrono::steady_clock::now();
-    const int64_t total = KT_OFF[K + 1];
-    const size_t bytes = (size_t)total * 16;
-    uint64_t *tab = (uint64_t *)index_malloc(bytes);
-    {
-        const size_t huge = 2UL << 20;
-        madvise(tab, ((bytes + huge - 1) / huge) * huge,
-                index_thp_enabled() ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
-    }
-    std::atomic<bool> bad(false);
-    auto put = [&](int64_t idx, const SMEM &v) {
-        if (v.k < 0 || v.l < 0 || v.s < 0 || (uint64_t)v.k > KT_M40 ||
-            (uint64_t)v.l > KT_M40 || (uint64_t)v.s > KT_M40) {
-            bad.store(true, std::memory_order_relaxed);
-            return;
-        }
-        uint64_t s = (uint64_t)v.s;
-        tab[2 * idx] = (uint64_t)v.k | ((s & 0xFFFFFF) << 40);
-        tab[2 * idx + 1] = (uint64_t)v.l | ((s >> 24) << 40);
-    };
-    for (int a = 0; a < 4; a++) {
-        SMEM v;
-        v.k = count[a];
-        v.l = count[3 - a];
-        v.s = count[a + 1] - count[a];
-        put(KT_OFF[1] + a, v);
-    }
-    int nt = nthreads < 1 ? 1 : (nthreads > 64 ? 64 : nthreads);
-    for (int L = 1; L < K; L++) {
-        const int64_t np = KT_OFF[L + 1] - KT_OFF[L];  // 4^L parents
-        auto work = [&](int64_t p0, int64_t p1) {
-            const int D = 16;
-            for (int64_t p = p0; p < p1; p++) {
-                if (p + D < p1) {
-                    SMEM q;
-                    kt_get(tab, KT_OFF[L] + p + D, q);
-                    PF_LINE(cp_occ, q.l);
-                    PF_LINE(cp_occ, q.l + q.s);
-                }
-                SMEM par;
-                kt_get(tab, KT_OFF[L] + p, par);
-                for (int a = 0; a < 4; a++) {
-                    // forward extension, exactly as in the SMEM kernels
-                    SMEM smem_ = par;
-                    smem_.k = par.l;
-                    smem_.l = par.k;
-                    SMEM r = backwardExt(smem_, 3 - a);
-                    SMEM c = r;
-                    c.k = r.l;
-                    c.l = r.k;
-                    put(KT_OFF[L + 1] + p * 4 + a, c);
-                }
-            }
-        };
-        int use = (np >= 4096) ? nt : 1;
-        if (use == 1) {
-            work(0, np);
-        } else {
-            std::vector<std::thread> th;
-            int64_t chunk = (np + use - 1) / use;
-            for (int i = 0; i < use; i++) {
-                int64_t p0 = i * chunk, p1 = std::min(np, p0 + chunk);
-                if (p0 < p1) th.emplace_back(work, p0, p1);
-            }
-            for (auto &x : th) x.join();
-        }
-    }
-    double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    if (bad.load()) {
-        free(tab);
-        fprintf(stderr, "[SMEM-KT] k-mer table: disabled (value out of range)\n");
-        return;
-    }
-    kmer_tab = tab;
-    kmer_k = K;
-    const char *ev = getenv("BWAOPT_SMEM_KMER_VERIFY");
-    if (ev != NULL && *ev && atoi(ev) != 0) verify_kmer_table(nt);
-    fprintf(stderr, "[SMEM-KT] k-mer table: k=%d, %.1f MiB, built in %.2f s with %d threads\n",
-            K, bytes / 1048576.0, sec, nt);
-}
 
 #if SMEM_HAVE_SIMD
 /* SIMD occurrence counting for both checkpoints of one backward extension.
@@ -498,20 +329,19 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
                                    int64_t *numOut)
 {
     SmemScratch &S = tls_smem;
+#ifdef BWAOPT_EXPERIMENTAL
     const int variant = tls_smem_variant;
     static const int kVar[8] = {0, 8, 12, 24, 32, 4, 48, 64};
     const int K = ((variant >> 4) & 7) ? kVar[(variant >> 4) & 7] : smem_batch_k();
+#else
+    const int K = SMEM_BATCH_K_DEFAULT;
+#endif
     const CP_OCC *cp = cp_occ;
-    const uint64_t *kt = kmer_tab;
 #ifdef SMEM_STATS
     uint64_t st[ST_N] = {0};
     static std::once_flag st_once;
     std::call_once(st_once, []() { atexit(smem_stats_print); });
 #endif
-    const int ktk = kmer_k;
-    const bool useKT = (ktk >= 2) && (ktk <= SMEM_KT_K) && (kt != NULL) && !(variant & 1) &&
-                       ((smem_kmer_passes() >> KIND) & 1);
-
     (void)max_readlength;  // prev arrays are sized per item
     if ((int)S.slotOut.size() < K) S.slotOut.resize(K);
     if (KIND != KIND_SEED && (int)S.slotPrev.size() < K) S.slotPrev.resize(K);
@@ -629,53 +459,11 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             t.smem.l = count[3 - a];
             t.smem.s = count[a + 1] - count[a];
             t.numPrev = 0;
-            if (useKT) {
-                uint32_t code;
-                int L = kt_prefix(q, x, t.len, ktk, &code);
-                if (L >= 2) {
-                    t.code = code;
-                    t.tabLen = L;
-                    t.phase = PH_TAB;
-                    for (int i = std::max(2, L - 5); i <= L; i++)
-                        PF_KT(kt, kt_idx(code, L, i));
-                    return false;
-                }
-            }
             t.phase = PH_FWD;
             t.j = x + 1;
             return fwdPrepare(t);
         }
         return true;
-    };
-    // PH_TAB: forward steps j = x+1 .. x+tabLen-1 with intervals from the
-    // k-mer table instead of backward extensions; same control flow as the
-    // PH_FWD step below.
-    auto tabFwd = [&](SmemSlot &t) SMEM_INLINE -> bool {
-        const int32_t x = t.x;
-        const int L = t.tabLen;
-        STAT(ST_TABF, 1);
-        STAT(ST_TABLV, L - 1);
-        SMEM cur = t.smem;
-        for (int i = 2; i <= L; i++) {
-            int32_t j = x + i - 1;
-            SMEM nw = cur;
-            kt_get(kt, kt_idx(t.code, L, i), nw);
-            nw.n = j;
-            t.prev[t.numPrev] = cur;
-            t.numPrev += (nw.s != cur.s);
-            if (nw.s < t.minIntv) {
-                STAT(ST_TABF_STOP, 1);
-                t.nextX = j;
-                t.smem = cur;
-                return endFwd(t);
-            }
-            cur = nw;
-        }
-        t.smem = cur;
-        t.nextX = x + L;
-        t.j = x + L;
-        t.phase = PH_FWD;
-        return fwdPrepare(t);
     };
     auto fwdStep = [&](SmemSlot &t) SMEM_INLINE -> bool {
         const uint8_t *q = enc_qdb + t.offset;
@@ -752,7 +540,6 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         }
     };
     auto stepOnePos = [&](SmemSlot &t) SMEM_INLINE -> bool {
-        if (t.phase == PH_TAB) return tabFwd(t);
         if (t.phase == PH_FWD) return fwdStep(t);
         return bwdStep(t);
     };
@@ -790,55 +577,7 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
                 }
                 t.x = t.nextX;
             }
-            if (useKT) {
-                uint32_t code;
-                int L = kt_prefix(q, t.x, t.len, ktk, &code);
-                if (L >= 2) {
-                    t.code = code;
-                    t.tabLen = L;
-                    t.phase = PH_TAB;
-                    if ((uint32_t)minSeedLen > (uint32_t)L) {
-                        PF_KT(kt, kt_idx(code, L, L));
-                    } else {
-                        for (int i = 2; i <= L; i++)
-                            PF_KT(kt, kt_idx(code, L, i));
-                    }
-                    return false;
-                }
-            }
         }
-    };
-    // PH_TAB for pass 3: forward steps j = x+1 .. x+tabLen-1 from the table.
-    // While the seed is shorter than minSeedLen no step can end it, so only
-    // the last level is needed in that case.
-    auto seedTab = [&](SmemSlot &t) SMEM_INLINE -> bool {
-        const int32_t x = t.x;
-        STAT(ST_SEEDTAB, 1);
-        const int L = t.tabLen;
-        t.phase = PH_FWD;
-        if ((uint32_t)minSeedLen > (uint32_t)L) {
-            kt_get(kt, kt_idx(t.code, L, L), t.smem);
-            t.smem.n = x + L - 1;
-        } else {
-            for (int i = 2; i <= L; i++) {
-                int32_t j = x + i - 1;
-                t.nextX = j + 1;
-                kt_get(kt, kt_idx(t.code, L, i), t.smem);
-                t.smem.n = j;
-                if ((t.smem.s < t.minIntv) && ((t.smem.n - t.smem.m + 1) >= minSeedLen)) {
-                    STAT(ST_SEEDTAB_STOP, 1);
-                    STAT(ST_SEEDTAB_STOP_EMPTY, t.smem.s == 0);
-                    if (t.smem.s > 0)
-                        t.out->push_back(t.smem);
-                    t.j = t.len;
-                    return seedPrepare(t);
-                }
-            }
-            STAT(ST_SEEDTAB_LOOP, 1);
-        }
-        t.nextX = x + L;
-        t.j = x + L;
-        return seedPrepare(t);
     };
     auto startSeed = [&](SmemSlot &t) SMEM_INLINE -> bool {
         // emulate "seed ended" at x = 0: set nextX = 0 and j = len
@@ -872,7 +611,6 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         return seedPrepare(t);
     };
     auto stepSeed = [&](SmemSlot &t) SMEM_INLINE -> bool {
-        if (t.phase == PH_TAB) return seedTab(t);
         return seedStep(t);
     };
 
@@ -1101,87 +839,6 @@ int64_t FMI_search::bwtSeedStrategyBatched(const uint8_t *enc_qdb,
                                  query_cum_len_ar, max_readlength, minSeedLen,
                                  matchArray, &n);
     return n;
-}
-
-/* Test hook (BWAOPT_SMEM_KMER_VERIFY=1): exhaustive check of the table.
- * Every k-mer P of every length 1..kmer_k is recomputed independently from
- * scratch, exactly as the kernels walk it: the count-based start interval
- * for P[0], then one forward step per base (swap k/l, backwardExt with 3-a,
- * swap back) with the stock FMI_search::backwardExt, and, in AVX-512BW
- * builds, also with the kernels' bwd_ext_simd.  Each result is compared
- * with the table entry (k, l and s).  Aborts on any mismatch. */
-void FMI_search::verify_kmer_table(int nthreads)
-{
-    const int K = kmer_k;
-    auto t0 = std::chrono::steady_clock::now();
-    std::atomic<int64_t> bad(0), checked(0), empty(0);
-    for (int L = 1; L <= K; L++) {
-        const int64_t nk = KT_OFF[L + 1] - KT_OFF[L];
-        auto work = [&](int64_t c0, int64_t c1) {
-            int64_t b = 0, e = 0;
-            for (int64_t c = c0; c < c1; c++) {
-                int a0 = (int)((c >> (2 * (L - 1))) & 3);
-                SMEM v, w;
-                v.k = count[a0];
-                v.l = count[3 - a0];
-                v.s = count[a0 + 1] - count[a0];
-                w = v;
-                for (int i = 1; i < L; i++) {
-                    int a = (int)((c >> (2 * (L - 1 - i))) & 3);
-                    SMEM sv = v; sv.k = v.l; sv.l = v.k;
-                    SMEM r = backwardExt(sv, 3 - a);
-                    v.k = r.l; v.l = r.k; v.s = r.s;
-#if SMEM_HAVE_SIMD
-                    SMEM sw = w; sw.k = w.l; sw.l = w.k;
-                    SMEM rw = bwd_ext_simd(cp_occ, one_hot_mask_array, count, sentinel_index, sw, 3 - a);
-                    w.k = rw.l; w.l = rw.k; w.s = rw.s;
-#else
-                    w = v;
-#endif
-                }
-                SMEM t;
-                kt_get(kmer_tab, KT_OFF[L] + c, t);
-                if (t.k != v.k || t.l != v.l || t.s != v.s ||
-                    w.k != v.k || w.l != v.l || w.s != v.s) {
-                    if (b < 5)
-                        fprintf(stderr, "[SMEM-KT] verify MISMATCH L=%d code=%ld table=(%ld,%ld,%ld) "
-                                "stepwise=(%ld,%ld,%ld) simd=(%ld,%ld,%ld)\n", L, (long)c,
-                                (long)t.k, (long)t.l, (long)t.s, (long)v.k, (long)v.l, (long)v.s,
-                                (long)w.k, (long)w.l, (long)w.s);
-                    b++;
-                }
-                e += (v.s == 0);
-            }
-            bad += b;
-            empty += e;
-            checked += c1 - c0;
-        };
-        int use = (nk >= 4096) ? nthreads : 1;
-        std::vector<std::thread> th;
-        int64_t chunk = (nk + use - 1) / use;
-        for (int i = 0; i < use; i++) {
-            int64_t c0 = i * chunk, c1 = std::min(nk, c0 + chunk);
-            if (c0 < c1) th.emplace_back(work, c0, c1);
-        }
-        for (auto &x : th) x.join();
-    }
-    // Informational: the kernels start from the count-based 1-mer interval;
-    // report whether one backward step from the full interval agrees.
-    int full_ok = 1;
-    for (int a = 0; a < 4; a++) {
-        SMEM f; f.k = 0; f.l = 0; f.s = reference_seq_len;
-        SMEM r = backwardExt(f, a);
-        if (r.k != count[a] || r.s != count[a + 1] - count[a] || r.l != count[3 - a]) full_ok = 0;
-    }
-    fprintf(stderr, "[SMEM-KT] verify: 1-mer intervals from one backward step of the full interval %s the count-based start\n",
-            full_ok ? "equal" : "differ from");
-    double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    fprintf(stderr, "[SMEM-KT] verify: %ld k-mers (lengths 1..%d), %ld with empty interval, %ld mismatches, %.1f s\n",
-            (long)checked.load(), K, (long)empty.load(), (long)bad.load(), sec);
-    if (bad.load() != 0) {
-        fprintf(stderr, "[SMEM-KT] verify FAILED\n");
-        exit(EXIT_FAILURE);
-    }
 }
 
 /* Replacement for sortSMEMs (qsort with compare_smem: rid asc, m asc, n desc)

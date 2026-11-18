@@ -9,7 +9,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 out=${1:-$here/build-lazy}
 CXX=${CXX:-g++-15}
-FLAGS="-g -O3 -fpermissive -mavx512bw -DENABLE_PREFETCH -DV17=1 -DMATE_SORT=0 -DSAIS=1 -DBWAOPT_EXPERIMENTAL"
+FLAGS="-std=c++17 -g -O3 -fpermissive -mavx512bw -DENABLE_PREFETCH -DV17=1 -DMATE_SORT=0 -DSAIS=1 -DBWAOPT_EXPERIMENTAL"
 INC="-I$root/src -I$root/ext/safestringlib/include"
 mkdir -p "$out"
 [ -f "$root/ext/safestringlib/libsafestring.a" ] || make -C "$root/ext/safestringlib" CC=${CC:-gcc-15} >/dev/null

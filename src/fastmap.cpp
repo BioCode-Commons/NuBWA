@@ -172,6 +172,7 @@ void memoryAlloc(ktp_aux_t *aux, worker_t &w, int32_t nreads, int32_t nthreads)
     // SMEM/encoded-read capacity so that the re-allocation paths in
     // mem_kernel1_core / mem_collect_smem are exercised with normal reads.
     int64_t smem_cap0 = (int64_t) BATCH_MUL * BATCH_SIZE * readLen;
+#ifdef BWAOPT_EXPERIMENTAL
     {
         const char *e = getenv("BWAOPT_TEST_SMEM_CAP");
         if (e != NULL && atoll(e) > 0) {
@@ -179,6 +180,7 @@ void memoryAlloc(ktp_aux_t *aux, worker_t &w, int32_t nreads, int32_t nthreads)
             fprintf(stderr, "Test hook: initial SMEM capacity %ld entries\n", (long) smem_cap0);
         }
     }
+#endif
     for (int l=0; l<nthreads; l++)
     {
         // BATCH_MUL accounts for smems per reads in smem kernel

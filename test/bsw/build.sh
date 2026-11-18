@@ -12,7 +12,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 out=${1:-$here/build}
 CXX=${CXX:-g++-15}
-FLAGS=${FLAGS:--O3 -g -mavx512bw}
+FLAGS=${FLAGS:--std=c++17 -O3 -g -mavx512bw}
 mkdir -p "$out/stock"
 git -C "$root" show 97978f9:src/bandedSWA.cpp > "$out/stock/bandedSWA.cpp"
 git -C "$root" show 97978f9:src/bandedSWA.h > "$out/stock/bandedSWA.h"

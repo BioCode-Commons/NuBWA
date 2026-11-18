@@ -309,7 +309,7 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                           int32_t *gar, mem_cache *mmc, int tid);
 
 void bsw_cache_free(bsw_cache *c);
-int bsw_params_batch_independent(const mem_opt_t *opt);
+int bsw_params_no_wrap(const mem_opt_t *opt);
 
 int mem_sam_pe(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
                const mem_pestat_t pes[4], uint64_t id, bseq1_t s[2],

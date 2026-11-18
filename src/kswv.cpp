@@ -62,9 +62,7 @@ extern uint64_t prof[10][112];
 
 
 // kswv512_u8 fast DP: rows per pass, and mask slots (64 lanes + one pass)
-#ifndef KSWV8_NR
-#define KSWV8_NR 4
-#endif
+static constexpr int KSWV8_NR = 4;
 #define KSWV8_NSLOT (64 + KSWV8_NR)
 
 // -----------------------------------------------------------------------------------
@@ -286,7 +284,9 @@ kswv::kswv(const int o_del, const int e_del, const int o_ins,
     // subtrahends (stock uses them as uint8); otherwise use the exact DP only.
     this->fast8 = o_ins + e_ins >= 0 && o_ins + e_ins <= 127 && e_ins >= 0 && e_ins <= 127 &&
                   o_del + e_del >= 0 && o_del + e_del <= 127 && e_del >= 0 && e_del <= 127;
+#ifdef BWAOPT_EXPERIMENTAL
     this->exactReruns8 = 0;
+#endif
 
     this->maxRefLen = maxRefLen + 16;
     this->maxQerLen = maxQerLen + 16;
@@ -845,7 +845,9 @@ int kswv::kswv512_u8(uint8_t seq1SoA[],
             qe512 = _mm512_load_si512((__m512i *) qeL);
             goto dp_done;
         }
+#ifdef BWAOPT_EXPERIMENTAL
         this->exactReruns8++;
+#endif
         // reset everything the fast DP touched
         i = 0; limit = nrow;
         gmax512 = zero512;

@@ -12,7 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <mutex>
-#include <vector>
+
 
 enum {
     P5C_PAIRS = 0,          // pairs entering mem_sam_pe_batch_post
@@ -79,29 +79,41 @@ static const char *p5c_names[P5C_N] = {
 struct p5c_block { uint64_t v[P5C_N]; uint64_t pad[8]; };
 
 inline std::mutex &p5c_mutex() { static std::mutex m; return m; }
-inline std::vector<p5c_block*> &p5c_list() { static std::vector<p5c_block*> l; return l; }
+inline p5c_block &p5c_total() { static p5c_block b = {}; return b; }
 
-inline void p5c_dump()
+inline void p5c_merge(p5c_block &dst, const p5c_block &src)
 {
-    uint64_t t[P5C_N] = {0};
-    std::lock_guard<std::mutex> g(p5c_mutex());
-    for (p5c_block *b : p5c_list())
-        for (int i = 0; i < P5C_N; ++i) t[i] = (i == P5C_DEDUP_NMAX)? (t[i] > b->v[i]? t[i] : b->v[i]) : t[i] + b->v[i];
-    fprintf(stderr, "[P5C] counters\n");
     for (int i = 0; i < P5C_N; ++i)
-        fprintf(stderr, "[P5C] %-20s %llu\n", p5c_names[i], (unsigned long long) t[i]);
+        dst.v[i] = i == P5C_DEDUP_NMAX ? (dst.v[i] > src.v[i] ? dst.v[i] : src.v[i]) : dst.v[i] + src.v[i];
 }
 
+// kt_for joins workers before reporting. No per-OS-thread blocks are retained.
+inline void p5c_dump()
+{
+    std::lock_guard<std::mutex> g(p5c_mutex());
+    fprintf(stderr, "[P5C] counters\n");
+    for (int i = 0; i < P5C_N; ++i)
+        fprintf(stderr, "[P5C] %-20s %llu\n", p5c_names[i], (unsigned long long) p5c_total().v[i]);
+}
+
+struct p5c_thread {
+    p5c_block *b;
+    p5c_thread() : b((p5c_block*) calloc(1, sizeof(p5c_block))) {
+        if (!b) { fprintf(stderr, "Cannot allocate P5 counters\n"); abort(); }
+        // Register after constructing the shared state, before TLS destruction.
+        static std::once_flag once;
+        std::call_once(once, []() { (void)p5c_mutex(); (void)p5c_total(); atexit(p5c_dump); });
+    }
+    ~p5c_thread() {
+        std::lock_guard<std::mutex> g(p5c_mutex());
+        p5c_merge(p5c_total(), *b);
+        free(b);
+    }
+};
 inline p5c_block *p5c_get()
 {
-    static thread_local p5c_block *b = 0;
-    if (!b) {
-        b = (p5c_block*) calloc(1, sizeof(p5c_block));
-        std::lock_guard<std::mutex> g(p5c_mutex());
-        if (p5c_list().empty()) atexit(p5c_dump);
-        p5c_list().push_back(b);
-    }
-    return b;
+    static thread_local p5c_thread t;
+    return t.b;
 }
 #define P5C_ADD(i, x) (p5c_get()->v[(i)] += (uint64_t)(x))
 #include <x86intrin.h>

@@ -35,6 +35,27 @@ add('tail_R1big_R2big_minus1', '', P('big1.fq'), P('big1_m1.fq'))
 add('tail_R1big_R2big_minus1_smallK', '-K 30000', P('big1.fq'), P('big1_m1.fq'))
 add('tail_R1empty_R2big_smallK', '-K 3000', P('empty.fq'), P('big2.fq'))
 
+# ---- fatal input/data errors: one late name mismatch in a large batch
+# Keep earlier batches available to the writer; no assertion about partial SAM.
+late1 = [list(x) for x in big1]
+late2 = [list(x) for x in big2]
+assert len(late2) > 12000, "need at least 12001 source pairs"
+late2[12000][0] = '@W1_late_mismatched_name'
+wr(P('late_name_1.fq'), late1); wr(P('late_name_2.fq'), late2)
+for mode in ('', '-1'):
+    add('error_late_name' + ('_stock_io' if mode else ''),
+        '-K 1500000 ' + mode, P('late_name_1.fq'), P('late_name_2.fq'))
+
+# Concatenate a valid gzip member and a member with a corrupt CRC. This is a
+# decompression error, rather than a truncated FASTQ accepted as end-of-input.
+valid = gzip.compress(('\n'.join('\n'.join(x) for x in big1) + '\n').encode(), mtime=0)
+bad = bytearray(gzip.compress(('\n'.join('\n'.join(x) for x in R1) + '\n').encode(), mtime=0))
+bad[-8] ^= 1
+with open(P('corrupt.fq.gz'), 'wb') as f: f.write(valid + bad)
+for mode in ('', '-1'):
+    add('error_corrupt_gzip' + ('_stock_io' if mode else ''),
+        '-K 1500000 ' + mode, P('corrupt.fq.gz'))
+
 # ---- malformed records
 wr(P('ok_1.fq'), R1); wr(P('ok_2.fq'), R2)
 def corrupt(rec, kind):

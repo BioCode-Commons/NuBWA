@@ -329,7 +329,7 @@ static int abbench(const char *path, int reps, long maxtasks)
 
 // Synthetic edge cases: random/related sequences, N bases, indels, long
 // sequences, h0 near the 8/16-bit routing limits, mixed lengths per batch.
-// Same conditions as bsw_params_batch_independent (src/bwamem.cpp) for the
+// Same conditions as bsw_params_no_wrap (src/bwamem.cpp) for the
 // current synthetic parameters (min_seed_len 19); checked for both widths.
 static bool synth_wrap_free(int)
 {
@@ -447,9 +447,9 @@ static int synth(uint64_t seed, long nbatches)
         // compared in normal synth runs)
         if (!getenv("BSW_TEST_SYNTH_INDEP")) compare_state(bits, "synthetic batch", bi);
         // BSW_TEST_SYNTH_INDEP=1: for batches whose parameters and h0 satisfy
-        // the run-level wrap-free conditions (bsw_params_batch_independent,
-        // h0 >= 19 * a), every task must give its in-batch result alone and in
-        // a shuffled regrouping (src/ kernel).
+        // the run-level wrap-free conditions (bsw_params_no_wrap,
+        // h0 >= 19 * a), probe grouping dependence by running each task alone
+        // and shuffled. Known differences are documented in P5_BSW_REPORT.md.
         static const bool sindep = getenv("BSW_TEST_SYNTH_INDEP") && atoi(getenv("BSW_TEST_SYNTH_INDEP"));
         if (sindep && synth_wrap_free(bits)) {
             bool hok = true;
@@ -612,7 +612,7 @@ static int regress()
     // vs after 63 B tasks in one 64-lane 8-bit group: the stock(-z) kernel gives
     // A different results (a wrapped m11 - 101 survives in F[4] only in the
     // mixed group), so such runs must keep the stock grouping
-    // (bsw_params_batch_independent rejects these parameters; lazy_test checks
+    // (bsw_params_no_wrap rejects these parameters; lazy_test checks
     // the run-level fallback end to end).  Here: new == reference for both
     // groupings, and the two groupings indeed differ.
     {

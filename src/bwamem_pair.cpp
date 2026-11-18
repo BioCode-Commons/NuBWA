@@ -733,7 +733,7 @@ int mem_sam_pe_batch(const mem_opt_t *opt, mem_cache *mmc,
 
     SeqPair *seqPairArray = mmc->seqPairArrayLeft128[tid];
 
-#if DEBUG    // orig function from bwa-mem -- for debugging purpose. Disabled by default.
+#if defined(BWAOPT_SCALAR_ORACLE)    // orig function from bwa-mem -- for debugging purpose. Disabled by default.
     // uint64_t tim = __rdtsc();   
     SeqPair sp;
     for (int i=0; i<pcnt; i++) {
