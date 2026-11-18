@@ -84,9 +84,9 @@ int main(int argc, char **argv)
             mem_opt_t *o = mem_opt_init();
             o->a = sets[k].a; o->b = sets[k].b; o->o_del = o->o_ins = sets[k].o; o->e_del = o->e_ins = sets[k].e;
             bwa_fill_scmat(o->a, o->b, o->mat);
-            int got = bsw_params_batch_independent(o);
+            int got = bsw_params_no_wrap(o);
             if (got != expect[k]) {
-                fprintf(stderr, "bsw_params_batch_independent(a=%d b=%d o=%d e=%d) = %d, expected %d\n",
+                fprintf(stderr, "bsw_params_no_wrap(a=%d b=%d o=%d e=%d) = %d, expected %d\n",
                         sets[k].a, sets[k].b, sets[k].o, sets[k].e, got, expect[k]);
                 bad++;
             }
@@ -101,7 +101,7 @@ int main(int argc, char **argv)
         bwa_fill_scmat(nopt->a, nopt->b, nopt->mat);
         free(opt);
         opt = nopt;
-        nindep[bsw_params_batch_independent(opt) != 0]++;
+        nindep[bsw_params_no_wrap(opt) != 0]++;
         int nseq = 1 + rng() % 200;
         std::vector<std::string> qs(nseq);
         std::vector<bseq1_t> seqs(nseq);

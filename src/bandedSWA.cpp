@@ -3279,7 +3279,7 @@ void BandedPairWiseSW::smithWaterman512_16(uint16_t seq1SoA[],
     // update can read it (end = nend = ncol) before any row writes it, so the
     // stock result depends on what earlier groups or allocations left there.
     // Zeroing it is the project's reference semantics (bench/FNCOL0_EVIDENCE.md,
-    // build/stock-z); results then depend only on the task.
+    // build/stock-z). Group composition can still affect the stock band tail.
     for(j = 0; j < ncol; j++)
         _mm512_store_si512((__m512i *)(F + j * SIMD_WIDTH16), zero512);
     _mm512_store_si512((__m512i *)(F + (int32_t) ncol * SIMD_WIDTH16), zero512);
