@@ -1,0 +1,102 @@
+// Build after libbwa.a (use the same ISA):
+// g++-15 -std=c++17 -O2 -mavx512bw -Isrc test/sa_lookup_test.cpp \
+//   -L. -lbwa -Lext/safestringlib -lsafestring -lz -lpthread -lm -o sa_lookup_test
+// Run: sa_lookup_test <small reference index prefix>
+#include <algorithm>
+#include <cassert>
+#include <cstdio>
+#include <random>
+#include <thread>
+#include <vector>
+#include "FMI_search.h"
+
+// The unchanged call_one_step is the oracle used by the original prefetch
+// loop. In particular it returns zero on the sentinel, even after LF steps.
+static std::vector<int64_t> original(FMI_search &fmi,
+                                      const std::vector<SMEM> &seeds, int max_occ)
+{
+    std::vector<int64_t> result;
+    for (const auto &seed : seeds) {
+        const int64_t step = seed.s > max_occ ? seed.s / max_occ : 1;
+        int n = 0;
+        for (int64_t row = seed.k; row < seed.k + seed.s && n < max_occ;
+             row += step, ++n) {
+            int64_t pos = row, offset = 0, value;
+            while (!fmi.call_one_step(pos, value, offset)) pos = value;
+            result.push_back(value);
+        }
+    }
+    return result;
+}
+
+static void check(FMI_search &fmi, std::vector<SMEM> seeds, int max_occ)
+{
+    const auto expected = original(fmi, seeds, max_occ);
+    const int64_t guard = -123456789;
+    std::vector<int64_t> actual(expected.size() + 2, guard);
+    int64_t count = 7, id = 11;
+    fmi.get_sa_entries_prefetch(seeds.data(), actual.data() + 1, &count,
+                               seeds.size(), max_occ, 0, id);
+    assert(count == 7 + (int64_t)expected.size());
+    assert(id == 11 + (int64_t)expected.size());
+    assert(actual.front() == guard && actual.back() == guard);
+    assert(std::equal(expected.begin(), expected.end(), actual.begin() + 1));
+}
+
+static SMEM interval(int64_t row, int64_t size = 1)
+{
+    SMEM seed = {};
+    seed.k = row;
+    seed.s = size;
+    return seed;
+}
+
+static void randomized(FMI_search &fmi, uint64_t seed)
+{
+    std::mt19937_64 rng(seed);
+    const int64_t len = fmi.reference_seq_len;
+    for (int trial = 0; trial < 1000; ++trial) {
+        std::vector<SMEM> seeds;
+        const int n = rng() % 100;
+        for (int i = 0; i < n; ++i) {
+            if (i && rng() % 3 == 0) {
+                seeds.push_back(seeds[rng() % i]);
+            } else {
+                const int64_t row = rng() % len;
+                seeds.push_back(interval(row, std::min<int64_t>(rng() % 80, len - row)));
+            }
+        }
+        check(fmi, seeds, 1 + rng() % 50);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    assert(argc == 2);
+    FMI_search fmi(argv[1]);
+    fmi.load_index();
+    check(fmi, {}, 1);
+    check(fmi, {interval(0, 0)}, 1);
+    // Every row includes sampled rows, both checkpoint edges, the sentinel,
+    // and walks which reach the sentinel after one or more steps.
+    for (int64_t row = 0; row < fmi.reference_seq_len; row += 1024)
+        check(fmi, {interval(row, std::min<int64_t>(1024, fmi.reference_seq_len - row))}, 1024);
+    for (int n : {1, 19, 20, 21, 10000}) {
+        check(fmi, std::vector<SMEM>(n, interval(fmi.sentinel_index)), 1);
+        check(fmi, std::vector<SMEM>(n, interval(fmi.reference_seq_len - 1)), 1);
+    }
+    // More distinct rows than cache slots forces collisions and replacement;
+    // repeating the list also checks that copy sources are original slots.
+    std::vector<SMEM> collisions;
+    for (int64_t i = 0; i < std::min<int64_t>(10000, fmi.reference_seq_len); ++i)
+        collisions.push_back(interval(i));
+    const auto first = collisions;
+    collisions.insert(collisions.end(), first.begin(), first.end());
+    check(fmi, collisions, 1);
+    // Concurrent callers share the index but have independent row caches.
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 4; ++i)
+        threads.emplace_back([&fmi, i] { randomized(fmi, 12345 + i); });
+    for (auto &thread : threads) thread.join();
+    std::puts("PASS: every index row, duplicates, collisions, counts, edges, 4000 randomized calls");
+}

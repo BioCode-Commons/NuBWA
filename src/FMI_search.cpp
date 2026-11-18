@@ -33,6 +33,8 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
 #include "memcpy_bwamem.h"
 #include "profiling.h"
 #include "index_memory.h"
+#include <utility>
+#include <vector>
 
 #ifdef __cplusplus
 extern "C" {
@@ -1296,6 +1298,37 @@ void FMI_search::get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray,
     }
     
     id_ += id;
+
+    // Reuse coordinates for repeated rows within this call. A hash collision
+    // only causes an extra walk; duplicates refer directly to an original slot.
+    enum { ROW_CACHE_BITS = 12, ROW_CACHE_SIZE = 1 << ROW_CACHE_BITS };
+    static thread_local int64_t cached_row[ROW_CACHE_SIZE];
+    static thread_local int32_t cached_slot[ROW_CACHE_SIZE];
+    static thread_local uint32_t row_cache_epoch[ROW_CACHE_SIZE];
+    static thread_local uint32_t epoch = 0;
+    static thread_local std::vector<std::pair<int32_t, int32_t>> duplicates;
+    duplicates.clear();
+    if (++epoch == 0) {
+        memset(row_cache_epoch, 0, sizeof(row_cache_epoch));
+        epoch = 1;
+    }
+    {
+        int u = 0;
+        for (int q = 0; q < id; q++) {
+            const int64_t row = pos_ar[q];
+            const uint32_t h = (uint32_t)(((uint64_t) row * 0x9E3779B97F4A7C15ULL) >> (64 - ROW_CACHE_BITS));
+            if (row_cache_epoch[h] == epoch && cached_row[h] == row) {
+                duplicates.emplace_back(map_ar[q], cached_slot[h]);
+            } else {
+                row_cache_epoch[h] = epoch;
+                cached_row[h] = row;
+                cached_slot[h] = map_ar[q];
+                pos_ar[u] = row;
+                map_ar[u++] = map_ar[q];
+            }
+        }
+        id = u;
+    }
     
     const int32_t sa_batch_size = SA_PREFETCH_DEPTH;
     int64_t working_set[sa_batch_size], map_pos[sa_batch_size];;
@@ -1322,56 +1355,72 @@ void FMI_search::get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray,
     }
         
     int lim = j, all_quit = 0;
+    // Read a newly reached sample on the next round, after its prefetch.
+    // The one-hot BWT bits select the symbol without data-dependent branches.
     while (all_quit < id)
     {
-        
         for (int k=0; k<lim; k++)
         {
-            int64_t sp = 0, pos = 0;
+            if (offset[k] < 0) continue;
+            int64_t pos = working_set[k];
             bool quit;
-            if (offset[k] >= 0) {
-                quit = call_one_step(working_set[k], sp, offset[k]);
+            int64_t sp = 0;
+            if ((pos & SA_COMPX_MASK) == 0) {
+                sp = sa_ms_byte[pos >> SA_COMPX];
+                sp = sp << 32;
+                sp = sp + sa_ls_word[pos >> SA_COMPX];
+                sp += offset[k];
+                quit = true;
+            } else {
+                const CP_OCC *cpl = &cp_occ[pos >> CP_SHIFT];
+                const int64_t y = CP_BLOCK_SIZE - (pos & CP_MASK) - 1;
+                const uint64_t t0 = (cpl->one_hot_bwt_str[0] >> y) & 1;
+                const uint64_t t1 = (cpl->one_hot_bwt_str[1] >> y) & 1;
+                const uint64_t t2 = (cpl->one_hot_bwt_str[2] >> y) & 1;
+                const uint64_t t3 = (cpl->one_hot_bwt_str[3] >> y) & 1;
+                if (__builtin_expect((t0 | t1 | t2 | t3) == 0, 0)) {
+                    sp = 0; // Preserve call_one_step's sentinel result, regardless of offset.
+                    quit = true;
+                } else {
+                    const int b = (int)(t1 + 2 * t2 + 3 * t3);
+                    const uint64_t mm = cpl->one_hot_bwt_str[b] & one_hot_mask_array[pos & CP_MASK];
+                    const int64_t nsp = this->count[b] + cpl->cp_count[b] + _mm_countbits_64(mm);
+                    offset[k]++;
+                    working_set[k] = nsp;
+                    if ((nsp & SA_COMPX_MASK) == 0) {
+                        _mm_prefetch(&sa_ms_byte[nsp >> SA_COMPX], _MM_HINT_T0);
+                        _mm_prefetch(&sa_ls_word[nsp >> SA_COMPX], _MM_HINT_T0);
+                    } else {
+                        _mm_prefetch(&cp_occ[nsp >> CP_SHIFT], _MM_HINT_T0);
+                    }
+                    quit = false;
+                }
             }
-            else
-                continue;
-            
             if (quit) {
                 coordArray[map_pos[k]] = sp;
                 all_quit ++;
-                
                 if (i < id)
                 {
                     pos = pos_ar[i];
                     working_set[k] = pos;
                     map_pos[k] = map_ar[i++];
                     offset[k] = 0;
-                    
                     if ((pos & SA_COMPX_MASK) == 0) {
                         _mm_prefetch(&sa_ms_byte[pos >> SA_COMPX], _MM_HINT_T0);
                         _mm_prefetch(&sa_ls_word[pos >> SA_COMPX], _MM_HINT_T0);
                     }
                     else {
-                        int64_t occ_id_pp_ = pos >> CP_SHIFT;
-                        _mm_prefetch(&cp_occ[occ_id_pp_], _MM_HINT_T0);
+                        _mm_prefetch(&cp_occ[pos >> CP_SHIFT], _MM_HINT_T0);
                     }
                 }
                 else
                     offset[k] = -1;
             }
-            else {
-                working_set[k] = sp;
-                if ((sp & SA_COMPX_MASK) == 0) {
-                    _mm_prefetch(&sa_ms_byte[sp >> SA_COMPX], _MM_HINT_T0);
-                    _mm_prefetch(&sa_ls_word[sp >> SA_COMPX], _MM_HINT_T0);
-                }
-                else {
-                    int64_t occ_id_pp_ = sp >> CP_SHIFT;
-                    _mm_prefetch(&cp_occ[occ_id_pp_], _MM_HINT_T0);
-                }                
-            }
         }
     }
-    
+
+    for (size_t q = 0; q < duplicates.size(); q++)
+        coordArray[duplicates[q].first] = coordArray[duplicates[q].second];
     _mm_free(pos_ar);
     _mm_free(map_ar);
 }
