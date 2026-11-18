@@ -1,7 +1,7 @@
 // Build after libbwa.a (use the same ISA):
 // g++-15 -std=c++17 -O2 -mavx512bw -Isrc test/sa_lookup_test.cpp \
 //   -L. -lbwa -Lext/safestringlib -lsafestring -lz -lpthread -lm -o sa_lookup_test
-// Run: sa_lookup_test <small reference index prefix>
+// Run: sa_lookup_test <small reference index prefix> <different index prefix>
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
@@ -9,6 +9,7 @@
 #include <thread>
 #include <vector>
 #include "FMI_search.h"
+#include "sa_row_cache.h"
 
 // The unchanged call_one_step is the oracle used by the original prefetch
 // loop. In particular it returns zero on the sentinel, even after LF steps.
@@ -41,6 +42,9 @@ static void check(FMI_search &fmi, std::vector<SMEM> seeds, int max_occ)
     assert(id == 11 + (int64_t)expected.size());
     assert(actual.front() == guard && actual.back() == guard);
     assert(std::equal(expected.begin(), expected.end(), actual.begin() + 1));
+    const auto &cache = sa_lookup::row_cache();
+    assert(cache.duplicates.size() <= cache.duplicate_limit);
+    assert(cache.duplicates.capacity() <= cache.duplicate_limit);
 }
 
 static SMEM interval(int64_t row, int64_t size = 1)
@@ -72,7 +76,7 @@ static void randomized(FMI_search &fmi, uint64_t seed)
 
 int main(int argc, char **argv)
 {
-    assert(argc == 2);
+    assert(argc == 3);
     FMI_search fmi(argv[1]);
     fmi.load_index();
     check(fmi, {}, 1);
@@ -85,6 +89,45 @@ int main(int argc, char **argv)
         check(fmi, std::vector<SMEM>(n, interval(fmi.sentinel_index)), 1);
         check(fmi, std::vector<SMEM>(n, interval(fmi.reference_seq_len - 1)), 1);
     }
+    // Distinct rows leave all 19/20/21 initial walk slots active.
+    for (int n : {19, 20, 21}) {
+        check(fmi, {interval(1, n)}, n);
+        assert(sa_lookup::row_cache().duplicates.empty());
+    }
+    auto &cache = sa_lookup::row_cache();
+    for (unsigned n : {cache.duplicate_limit, cache.duplicate_limit + 1,
+                       cache.duplicate_limit + 2, 100000U}) {
+        check(fmi, std::vector<SMEM>(n, interval(fmi.reference_seq_len - 1)), 1);
+        assert(cache.duplicates.size() == std::min<unsigned>(n - 1, cache.duplicate_limit));
+        check(fmi, {interval(0), interval(0)}, 1);
+        assert(cache.duplicates.size() == 1);
+        check(fmi, {}, 1);
+        assert(cache.duplicates.empty());
+    }
+    // Exercise defensive capacity shrink as well as the normal bounded path.
+    cache.duplicates.reserve(2 * cache.duplicate_limit);
+    check(fmi, {interval(0), interval(0)}, 1);
+
+    // Poison an epoch-one entry so a missing wrap clear would copy a guard.
+    cache.epoch = UINT32_MAX;
+    cache.row_epoch[0] = 1;
+    cache.row[0] = 0;
+    cache.slot[0] = 1;
+    check(fmi, {interval(0)}, 1);
+    assert(cache.epoch == 1 && cache.duplicates.empty());
+
+    // The same row number can have different coordinates in another index.
+    FMI_search other(argv[2]);
+    other.load_index();
+    int64_t shared_row = 0;
+    while (shared_row < std::min(fmi.reference_seq_len, other.reference_seq_len) &&
+           original(fmi, {interval(shared_row)}, 1) == original(other, {interval(shared_row)}, 1))
+        ++shared_row;
+    assert(shared_row < std::min(fmi.reference_seq_len, other.reference_seq_len));
+    const std::vector<SMEM> repeated(30, interval(shared_row));
+    check(fmi, repeated, 1);
+    check(other, repeated, 1);
+    check(fmi, repeated, 1);
     // More distinct rows than cache slots forces collisions and replacement;
     // repeating the list also checks that copy sources are original slots.
     std::vector<SMEM> collisions;
@@ -98,5 +141,5 @@ int main(int argc, char **argv)
     for (int i = 0; i < 4; ++i)
         threads.emplace_back([&fmi, i] { randomized(fmi, 12345 + i); });
     for (auto &thread : threads) thread.join();
-    std::puts("PASS: every index row, duplicates, collisions, counts, edges, 4000 randomized calls");
+    std::puts("PASS: every index row, bounded duplicates, shrink, epoch wrap, two indexes, distinct 19/20/21 slots, collisions, counts, 4000 randomized calls");
 }

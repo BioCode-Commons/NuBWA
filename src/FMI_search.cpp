@@ -33,8 +33,7 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
 #include "memcpy_bwamem.h"
 #include "profiling.h"
 #include "index_memory.h"
-#include <utility>
-#include <vector>
+#include "sa_row_cache.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -1202,6 +1201,8 @@ void FMI_search::get_sa_entries(SMEM *smemArray, int64_t *coordArray, int32_t *c
 }
 
 // SA_COPMRESSION w/ PREFETCH
+// Keep the LF and sample/sentinel semantics in sync with the interleaved walk
+// in get_sa_entries_prefetch. This function is the frozen unit-test oracle.
 int64_t FMI_search::call_one_step(int64_t pos, int64_t &sa_entry, int64_t &offset)
 {
     if ((pos & SA_COMPX_MASK) == 0) {        
@@ -1301,28 +1302,24 @@ void FMI_search::get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray,
 
     // Reuse coordinates for repeated rows within this call. A hash collision
     // only causes an extra walk; duplicates refer directly to an original slot.
-    enum { ROW_CACHE_BITS = 12, ROW_CACHE_SIZE = 1 << ROW_CACHE_BITS };
-    static thread_local int64_t cached_row[ROW_CACHE_SIZE];
-    static thread_local int32_t cached_slot[ROW_CACHE_SIZE];
-    static thread_local uint32_t row_cache_epoch[ROW_CACHE_SIZE];
-    static thread_local uint32_t epoch = 0;
-    static thread_local std::vector<std::pair<int32_t, int32_t>> duplicates;
-    duplicates.clear();
-    if (++epoch == 0) {
-        memset(row_cache_epoch, 0, sizeof(row_cache_epoch));
-        epoch = 1;
-    }
+    auto &cache = sa_lookup::row_cache();
+    cache.begin_call();
+    auto &duplicates = cache.duplicates;
     {
         int u = 0;
         for (int q = 0; q < id; q++) {
             const int64_t row = pos_ar[q];
-            const uint32_t h = (uint32_t)(((uint64_t) row * 0x9E3779B97F4A7C15ULL) >> (64 - ROW_CACHE_BITS));
-            if (row_cache_epoch[h] == epoch && cached_row[h] == row) {
-                duplicates.emplace_back(map_ar[q], cached_slot[h]);
+            const uint32_t h = (uint32_t)(((uint64_t) row * 0x9E3779B97F4A7C15ULL) >> (64 - sa_lookup::RowCache::bits));
+            if (duplicates.size() < sa_lookup::RowCache::duplicate_limit &&
+                cache.row_epoch[h] == cache.epoch && cache.row[h] == row) {
+                // Reserve exactly the bound once; excess requests walk normally.
+                if (duplicates.capacity() < sa_lookup::RowCache::duplicate_limit)
+                    duplicates.reserve(sa_lookup::RowCache::duplicate_limit);
+                duplicates.emplace_back(map_ar[q], cache.slot[h]);
             } else {
-                row_cache_epoch[h] = epoch;
-                cached_row[h] = row;
-                cached_slot[h] = map_ar[q];
+                cache.row_epoch[h] = cache.epoch;
+                cache.row[h] = row;
+                cache.slot[h] = map_ar[q];
                 pos_ar[u] = row;
                 map_ar[u++] = map_ar[q];
             }
@@ -1357,6 +1354,7 @@ void FMI_search::get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray,
     int lim = j, all_quit = 0;
     // Read a newly reached sample on the next round, after its prefetch.
     // The one-hot BWT bits select the symbol without data-dependent branches.
+    // Keep LF and sample/sentinel semantics in sync with call_one_step above.
     while (all_quit < id)
     {
         for (int k=0; k<lim; k++)

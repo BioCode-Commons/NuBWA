@@ -1,6 +1,6 @@
 # FR4: SA lookup tidy-up
 
-Status: NOT ACCEPTED: a completed timing gate did not meet the 12% pass threshold.
+Status: ACCEPTED by the bounded clean gate below; earlier measurements are retained as historical evidence.
 
 Base: `opt` at `7418c7b`; worktree `wt/fr4`, branch `fr4`. Comparator: `build/final/bwa-mem2.avx512bw` (source `86c0a58`, source-identical to the base).
 
@@ -145,3 +145,85 @@ taskset -c 158-161 prlimit --as=4294967296 -- \
   /home/wxedward/bwa-opt/tmp/fr4/sa_lookup_test \
   /home/wxedward/bwa-opt/ref-small/tiny/t300k.fa
 ```
+
+## Bounded + clean gate
+
+Decision: **PASS** under `codex-requests/FR4b-bound.md`. This is the current decision for the bounded implementation; the earlier gate and duplicate-controller results above are historical and contribute no measurements to it.
+
+### Bound and regression tests
+
+The per-thread duplicate-copy vector records at most 4,096 pairs (32 KiB of pair payload). It reserves that fixed bound on the first duplicate; subsequent requests after the bound use the normal LF walk. The row cache remains 64 KiB per thread, for at most 96 KiB of cache-plus-pair payload, plus vector/epoch metadata. The existing request arrays are unchanged. At the beginning of each call, oversized retained vector capacity is discarded defensively. A small internal scratch header exposes the same TLS state to the targeted tests without adding a runtime testing mode.
+
+The expanded unit test passed every row of the 600,001-row tiny index, duplicate counts at 4,096/4,097/4,098 and 100,000, large-then-small/empty calls, injected oversized retained capacity, poisoned stale entries across forced epoch wrap, sequential tiny→chr21→tiny index calls with the same row but different expected coordinates, explicit distinct-row 19/20/21 active-slot boundaries, collisions, guards, cumulative counters, and 4,000 randomized calls across four threads. Size and retained capacity are checked after every call. Only the shrink test deliberately injects capacity above the bound.
+
+Both the ordinary unit executable and the executable with UBSan instrumentation on the lookup implementation and test passed, using a 4 GiB address-space cap. The original unit oracle wrapper and `call_one_step` body are byte-identical to `c57c2c2`; synchronization comments were added beside both LF implementations. UBSan reported no runtime errors on these tests. This does not establish behavior for malformed indexes or inherited unsupported request sizes.
+
+A fresh `make multi CC=gcc-15 CXX=g++-15 -j4` passed for SSE4.1, SSE4.2, AVX, AVX2, AVX512BW and the dispatcher. No FP or architecture flags changed. The ordered FMA instructions, registers and referenced constants match stock in `mem_approx_mapq_se` (5), `mem_pestat` (8) and `mem_pair` (1); hot per-slot SMEM helpers remain inlined.
+
+To rerun the expanded unit executable (the new tests require two different indexes):
+
+```sh
+taskset -c 158-161 prlimit --as=4294967296 --core=0 -- \
+  tmp/fr4/bounded-20261118T1930/sa_lookup_test \
+  ref-small/tiny/t300k.fa ref-small/chr21.fa
+```
+
+### Fresh identity matrix
+
+Every row below passed `bench/cmp_strict.sh` against its matching existing golden, excluding only `@PG`. These runs are independent of the timing pairs; all ten timing arms passed strict identity too. Non-golden SAMs were removed immediately after successful comparison.
+
+| Set | Threads | K | Result | Wall (s) | RSS (decimal GB) |
+|---|---:|---|---|---:|---:|
+| S | 16 | 100000000 | PASS | 7.15 | 17.767 |
+| M | 16 | 100000000 | PASS | 24.62 | 19.878 |
+| L | 16 | 100000000 | PASS | 79.61 | 20.042 |
+| L | 8 | default | PASS | 151.22 | 19.391 |
+| L | 16 | default | PASS | 80.65 | 21.681 |
+| L | 32 | default | PASS | 59.92 | 26.236 |
+| M | 8 | default | PASS | 42.99 | 19.294 |
+| M | 16 | default | PASS | 25.90 | 20.802 |
+| M | 32 | default | PASS | 21.72 | 23.307 |
+
+Fresh chr21 cases, all PASS: `D0`, `D09`, `G50`, `isa-avx`, `isa-avx2`, `isa-avx512bw`, `isa-sse41`, `isa-sse42`, `len250-default`, `len250-scoring`, `len300-default`, `len300-scoring`. Each case regenerated both stock and candidate outputs; the peak monitored process-group RSS was 0.285 decimal GB. Tests used 2 threads on CPUs 162–163, fixed K=100000000, stock-z as oracle (the stock-z AVX2 boundary-fixed binary for AVX2), and the same synthetic read generator/options described above.
+
+### Prespecified timing gate
+
+One controller, guarded by a separate nonblocking controller lock and an exclusive start marker, ran five L/16T default-K pairs against `build/final/bwa-mem2.avx512bw`, with alternating order final→FR4, FR4→final, final→FR4, FR4→final, final→FR4. Every alignment used CPUs 46–48,53–55,60–62,67–69,74–77. The uniquely named experiment root is `tmp/fr4/bounded-20261118T1930/`; every run directory was fresh and no earlier run was reused. The controller held no outer heavy lock; the harness owned `tmp/heavy.lock` for each run.
+
+The gate was recorded before any new timing run in `started.json`: median candidate/baseline MEM_SA ratio ≤0.88 AND median normalized ratio ≤0.88 AND median paired wall ratio ≤1.0. The normalized ratio is `(FR4 MEM_SA / FR4 SMEM) / (final MEM_SA / final SMEM)`. All five pairs are included. No implementation or acceptance threshold changed after measurements began. Timers below are seconds per thread; ratios are candidate/baseline.
+
+| Pair / order | SA final | SA FR4 | SMEM final | SMEM FR4 | Raw SA ratio | Normalized ratio | Wall ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 / final→fr4 | 6.59 | 5.40 | 14.66 | 14.63 | 0.8194 | 0.8211 | 0.9860 |
+| 2 / fr4→final | 6.67 | 5.41 | 14.97 | 14.58 | 0.8111 | 0.8328 | 0.9750 |
+| 3 / final→fr4 | 6.51 | 5.46 | 14.44 | 14.80 | 0.8387 | 0.8183 | 0.9920 |
+| 4 / fr4→final | 6.56 | 5.42 | 14.68 | 14.64 | 0.8262 | 0.8285 | 0.9825 |
+| 5 / final→fr4 | 6.56 | 5.41 | 14.69 | 14.66 | 0.8247 | 0.8264 | 0.9883 |
+
+Median paired reductions: raw MEM_SA **17.53%**, normalized MEM_SA/SMEM **17.36%**, wall **1.40%**. Gate result: **PASS**.
+
+| Pair | Wall final / FR4 (s) | User CPU final / FR4 (s) | RSS final / FR4 (decimal GB) |
+|---|---:|---:|---:|
+| 1 | 81.63 / 80.49 | 1153.77 / 1133.56 | 21.654 / 21.664 |
+| 2 | 81.99 / 79.94 | 1152.39 / 1134.08 | 21.674 / 21.668 |
+| 3 | 81.10 / 80.45 | 1151.09 / 1135.83 | 21.628 / 21.679 |
+| 4 | 81.80 / 80.37 | 1154.75 / 1136.13 | 21.659 / 21.657 |
+| 5 | 81.40 / 80.45 | 1150.56 / 1135.78 | 21.668 / 21.707 |
+
+Median arm wall times: final **81.63 s**, FR4 **80.45 s**.
+
+| Pair | Final alignment start (UTC) | FR4 alignment start (UTC) |
+|---|---|---|
+| 1 | 2026-11-18T19:46:56.827734+00:00 | 2026-11-18T19:48:40.504616+00:00 |
+| 2 | 2026-11-18T19:52:04.675728+00:00 | 2026-11-18T19:50:22.871002+00:00 |
+| 3 | 2026-11-18T19:53:48.644152+00:00 | 2026-11-18T19:55:31.624662+00:00 |
+| 4 | 2026-11-18T19:58:56.251424+00:00 | 2026-11-18T19:57:14.060860+00:00 |
+| 5 | 2026-11-18T20:00:39.952503+00:00 | 2026-11-18T20:02:23.165034+00:00 |
+
+### Evidence and resources
+
+The final audit passed all 19 fresh GRCh38 records and 12 fresh chr21 cases, including exact run sequence, nonoverlapping alignment intervals, strict identity, binary/source hashes, timer/log consistency, cleanup, recalculated paired ratios, frozen oracles, ordinary/UBSan units, and FMA evidence. Minimum admission MemAvailable was 132.03 GiB; maximum GRCh38 RSS was 26.236 decimal GB. L/8T default-K RSS was 19.391 decimal GB, below 29.6 GB. Total harness heavy-lock wait was 201.03 s.
+
+All GRCh38 alignments used `bench/run_bwa.sh`, `BWAOPT_CAP=rlimit` (40 GiB address-space cap), the harness-owned shared lock, and MemAvailable ≥30 GiB at start. THP remained off by default in both arms. Builds used nice 19, four jobs, CPUs 158–161 and TMPDIR=`/home/wxedward/bwa-opt/tmp/fr4`. All task writes stayed under the workspace. Lightweight file inspection/edit commands were not explicitly CPU-pinned; all compiles, unit tests, code-generation audits and alignments used permitted CPUs.
+
+Evidence under `tmp/fr4/bounded-20261118T1930/`: `controller.py`, `started.json`, `progress.log`, `runs/*/{metrics.json,identity.json,bwa.stderr.log,time.txt}`, `pairs.json`, `gate.json`, `small/`, `small-progress.log`, `unit.log`, `ubsan-unit.log`, `build-multi-final.log`, `codegen-audit.log`, `oracle-frozen.txt`, `source.patch`, `sa_row_cache.h`, `verify.py`, `verification.json`, and `final-verification.log`. Immutable candidate binaries and source/hash manifests are in `build/fr4-bounded-20261118T1930/`. The branch retains the bounded implementation for review; nothing was merged into `opt`.
