@@ -163,3 +163,39 @@ The pass-1/2 numbers for the new binary in 3.1 are about 5% above base in 5 of 7
 1. **THP for cp_occ** (`BWAOPT_THP=1`, owned by P1). P3 measured -12% in SMEM, matching the TLB-walk cost seen above. This is the largest single lever left.
 2. **AVX512-VPOPCNTDQ** for the occurrence count (Zen 4 has it). It needs per-TU flags with runtime dispatch (plan round 3). The LUT popcount is about 7 of the ~40 µops per extension, so it is worth a few % of pass 1/2.
 3. Algorithmic reduction of pass-2 BWD work would need non-stock search logic. The algorithm keeps every distinct-s entry alive until it drops below minIntv, so an exact algorithm cannot skip them.
+
+## 5. Review fixes (Astra step review: merge after fixes)
+
+1. **`test/smem_diff.sh` is now reliable under any inherited environment.**
+   - Every run sets `BWAOPT_SMEM_IMPL/_SIMD/_K/_KMER/_KMER_K/_KMER_PASSES/_FASTSORT` explicitly and clears `BWAOPT_SMEM_ROTATE` (`env -u`).
+   - The binary's `[SMEM]` line now prints the effective settings, including the overrides: `... kmer=12 passes=7 sort=fast rotate=none`. Every run asserts that line.
+   - Rotation is tested in its own run, `rot`, with `BWAOPT_SMEM_ROTATE=0,1,256,16,32`: table on and off, stock sort, K = 8 and 12. The run asserts `rotate=0,1,256,16,32` and that at least one no-table block ran.
+   - Check: with `BWAOPT_SMEM_ROTATE=257 BWAOPT_SMEM_KMER_PASSES=0 BWAOPT_SMEM_FASTSORT=0 BWAOPT_SMEM_KMER=0` exported, the script still runs and asserts the intended configurations, and everything is identical. Run directly with such an environment, the binary prints `passes=0 ... rotate=257`, so a bypass is visible.
+2. **The pass-3 per-level stop path is now covered.**
+   - Alignment options are a parameter (`SMEM_DIFF_OPTS`), and `test/smem_diff_opts.sh` runs a 15-set option matrix: `-k 1/5/11/12/13/19`, then `-k 1 -y 1000`, `-k 5 -y 2`, `-k 11 -y 1`, `-k 11 -y 100000`, `-k 12 -y 50`, `-k 13 -y 1000`, `-k 19 -y 1`, `-k 19 -y 0` and `-k 8 -y 0`.
+   - Input: 2,000 pairs of the simulated edge set on chr21, which contains N runs, single Ns, reads of 1-301 bp and random reads.
+   - Each set checks the 5 configurations and stock-z. Result: **all identical**, dumps for passes 1-4 and SAMs.
+   - New `-DSMEM_STATS` counters show the paths really run. Examples:
+
+     | options | table starts | per-level loop completed | stops in the loop | of which empty |
+     |---|---|---|---|---|
+     | `-k 1` | 44,305 | 16,462 | 27,843 | 92 |
+     | `-k 5 -y 2` | 33,823 | 30,816 | 1,672 | 295 |
+     | `-k 11 -y 1` | 9,282 | 8,433 | 200 | 200 |
+     | `-k 11 -y 100000` | 47,323 | - | 42,688 | 473 |
+     | `-k 12` / `-k 13` | | fast path only | | |
+
+   - Pass-1/2 table stops: 401 in pass 1 and 204-4,528 in pass 2, depending on `-k`.
+   - Prefixes cut short by an N or the read end come from the edge set's N runs and short reads.
+3. **Exhaustive table check.** With `BWAOPT_SMEM_KMER_VERIFY=1`, every k-mer of every length 1..12 (22,369,620) is recomputed from scratch, not from its table parent.
+   - Each starts from the count-based 1-mer interval the kernels use and takes one forward step per base, both with the stock `backwardExt` and with the kernels' `bwd_ext_simd`. The result is compared with the table's k, l and s.
+   - Results:
+     - 300 kb reference: 0 mismatches, of which 20,849,871 are empty intervals (6.2 s);
+     - chr21: 0 mismatches, of which 5,428,250 are empty intervals (6.7 s).
+   - Also checked: the 1-mer intervals equal one backward step from the full interval.
+
+Post-fix checks with the review-fix binary:
+- the full simulated set (100k pairs) through the new `smem_diff.sh` (5 configurations, rotation included, plus stock-z): all identical;
+- GRCh38 S 8T K1e8: STRICT_IDENTICAL.
+
+The kernel code paths are unchanged by these fixes. They only change the config print, the test hooks and the scripts.
