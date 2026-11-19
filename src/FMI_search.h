@@ -103,6 +103,9 @@ class FMI_search: public indexEle
     
     int build_index();
     void load_index(int nthreads = 1);
+#ifdef BWAOPT_PASS3_TABLE
+    void build_pass3_table(int nthreads, int min_seed_len);
+#endif
 
     void getSMEMs(uint8_t *enc_qdb,
                   int32_t numReads,
@@ -248,7 +251,15 @@ private:
                                int64_t *sa_bwt,
                                int64_t *count);
         SMEM backwardExt(SMEM smem, uint8_t a);
-        template<int KIND, int SIMD> void smemBatchedDriver(const uint8_t *enc_qdb,
+#ifdef BWAOPT_PASS3_TABLE
+        struct Pass3Entry {
+            uint64_t start_low_width, opposite_high_width;
+        };
+        static constexpr uint64_t pass3_mask = (1ULL << 40) - 1;
+        Pass3Entry *pass3_table = nullptr;
+        int pass3_k = 0;
+#endif
+        template<int KIND, int SIMD, int TABLE_K = 0> void smemBatchedDriver(const uint8_t *enc_qdb,
                                                   int32_t *query_pos_array,
                                                   const int32_t *intv_array,
                                                   const int32_t *rid_array,

@@ -57,6 +57,11 @@
 #include <atomic>
 #include <mutex>
 #include <type_traits>
+#ifdef BWAOPT_PASS3_TABLE
+#include <chrono>
+#include <exception>
+#include <thread>
+#endif
 #include "FMI_search.h"
 
 // The SIMD occurrence count needs AVX-512BW (512-bit vpshufb/vpsadbw); other
@@ -121,7 +126,26 @@ void FMI_search::smem_set_variant(int v)
 namespace {
 
 enum { KIND_ALLPOS = 0, KIND_ONEPOS = 1, KIND_SEED = 2 };
-enum { PH_FWD = 0, PH_BWD = 1 };
+enum { PH_FWD = 0, PH_BWD = 1, PH_SEED_TABLE = 2 };
+
+#ifdef BWAOPT_PASS3_TABLE
+template<int K> static inline bool pass3_code(const uint8_t *window, uint32_t &code)
+{
+    static_assert(K == 10 || K == 11, "unsupported pass-3 table width");
+    uint64_t bases;
+    memcpy(&bases, window, sizeof bases);
+    if (bases & 0xfcfcfcfcfcfcfcfcULL) return false;
+    bases = __builtin_bswap64(bases);
+    bases = (bases | (bases >> 6)) & 0x000f000f000f000fULL;
+    bases = (bases | (bases >> 12)) & 0x000000ff000000ffULL;
+    code = (uint32_t)(bases | (bases >> 24)) & 0xffff;
+    for (int i = 8; i < K; ++i) {
+        if (window[i] > 3) return false;
+        code = code * 4 + window[i];
+    }
+    return true;
+}
+#endif
 
 // Pass 1: one non-empty SMEM search ("round") of a read: its ordinal among
 // the read's rounds and the number of SMEMs it produced.
@@ -356,7 +380,122 @@ static inline SMEM bwd_ext_rank(const CP_OCC *cp_occ, const uint64_t *masks,
         (out_) = smem__;                                                      \
     } while (0)
 
-template<int KIND, int SIMD>
+#ifdef BWAOPT_PASS3_TABLE
+void FMI_search::build_pass3_table(int nthreads, int min_seed_len)
+{
+    const char *setting = getenv("BWAOPT_PASS3_TABLE");
+    if (!setting || pass3_table) return;
+    const int k = !strcmp(setting, "10") ? 10 : !strcmp(setting, "11") ? 11 : 0;
+    if (!k || min_seed_len < k || reference_seq_len <= 0 ||
+        uint64_t(reference_seq_len) > pass3_mask) return;
+    static_assert(sizeof(Pass3Entry) == 16, "pass-3 entry layout");
+    const auto start = std::chrono::steady_clock::now();
+    const uint32_t entries = uint32_t(1) << (2 * k);
+    const size_t bytes = size_t(entries) * sizeof(Pass3Entry);
+    void *memory = nullptr;
+    if (posix_memalign(&memory, 64, bytes) != 0) {
+        fprintf(stderr, "[PASS3-TABLE] allocation unavailable for %zu bytes\n", bytes);
+        return;
+    }
+    auto *table = static_cast<Pass3Entry *>(memory);
+    const auto first = [&](uint8_t a) {
+        SMEM interval{};
+        interval.k = count[a];
+        interval.l = count[3 - a];
+        interval.s = count[a + 1] - count[a];
+        return interval;
+    };
+    const auto stock_forward = [&](SMEM p, uint8_t a) {
+        std::swap(p.k, p.l);
+        p = backwardExt(p, 3 - a);
+        std::swap(p.k, p.l);
+        return p;
+    };
+
+    // All four forward children reuse the same two checkpoints. Compute the
+    // ranks of the opposite interval bounds and use backwardExt's exact
+    // sentinel-inclusive offsets. Each child, including an empty one,
+    // becomes the next parent. Only the completed K-level is retained.
+    const auto fill = [&](auto &self, int depth, uint32_t code, int64_t k_start,
+                          int64_t l_start, int64_t width) -> void {
+        if (depth == k) {
+            table[code] = {uint64_t(k_start) | ((uint64_t(width) & 0xffffff) << 40),
+                           uint64_t(l_start) | (uint64_t(width) >> 24 << 40)};
+            return;
+        }
+        const int64_t sp = l_start, ep = l_start + width;
+        const CP_OCC &low = cp_occ[sp >> CP_SHIFT];
+        const CP_OCC &high = cp_occ[ep >> CP_SHIFT];
+        const uint64_t low_mask = one_hot_mask_array[sp & CP_MASK];
+        const uint64_t high_mask = one_hot_mask_array[ep & CP_MASK];
+        int64_t start = k_start + (sp <= sentinel_index && sentinel_index < ep);
+        for (int a = 0; a < 4; ++a) {
+            const int b = 3 - a;
+            const int64_t before = low.cp_count[b] + _mm_countbits_64(low.one_hot_bwt_str[b] & low_mask);
+            const int64_t after = high.cp_count[b] + _mm_countbits_64(high.one_hot_bwt_str[b] & high_mask);
+            const int64_t size = after - before;
+            self(self, depth + 1, code * 4 + a, start, count[b] + before, size);
+            start += size;
+        }
+    };
+    constexpr int prefix = 3;
+    constexpr int roots = 1 << (2 * prefix);
+    const int threads = std::max(1, std::min(roots, nthreads));
+    const auto build = [&](int thread) {
+        for (int code = roots * thread / threads; code < roots * (thread + 1) / threads; ++code) {
+            SMEM root = first(code >> 4);
+            root = stock_forward(root, (code >> 2) & 3);
+            root = stock_forward(root, code & 3);
+            fill(fill, prefix, code, root.k, root.l, root.s);
+        }
+    };
+    std::thread workers[roots - 1];
+    int launched = 0;
+    for (int i = 1; i < threads; ++i) {
+        try {
+            workers[launched] = std::thread(build, i);
+            ++launched;
+        } catch (const std::exception &) {
+            build(i);
+        }
+    }
+    build(0);
+    for (int i = 0; i < launched; ++i) workers[i].join();
+    const double build_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count();
+
+    const char *verify = getenv("BWAOPT_PASS3_TABLE_VERIFY");
+    if (verify && !strcmp(verify, "1")) {
+        size_t empty = 0;
+        for (uint32_t code = 0; code < entries; ++code) {
+            uint8_t window[11];
+            for (int i = 0; i < k; ++i) window[i] = (code >> (2 * (k - 1 - i))) & 3;
+            uint32_t repacked = 0;
+            const bool canonical = k == 10 ? pass3_code<10>(window, repacked) :
+                                              pass3_code<11>(window, repacked);
+            SMEM expected = first(window[0]);
+            for (int i = 1; i < k; ++i) expected = stock_forward(expected, window[i]);
+            const auto entry = table[code];
+            const uint64_t size = (entry.start_low_width >> 40) |
+                ((entry.opposite_high_width >> 40) << 24);
+            if (!canonical || repacked != code || (entry.start_low_width & pass3_mask) != uint64_t(expected.k) ||
+                (entry.opposite_high_width & pass3_mask) != uint64_t(expected.l) || size != uint64_t(expected.s)) {
+                fprintf(stderr, "[PASS3-TABLE] verification failed for K=%d code=%u\n", k, code);
+                free(table);
+                abort();
+            }
+            empty += size == 0;
+        }
+        fprintf(stderr, "[PASS3-TABLE] verified K=%d entries=%u empty=%zu\n", k, entries, empty);
+    }
+    pass3_table = table;
+    pass3_k = k;
+    fprintf(stderr, "[PASS3-TABLE] K=%d entries=%u bytes=%zu workers=%d build_ms=%.3f\n",
+            k, entries, bytes, launched + 1, build_ms);
+}
+#endif
+
+template<int KIND, int SIMD, int TABLE_K>
 void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
                                    int32_t *query_pos_array,
                                    const int32_t *intv_array,
@@ -649,6 +788,17 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
                 if (a < 4) {
                     t.smem.rid = t.rid;
                     t.smem.m = t.x;
+#ifdef BWAOPT_PASS3_TABLE
+                    if constexpr (KIND == KIND_SEED && TABLE_K != 0) {
+                        uint32_t code;
+                        if (t.len - t.x >= TABLE_K && pass3_code<TABLE_K>(q + t.x, code)) {
+                            t.phase = PH_SEED_TABLE;
+                            t.j = code;  // Native next position is restored after the lookup.
+                            _mm_prefetch((const char *)(pass3_table + code), _MM_HINT_T0);
+                            return false;
+                        }
+                    }
+#endif
                     t.smem.n = t.x;
                     t.smem.k = count[a];
                     t.smem.l = count[3 - a];
@@ -692,6 +842,29 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         return seedPrepare(t);
     };
     auto stepSeed = [&](SmemSlot &t) SMEM_INLINE -> bool {
+#ifdef BWAOPT_PASS3_TABLE
+        if constexpr (KIND == KIND_SEED && TABLE_K != 0) {
+            if (t.phase == PH_SEED_TABLE) {
+                const Pass3Entry &entry = pass3_table[t.j];
+                t.phase = PH_FWD;
+                t.smem.k = entry.start_low_width & pass3_mask;
+                t.smem.l = entry.opposite_high_width & pass3_mask;
+                t.smem.s = (entry.start_low_width >> 40) |
+                    ((entry.opposite_high_width >> 40) << 24);
+                t.nextX = t.x + TABLE_K;
+                t.smem.n = t.nextX - 1;
+                t.j = t.nextX;
+                // With a minimum of K, the Kth base is the first legal
+                // termination. A zero-width interval still advances nextX.
+                if (minSeedLen == TABLE_K && t.smem.s < t.minIntv) {
+                    if (t.smem.s > 0)
+                        t.out->push_back(t.smem);
+                    t.j = t.len;
+                }
+                return seedPrepare(t);
+            }
+        }
+#endif
         return seedStep(t);
     };
 
@@ -916,6 +1089,24 @@ int64_t FMI_search::bwtSeedStrategyBatched(const uint8_t *enc_qdb,
     for (int32_t i = 0; i < numReads; i++)
         if (seq_[i].l_seq > max_readlength) max_readlength = seq_[i].l_seq;
     int64_t n = 0;
+#ifdef BWAOPT_PASS3_TABLE
+    if (pass3_table && minSeedLen >= pass3_k) {
+        const auto run = [&](auto table_k) {
+            constexpr int width = decltype(table_k)::value;
+            if (SMEM_HAVE_SIMD && smem_simd())
+                smemBatchedDriver<KIND_SEED, 1, width>(enc_qdb, NULL, max_intv_array, NULL,
+                    numReads, seq_, query_cum_len_ar, max_readlength, minSeedLen, matchArray, &n);
+            else
+                smemBatchedDriver<KIND_SEED, 0, width>(enc_qdb, NULL, max_intv_array, NULL,
+                    numReads, seq_, query_cum_len_ar, max_readlength, minSeedLen, matchArray, &n);
+        };
+        if (pass3_k == 10)
+            run(std::integral_constant<int, 10>{});
+        else
+            run(std::integral_constant<int, 11>{});
+        return n;
+    }
+#endif
     SMEM_DISPATCH(KIND_SEED, enc_qdb, NULL, max_intv_array, NULL, numReads, seq_,
                                  query_cum_len_ar, max_readlength, minSeedLen,
                                  matchArray, &n);

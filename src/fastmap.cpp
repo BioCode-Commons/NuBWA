@@ -899,6 +899,11 @@ int main_mem(int argc, char *argv[])
     fprintf(stderr, "* Ref file: %s\n", argv[optind]);
     aux.fmi = new FMI_search(argv[optind]);
     aux.fmi->load_index(opt->n_threads);
+#ifdef BWAOPT_PASS3_TABLE
+    const char *smem_impl = getenv("BWAOPT_SMEM_IMPL");
+    if (opt->max_mem_intv > 0 && (!smem_impl || strcmp(smem_impl, "stock") != 0))
+        aux.fmi->build_pass3_table(opt->n_threads, opt->min_seed_len);
+#endif
     tprof[FMI][0] += __rdtsc() - tim;
 
     // reading ref string from the file

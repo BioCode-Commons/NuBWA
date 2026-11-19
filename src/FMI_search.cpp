@@ -68,6 +68,9 @@ FMI_search::FMI_search(const char *fname)
 
 FMI_search::~FMI_search()
 {
+#ifdef BWAOPT_PASS3_TABLE
+    free(pass3_table);
+#endif
     if(sa_ms_byte)
         _mm_free(sa_ms_byte);
     if(sa_ls_word)
