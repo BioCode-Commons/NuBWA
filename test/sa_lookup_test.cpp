@@ -4,6 +4,7 @@
 // Run: sa_lookup_test <small reference index prefix> <different index prefix>
 #include <algorithm>
 #include <cassert>
+#include <cerrno>
 #include <cstdio>
 #include <random>
 #include <thread>
@@ -11,12 +12,28 @@
 #include "FMI_search.h"
 #include "sa_row_cache.h"
 
+#ifdef SA_TEST_ALLOC_FAILURE
+static bool fail_request_allocation;
+static int failed_request_allocations;
+
+extern "C" int __real_posix_memalign(void **, size_t, size_t);
+extern "C" int __wrap_posix_memalign(void **pointer, size_t alignment, size_t bytes)
+{
+    if (fail_request_allocation) {
+        ++failed_request_allocations;
+        return ENOMEM;
+    }
+    return __real_posix_memalign(pointer, alignment, bytes);
+}
+#endif
+
 // The unchanged call_one_step is the oracle used by the original prefetch
 // loop. In particular it returns zero on the sentinel, even after LF steps.
 static std::vector<int64_t> original(FMI_search &fmi,
                                       const std::vector<SMEM> &seeds, int max_occ)
 {
     std::vector<int64_t> result;
+    if (max_occ <= 0) return result;
     for (const auto &seed : seeds) {
         const int64_t step = seed.s > max_occ ? seed.s / max_occ : 1;
         int n = 0;
@@ -45,6 +62,7 @@ static void check(FMI_search &fmi, std::vector<SMEM> seeds, int max_occ)
     const auto &cache = sa_lookup::row_cache();
     assert(cache.duplicates.size() <= cache.duplicate_limit);
     assert(cache.duplicates.capacity() <= cache.duplicate_limit);
+    assert(cache.requests.capacity <= sa_lookup::retained_slots * 2 * sizeof(int64_t));
 }
 
 static SMEM interval(int64_t row, int64_t size = 1)
@@ -81,6 +99,26 @@ int main(int argc, char **argv)
     fmi.load_index();
     check(fmi, {}, 1);
     check(fmi, {interval(0, 0)}, 1);
+    check(fmi, {interval(0, 32)}, 0);
+    check(fmi, {interval(0, 32)}, INT32_MAX);
+#ifdef SA_TEST_ALLOC_FAILURE
+    auto &requests = sa_lookup::row_cache().requests;
+    // Fail the initial retained growth and the transient oversized allocation.
+    for (const size_t n : {size_t(37), sa_lookup::retained_slots + 1}) {
+        const auto old_capacity = requests.capacity;
+        std::vector<SMEM> seeds(n, interval(fmi.sentinel_index));
+        for (size_t i = 1; i < n; ++i) seeds[i] = interval(i % fmi.reference_seq_len);
+        fail_request_allocation = true;
+        failed_request_allocations = 0;
+        check(fmi, seeds, 1);
+        fail_request_allocation = false;
+        assert(failed_request_allocations == 1 && requests.capacity == old_capacity);
+        check(fmi, {interval(0), interval(0)}, 1);
+    }
+#endif
+    // The uncapped sum exceeds INT32_MAX even on the small index.
+    const auto wide_intervals = 1 + INT32_MAX / fmi.reference_seq_len;
+    check(fmi, std::vector<SMEM>(wide_intervals, interval(0, fmi.reference_seq_len)), 1);
     // Every row includes sampled rows, both checkpoint edges, the sentinel,
     // and walks which reach the sentinel after one or more steps.
     for (int64_t row = 0; row < fmi.reference_seq_len; row += 1024)
@@ -141,5 +179,5 @@ int main(int argc, char **argv)
     for (int i = 0; i < 4; ++i)
         threads.emplace_back([&fmi, i] { randomized(fmi, 12345 + i); });
     for (auto &thread : threads) thread.join();
-    std::puts("PASS: every index row, bounded duplicates, shrink, epoch wrap, two indexes, distinct 19/20/21 slots, collisions, counts, 4000 randomized calls");
+    std::puts("PASS: every index row, bounded scratch, wide intervals, epoch wrap, two indexes, distinct 19/20/21 slots, collisions, counts, 4000 randomized calls");
 }

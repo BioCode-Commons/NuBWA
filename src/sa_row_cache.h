@@ -5,8 +5,17 @@
 #include <cstring>
 #include <utility>
 #include <vector>
+#include "mech_scratch.h"
 
 namespace sa_lookup {
+
+constexpr size_t retained_slots = 8192;
+
+inline int32_t emitted_count(int64_t interval_size, int32_t max_occ)
+{
+    if (interval_size <= 0 || max_occ <= 0) return 0;
+    return std::min<int64_t>(interval_size, max_occ);
+}
 
 // Scratch belongs to the calling thread, not to an index. Each call starts a
 // new epoch, including when the caller switches indexes.
@@ -19,6 +28,7 @@ struct RowCache {
     uint32_t row_epoch[size] = {};
     uint32_t epoch = 0;
     std::vector<std::pair<int32_t, int32_t>> duplicates;
+    mech_buffer requests;
 
     void begin_call()
     {

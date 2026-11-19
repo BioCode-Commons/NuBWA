@@ -29,7 +29,8 @@ flags=(-std=c++17 -O2 -g -mavx512bw -DENABLE_PREFETCH -DV17=1 -DMATE_SORT=0 -DSA
        -I"$root/src" -I"$root/ext/safestringlib/include")
 "$CXX" "${flags[@]}" -ffunction-sections -fdata-sections "$root/test/chain_flt_test.cpp" \
     -Wl,--gc-sections -lpthread -o "$out/chain_flt_test"
-"$CXX" "${flags[@]}" "$root/test/sa_lookup_test.cpp" -L"$root" -lbwa \
+"$CXX" "${flags[@]}" -DSA_TEST_ALLOC_FAILURE -Wl,--wrap=posix_memalign \
+    "$root/test/sa_lookup_test.cpp" -L"$root" -lbwa \
     -L"$root/ext/safestringlib" -lsafestring -lz -lpthread -lm -o "$out/sa_lookup_test"
 "$out/chain_flt_test"
 "$out/sa_lookup_test" "$index" "$other_index"

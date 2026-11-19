@@ -37,6 +37,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "kstring.h"
 #include <pthread.h>
 #include "mech_scratch.h"
+#include "sa_row_cache.h"
 #include "bsw_buffer.h"
 #include <atomic>
 #include <optional>
@@ -1395,8 +1396,6 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
 
     int num[nseq];
     memset(num, 0, nseq*sizeof(int));
-    int64_t *sa_coord = (int64_t *) scratch.sa.reserve_elements(
-        mech_mul(size_t(opt->max_occ), size_t(6000)), sizeof(int64_t));
     int64_t seedBufCount = 0;
     int rid_hint = 0;
 
@@ -1430,24 +1429,25 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
 
         b = e = l_rep = 0;
         pos = smem_ptr - 1;
+        size_t sa_slots = 0;
         //for (i = 0, b = e = l_rep = 0; i < aux_->mem.n; ++i) // compute frac_rep
         do
         {
             pos ++;
             SMEM *p = &matchArray[pos];
             int sb = p->m, se = p->n + 1;
+            sa_slots = mech_add(sa_slots, sa_lookup::emitted_count(p->s, opt->max_occ));
             if (p->s <= opt->max_occ) continue;
             if (sb > e) l_rep += e - b, b = sb, e = se;
             else e = e > se? e : se;
         } while (pos < num_smem - 1 && matchArray[pos].rid == matchArray[pos + 1].rid);
         l_rep += e - b;
 
-        // bwt_sa
-        // assert(pos - smem_ptr + 1 < 6000);
-        // Coordinates from the previous read are dead. Reserve the entire
-        // requirement, including jumps larger than twice the initial capacity.
-        sa_coord = (int64_t *) scratch.sa.reserve_elements(
-            mech_mul(size_t(pos - smem_ptr + 1), size_t(opt->max_occ)), sizeof(int64_t));
+        // Coordinates are only used for this read. Large reads may need a
+        // temporary buffer without growing the worker's retained allocation.
+        mech_buffer oversized_sa;
+        mech_buffer &coord_buffer = sa_slots <= sa_lookup::retained_slots ? scratch.sa : oversized_sa;
+        int64_t *sa_coord = static_cast<int64_t *>(coord_buffer.reserve_elements(sa_slots, sizeof(int64_t)));
         int64_t id = 0, cnt_ = 0, mypos = 0;
         #if SA_COMPRESSION
         uint64_t tim = __rdtsc();
@@ -1459,10 +1459,9 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
         for (i = smem_ptr; i <= pos; i++)
         {
             SMEM *p = &matchArray[i];
-            int64_t step;
-            int32_t count, slen = p->n + 1 - p->m; // seed length
-            int64_t k;
-            step = p->s > opt->max_occ? p->s / opt->max_occ : 1;
+            const int32_t count = sa_lookup::emitted_count(p->s, opt->max_occ);
+            const int32_t slen = p->n + 1 - p->m;
+            if (count == 0) continue;
 
             int cnt = 0;
             #if !SA_COMPRESSION
@@ -1472,7 +1471,7 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
             #endif
 
             cnt = 0;
-            for (k = count = 0; k < p->s && count < opt->max_occ; k += step, ++count)
+            for (int32_t occurrence = 0; occurrence < count; ++occurrence)
             {
                 mem_chain_t tmp, *lower, *upper;
                 mem_seed_t s;

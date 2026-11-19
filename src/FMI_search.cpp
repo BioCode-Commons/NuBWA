@@ -28,6 +28,8 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
 *****************************************************************************************/
 
 #include <stdio.h>
+#include <memory>
+#include <new>
 #include "sais.h"
 #include "FMI_search.h"
 #include "memcpy_bwamem.h"
@@ -1263,68 +1265,87 @@ void FMI_search::get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray,
                                          int64_t *coordCountArray, int64_t count,
                                          const int32_t max_occ, int tid, int64_t &id_)
 {
-    
-    // uint32_t i;
-    int32_t totalCoordCount = 0;
-    int32_t mem_lim = 0, id = 0;
-    
-    for(int i = 0; i < count; i++)
-    {
-        int32_t c = 0;
-        SMEM smem = smemArray[i];
-        mem_lim += smem.s;
+    auto &cache = sa_lookup::row_cache();
+    cache.begin_call();
+
+    size_t requested = 0;
+    for (int64_t i = 0; i < count; ++i)
+        requested = mech_add(requested, sa_lookup::emitted_count(smemArray[i].s, max_occ));
+    if (requested == 0) return;
+    if (requested > PTRDIFF_MAX / sizeof(*coordArray) ||
+        *coordCountArray > INT64_MAX - static_cast<int64_t>(requested)) {
+        fprintf(stderr, "SA coordinate count overflow\n");
+        exit(EXIT_FAILURE);
     }
+    *coordCountArray += static_cast<int64_t>(requested);
+    if (id_ > INT64_MAX - static_cast<int64_t>(requested)) {
+        fprintf(stderr, "SA request count overflow\n");
+        exit(EXIT_FAILURE);
+    }
+    id_ += static_cast<int64_t>(requested);
 
-    int64_t *pos_ar = (int64_t *) _mm_malloc( mem_lim * sizeof(int64_t), 64);
-    int64_t *map_ar = (int64_t *) _mm_malloc( mem_lim * sizeof(int64_t), 64);
-
-    for(int i = 0; i < count; i++)
-    {
-        int32_t c = 0;
-        SMEM smem = smemArray[i];
-        int64_t hi = smem.k + smem.s;
-        int64_t step = (smem.s > max_occ) ? smem.s / max_occ : 1;
-        int64_t j;
-        for(j = smem.k; (j < hi) && (c < max_occ); j+=step, c++)
-        {
-            int64_t pos = j;
-             pos_ar[id]  = pos;
-             map_ar[id++] = totalCoordCount + c;
-            // int64_t sa_entry = get_sa_entry_compressed(pos, tid);
-            // coordArray[totalCoordCount + c] = sa_entry;
+    auto enumerate = [&](auto emit) {
+        size_t slot = 0;
+        for (int64_t i = 0; i < count; ++i) {
+            const SMEM &smem = smemArray[i];
+            const int32_t n = sa_lookup::emitted_count(smem.s, max_occ);
+            const int64_t step = smem.s > max_occ ? smem.s / max_occ : 1;
+            for (int32_t j = 0; j < n; ++j)
+                emit(smem.k + j * step, slot++);
         }
-        //coordCountArray[i] = c;
-        *coordCountArray += c;
-        totalCoordCount += c;
+    };
+
+    std::unique_ptr<void, decltype(&_mm_free)> oversized(nullptr, _mm_free);
+    int64_t *pos_ar = nullptr;
+    if (requested <= INT32_MAX && requested <= SIZE_MAX / (2 * sizeof(int64_t))) {
+        const size_t bytes = requested * (2 * sizeof(int64_t));
+        if (requested <= sa_lookup::retained_slots) {
+            if (cache.requests.try_reserve(bytes))
+                pos_ar = static_cast<int64_t *>(cache.requests.data);
+        } else {
+            oversized.reset(_mm_malloc(bytes, 64));
+            pos_ar = static_cast<int64_t *>(oversized.get());
+        }
     }
-    
-    id_ += id;
+    if (!pos_ar) {
+        enumerate([&](int64_t row, size_t slot) {
+            int64_t value, offset = 0;
+            while (!call_one_step(row, value, offset)) row = value;
+            coordArray[slot] = value;
+        });
+        return;
+    }
+    int64_t *map_ar = pos_ar + requested;
+    enumerate([&](int64_t row, size_t slot) {
+        pos_ar[slot] = row;
+        map_ar[slot] = slot;
+    });
 
     // Reuse coordinates for repeated rows within this call. A hash collision
     // only causes an extra walk; duplicates refer directly to an original slot.
-    auto &cache = sa_lookup::row_cache();
-    cache.begin_call();
     auto &duplicates = cache.duplicates;
-    {
-        int u = 0;
-        for (int q = 0; q < id; q++) {
-            const int64_t row = pos_ar[q];
-            const uint32_t h = (uint32_t)(((uint64_t) row * 0x9E3779B97F4A7C15ULL) >> (64 - sa_lookup::RowCache::bits));
-            if (duplicates.size() < sa_lookup::RowCache::duplicate_limit &&
-                cache.row_epoch[h] == cache.epoch && cache.row[h] == row) {
-                // Reserve exactly the bound once; excess requests walk normally.
+    bool record_duplicates = true;
+    int id = 0;
+    for (size_t q = 0; q < requested; ++q) {
+        const int64_t row = pos_ar[q];
+        const uint32_t h = (uint32_t)(((uint64_t) row * 0x9E3779B97F4A7C15ULL) >> (64 - sa_lookup::RowCache::bits));
+        if (record_duplicates && duplicates.size() < sa_lookup::RowCache::duplicate_limit &&
+            cache.row_epoch[h] == cache.epoch && cache.row[h] == row) {
+            // Reserve exactly the bound once; excess requests walk normally.
+            try {
                 if (duplicates.capacity() < sa_lookup::RowCache::duplicate_limit)
                     duplicates.reserve(sa_lookup::RowCache::duplicate_limit);
                 duplicates.emplace_back(map_ar[q], cache.slot[h]);
-            } else {
-                cache.row_epoch[h] = cache.epoch;
-                cache.row[h] = row;
-                cache.slot[h] = map_ar[q];
-                pos_ar[u] = row;
-                map_ar[u++] = map_ar[q];
+                continue;
+            } catch (const std::bad_alloc &) {
+                record_duplicates = false;
             }
         }
-        id = u;
+        cache.row_epoch[h] = cache.epoch;
+        cache.row[h] = row;
+        cache.slot[h] = map_ar[q];
+        pos_ar[id] = row;
+        map_ar[id++] = map_ar[q];
     }
     
     const int32_t sa_batch_size = SA_PREFETCH_DEPTH;
@@ -1419,6 +1440,4 @@ void FMI_search::get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray,
 
     for (size_t q = 0; q < duplicates.size(); q++)
         coordArray[duplicates[q].first] = coordArray[duplicates[q].second];
-    _mm_free(pos_ar);
-    _mm_free(map_ar);
 }
