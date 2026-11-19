@@ -314,7 +314,8 @@ static int abbench(const char *path, int reps, long maxtasks)
         pk[i].build(v);
     }
     double tt[2][2] = {{0, 0}, {0, 0}};  // [impl][bits16]
-    for (int r = 0; r < reps; r++)
+    for (int r = -1; r < reps; r++) {
+        double pass[2][2] = {};
         for (size_t i = 0; i < bs.size(); i++) {
             int par[8]; params(bs[i].side, par);
             int k = bs[i].bits == 16;
@@ -323,9 +324,17 @@ static int abbench(const char *path, int reps, long maxtasks)
                 run_fn fn = impl ? new_run : stock_run;
                 auto t0 = std::chrono::steady_clock::now();
                 fn(par, bs[i].bits, bs[i].w, pk[i].p.data(), pk[i].n, pk[i].ref.data(), pk[i].qer.data());
-                tt[impl][k] += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                pass[impl][k] += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             }
         }
+        if (r < 0) continue;
+        for (int impl = 0; impl < 2; ++impl)
+            for (int k = 0; k < 2; ++k) tt[impl][k] += pass[impl][k];
+        printf("pass %d control8 %.6f control16 %.6f pilot8 %.6f pilot16 %.6f 16bit_ratio %.6f total_ratio %.6f\n",
+               r + 1, pass[0][0], pass[0][1], pass[1][0], pass[1][1], pass[1][1] / pass[0][1],
+               (pass[1][0] + pass[1][1]) / (pass[0][0] + pass[0][1]));
+        fflush(stdout);
+    }
     printf("stock: 8-bit %.3f s 16-bit %.3f s | new: 8-bit %.3f s 16-bit %.3f s | new/stock 8-bit %.3f 16-bit %.3f total %.3f\n",
            tt[0][0], tt[0][1], tt[1][0], tt[1][1], tt[1][0] / tt[0][0], tt[1][1] / tt[0][1],
            (tt[1][0] + tt[1][1]) / (tt[0][0] + tt[0][1]));
@@ -699,8 +708,11 @@ static int stats(const char *path)
     return 0;
 }
 
+extern "C" void pair8_tail_print_stats() __attribute__((weak));
+
 int main(int argc, char **argv)
 {
+    if (pair8_tail_print_stats) atexit(pair8_tail_print_stats);
 
     if (argc >= 3 && !strcmp(argv[1], "stats")) return stats(argv[2]);
     if (argc >= 2 && !strcmp(argv[1], "regress")) return regress();

@@ -15,6 +15,14 @@
 #define CAT(a, b) CAT2(a, b)
 static thread_local BandedPairWiseSW *last_obj = NULL;
 
+#ifdef BWAOPT_BSW_TAIL_WRAP_TEST
+extern "C" uint8_t *new_run_tail_buffer(int index) {
+    uint8_t *buffers[] = {last_obj->soa1_, last_obj->soa2_, reinterpret_cast<uint8_t *>(last_obj->F16_),
+                          reinterpret_cast<uint8_t *>(last_obj->H16_), reinterpret_cast<uint8_t *>(last_obj->H16__)};
+    return buffers[index];
+}
+#endif
+
 // The persistent DP buffers (F, H_h, H_v) of the last object used, so that the
 // test can compare the complete state stock and new leave behind.
 extern "C" size_t CAT(WRAP_NAME, _bufs)(int bits, const void **f, const void **h, const void **hv)

@@ -61,6 +61,166 @@ struct Pair8Row {
     __mmask64 live, valid, gu;
 };
 
+#ifdef BWAOPT_BSW_TAIL_STATS
+struct Pair8TailStats {
+    uint64_t pairs, eligible_halves, columns, half_rows, checkpoints, quick_rejects, scans, scan_columns, retired;
+};
+static thread_local Pair8TailStats pair8_tail_stats{};
+extern "C" void pair8_tail_print_stats() {
+    const auto &s = pair8_tail_stats;
+    printf("tail stats pairs %lu eligible_halves %lu physical_columns %lu half_rows %lu checkpoints %lu "
+           "quick_rejects %lu scans %lu scan_columns %lu retired %lu\n", s.pairs, s.eligible_halves,
+           s.columns, s.half_rows, s.checkpoints, s.quick_rejects, s.scans, s.scan_columns, s.retired);
+}
+#endif
+
+#ifdef BWAOPT_BSW_TAIL_PILOT
+struct Pair8Certificate {
+    __m512i reference_len, seed;
+    __mmask32 sealed = 0;
+    bool enabled;
+#ifdef BWAOPT_BSW_TAIL_OBSERVER
+    __m512i sealed_fields[6] = {};
+#endif
+};
+
+// Only the default nonwrapping score model is covered by this certificate.
+static bool pair8_tail_default(const int *par) {
+    return par[0] == 6 && par[1] == 1 && par[2] == 6 && par[3] == 1 &&
+           par[4] == 100 && par[5] == 5 && par[6] == 1 && par[7] == 4;
+}
+
+static inline __m512i pair8_gscore(const Pair8Row &row, int half) {
+    return _mm512_mask_mov_epi16(_mm512_set1_epi16(-1), __mmask32(row.valid >> (32 * half)),
+                                pair8_widen(row.gs, half));
+}
+
+static __attribute__((noinline)) __mmask32 pair8_tail_scan(
+        const Pair8Half &s, const Pair8Certificate &certificate, __m512i gscore,
+        int completed, const uint8_t *h, const uint8_t *f, int half, __mmask32 pending) {
+    const __m512i one = _mm512_set1_epi16(1);
+    const __m512i row = _mm512_set1_epi16(completed);
+    // Live output rows end at mlen. Unlike a lane's tail, the shared column
+    // end cannot jump over stale scratch: its scan stops at this row's end.
+    const __m512i remain = _mm512_subs_epu16(s.mlen, row);
+    const __m512i advance = _mm512_slli_epi16(_mm512_subs_epu16(remain, one), 1);
+    const __m512i horizon = _mm512_min_epu16(_mm512_add_epi16(_mm512_set1_epi16(s.nend), advance),
+                                           _mm512_add_epi16(s.mlen, s.band));
+    const __mmask32 reachable = _mm512_mask_cmple_epu16_mask(pending, s.qlen, horizon);
+    if (_mm512_mask_cmple_epi16_mask(reachable, gscore, _mm512_setzero_si512())) {
+#ifdef BWAOPT_BSW_TAIL_STATS
+        ++pair8_tail_stats.quick_rejects;
+#endif
+        return 0;
+    }
+    // A tied score can move gtle, so spend one less than a reachable gscore.
+    const __m512i limit = _mm512_mask_min_epi16(s.score, reachable, s.score, _mm512_sub_epi16(gscore, one));
+    const __m512i future = _mm512_subs_epu16(certificate.reference_len, row);
+    const __m512i v = _mm512_subs_epu16(certificate.seed, _mm512_set1_epi16(completed + 7));
+    const __m512i vbound = _mm512_add_epi16(v, _mm512_min_epu16(s.qlen, _mm512_subs_epu16(future, one)));
+    __mmask32 possible = pending & ~(_mm512_test_epi16_mask(v, v) & _mm512_cmpgt_epi16_mask(vbound, limit));
+    const __m256i byte_one = _mm256_set1_epi8(1);
+    const __m256i zero = _mm256_setzero_si256();
+#ifdef BWAOPT_BSW_TAIL_STATS
+    if (possible) ++pair8_tail_stats.scans;
+#endif
+    h += 32 * half;
+    f += 32 * half;
+    for (int col = 0; col < s.nc && possible; ++col) {
+        const __m512i j = _mm512_set1_epi16(col);
+        const __mmask32 valid = _mm512_mask_cmpgt_epu16_mask(possible, s.qlen, j);
+        if (!valid) break;
+#ifdef BWAOPT_BSW_TAIL_STATS
+        ++pair8_tail_stats.scan_columns;
+#endif
+        const __m256i hh = _mm256_load_si256(reinterpret_cast<const __m256i *>(h + 64 * col));
+        const __m256i ff = _mm256_load_si256(reinterpret_cast<const __m256i *>(f + 64 * col));
+        const __m256i any = _mm256_or_si256(hh, ff);
+        const __mmask32 positive = ~uint32_t(_mm256_movemask_epi8(_mm256_cmpeq_epi8(any, zero)));
+        // A positive F first consumes one row and column without another
+        // match. On valid lanes the F allowance is exactly H's minus one.
+        const __m256i base = _mm256_max_epu8(hh, _mm256_subs_epu8(ff, byte_one));
+        const __m512i allowance = _mm512_min_epu16(_mm512_subs_epu16(s.qlen, j), future);
+        const __m512i upper = _mm512_add_epi16(_mm512_cvtepu8_epi16(base), allowance);
+        possible &= ~_mm512_mask_cmpgt_epi16_mask(valid & positive, upper, limit);
+    }
+    return possible;
+}
+
+#ifdef BWAOPT_BSW_TAIL_OBSERVER
+static void pair8_tail_observe(Pair8Certificate &certificate, const Pair8Half &s, __m512i gscore,
+                               __mmask32 newly_sealed) {
+    const __m512i fields[] = {s.score, s.x, s.y, gscore, s.gtle, s.off};
+    for (int field = 0; field < 6; ++field) {
+        if (_mm512_mask_cmpneq_epi16_mask(certificate.sealed, certificate.sealed_fields[field], fields[field])) {
+            fprintf(stderr, "Paired tail observer saw a sealed output change (field %d)\n", field);
+            abort();
+        }
+        certificate.sealed_fields[field] = _mm512_mask_mov_epi16(certificate.sealed_fields[field],
+                                                                 newly_sealed, fields[field]);
+    }
+}
+
+#endif
+
+#ifdef BWAOPT_BSW_TAIL_TRACE
+extern "C" uint32_t pair8_tail_test_scan(int qlen, int reference_len, int mlen, int band,
+                                        int nend, int score, int gscore, int seed, int completed,
+                                        const uint8_t *h, const uint8_t *f) {
+    Pair8Half s{};
+    s.nc = qlen;
+    s.nend = nend;
+    s.score = _mm512_set1_epi16(score);
+    s.qlen = _mm512_set1_epi16(qlen);
+    s.mlen = _mm512_set1_epi16(mlen);
+    s.band = _mm512_set1_epi16(band);
+    Pair8Certificate certificate{};
+    certificate.seed = _mm512_set1_epi16(seed);
+    certificate.reference_len = _mm512_set1_epi16(reference_len);
+    return pair8_tail_scan(s, certificate, _mm512_set1_epi16(gscore), completed, h, f, 0, 1);
+}
+#endif
+
+static inline bool pair8_tail_checkpoint(Pair8Certificate &certificate, const Pair8Half &s,
+                                          const Pair8Row &row, int completed, const uint8_t *h,
+                                          const uint8_t *f, int half) {
+#ifdef BWAOPT_BSW_TAIL_STATS
+    ++pair8_tail_stats.checkpoints;
+#endif
+    const __mmask32 dead = ~s.live | _mm512_cmple_epi16_mask(s.mlen, _mm512_set1_epi16(completed));
+    const __mmask32 pending = ~(certificate.sealed | dead);
+    const __m512i gscore = pair8_gscore(row, half);
+    __mmask32 newly_sealed = dead & ~certificate.sealed;
+    if (pending) newly_sealed |= pair8_tail_scan(s, certificate, gscore, completed, h, f, half, pending);
+#ifdef BWAOPT_BSW_TAIL_OBSERVER
+    pair8_tail_observe(certificate, s, gscore, newly_sealed);
+#endif
+    certificate.sealed |= newly_sealed;
+    return certificate.sealed == ~0u;
+}
+#endif
+
+#ifdef BWAOPT_BSW_TAIL_TRACE
+extern "C" void pair8_tail_trace_row(int, int, int, const int *, uint32_t, const int16_t *,
+                                    const uint8_t *, const uint8_t *);
+
+static void pair8_tail_emit(const Pair8Half &s, const Pair8Row &row, int half, int completed,
+                           const uint8_t *h, const uint8_t *f) {
+    const int geometry[] = {s.beg, s.end, s.nbeg, s.nend, s.trim_end};
+    alignas(64) int16_t fields[8][32];
+    _mm512_store_si512(fields[0], s.head);
+    _mm512_store_si512(fields[1], s.tail);
+    _mm512_store_si512(fields[2], s.score);
+    _mm512_store_si512(fields[3], s.x);
+    _mm512_store_si512(fields[4], s.y);
+    _mm512_store_si512(fields[5], s.gtle);
+    _mm512_store_si512(fields[6], s.off);
+    const auto valid = __mmask32(row.valid >> (32 * half));
+    _mm512_store_si512(fields[7], _mm512_mask_mov_epi16(_mm512_set1_epi16(-1), valid, pair8_widen(row.gs, half)));
+    pair8_tail_trace_row(half, completed, s.nc, geometry, s.live, fields[0], h, f);
+}
+#endif
+
 template<bool BOTH, bool GS, bool AMB, bool SAME, bool TRIM = false>
 static inline void pair8_cols(Pair8Row &r, uint8_t *h, uint8_t *f, const uint8_t *q,
                              int beg, int end, __mmask64 active, __mmask64 trim = 0) {
@@ -269,11 +429,22 @@ static void pair8_kernel(const int *par, SeqPair *p, const uint8_t *ref, const u
                          uint8_t *h, uint8_t *f, uint8_t *hv) {
     const __m512i zero=_mm512_setzero_si512(), one=_mm512_set1_epi16(1), two=_mm512_set1_epi16(2);
     Pair8Half s[2];
+#ifdef BWAOPT_BSW_TAIL_PILOT
+    Pair8Certificate certificate[2];
+    const bool tail_default = pair8_tail_default(par);
+#endif
+#ifdef BWAOPT_BSW_TAIL_STATS
+    ++pair8_tail_stats.pairs;
+#endif
     int minq=254;
     for (int g=0;g<2;++g) {
         auto &a=s[g]; a.nr=shape.nr[g]; a.nc=shape.nc[g]; a.done=false; a.nbeg=0;
         a.nend=a.nc;
         alignas(64) uint16_t ql[32],ba[32],ml[32],sc[32];
+#ifdef BWAOPT_BSW_TAIL_PILOT
+        alignas(64) uint16_t rl[32];
+        certificate[g].enabled = tail_default;
+#endif
         for (int l=0;l<32;++l) {
             int lane=32*g+l; const auto &t=p[lane];
             ql[l]=t.len2; sc[l]=t.h0;
@@ -282,10 +453,21 @@ static void pair8_kernel(const int *par, SeqPair *p, const uint8_t *ref, const u
             ba[l]=std::min(w,std::min(std::max(1,qi/par[3]+1),std::max(1,qd/par[1]+1)));
             ml[l]=std::min<uint16_t>(uint16_t(ql[l]+ba[l]),t.len1);
             minq=std::min(minq,t.len2-1);
+#ifdef BWAOPT_BSW_TAIL_PILOT
+            rl[l] = t.len1;
+            certificate[g].enabled &= t.len1 > 0 && t.len2 > 0 && t.h0 > 0 && a.nr + ba[l] <= INT16_MAX;
+#endif
         }
         a.qlen=_mm512_load_si512(ql); a.band=_mm512_load_si512(ba); a.mlen=_mm512_load_si512(ml);
         a.head=zero; a.tail=a.qlen; a.score=_mm512_load_si512(sc);
         a.x=a.y=a.off=a.gtle=zero; a.live=~0u;
+#ifdef BWAOPT_BSW_TAIL_PILOT
+        certificate[g].reference_len = _mm512_load_si512(rl);
+        certificate[g].seed = a.score;
+#ifdef BWAOPT_BSW_TAIL_STATS
+        pair8_tail_stats.eligible_halves += certificate[g].enabled;
+#endif
+#endif
     }
     pair8_fill<false>(rs, shape.reference_rows(), ref, p);
     const bool qamb = pair8_fill<true>(qs, shape.query_rows(), qer, p);
@@ -319,6 +501,13 @@ static void pair8_kernel(const int *par, SeqPair *p, const uint8_t *ref, const u
             }
         }
         if (s[0].done && s[1].done) break;
+#ifdef BWAOPT_BSW_TAIL_STATS
+        const int len0 = std::max(0, s[0].end - s[0].beg);
+        const int len1 = std::max(0, s[1].end - s[1].beg);
+        const int overlap = std::max(0, std::min(s[0].end, s[1].end) - std::max(s[0].beg, s[1].beg));
+        pair8_tail_stats.columns += len0 + len1 - overlap;
+        pair8_tail_stats.half_rows += !s[0].done + !s[1].done;
+#endif
         r.head=pair8_pack(s[0].head,s[1].head); r.tail=pair8_pack(s[0].tail,s[1].tail);
         r.s=_mm512_load_si512(rs+64*i);
         bool amb=qamb || _mm512_movepi8_mask(r.s);
@@ -338,7 +527,17 @@ static void pair8_kernel(const int *par, SeqPair *p, const uint8_t *ref, const u
             a.gtle=_mm512_mask_mov_epi16(a.gtle,__mmask32(r.gu>>(32*g)),i1);
             __m512i mx=pair8_widen(r.mx,g), yy=pair8_widen(r.y,g);
             __mmask32 nz=_mm512_test_epi16_mask(mx,mx);
-            if (!nz) { a.done=true; continue; }
+            if (!nz) {
+#ifdef BWAOPT_BSW_TAIL_TRACE
+                pair8_tail_emit(a, r, g, i + 1, h, f);
+#endif
+#ifdef BWAOPT_BSW_TAIL_OBSERVER
+                if (certificate[g].sealed)
+                    pair8_tail_observe(certificate[g], a, pair8_gscore(r, g), 0);
+#endif
+                a.done=true;
+                continue;
+            }
             a.live &= nz;
             __m512i old=a.score;
             a.score=_mm512_mask_max_epi16(a.score,a.live,a.score,mx);
@@ -368,6 +567,26 @@ static void pair8_kernel(const int *par, SeqPair *p, const uint8_t *ref, const u
             }
             __m512i ix=_mm512_mask_mov_epi16(a.tail,a.live&_mm512_cmplt_epi16_mask(ln,_mm512_set1_epi16(a.nend)),ln);
             a.tail=_mm512_min_epi16(_mm512_add_epi16(ix,two),a.qlen);
+#ifdef BWAOPT_BSW_TAIL_TRACE
+            pair8_tail_emit(a, r, g, i + 1, h, f);
+#endif
+#ifdef BWAOPT_BSW_TAIL_PILOT
+            if ((i & 7) == 7 && certificate[g].enabled && certificate[g].sealed != ~0u) {
+                if (pair8_tail_checkpoint(certificate[g], a, r, i + 1, h, f, g)) {
+#ifdef BWAOPT_BSW_TAIL_STATS
+                    ++pair8_tail_stats.retired;
+#endif
+#ifndef BWAOPT_BSW_TAIL_OBSERVER
+                    a.done = true;
+#endif
+                }
+            }
+#ifdef BWAOPT_BSW_TAIL_OBSERVER
+            else if (certificate[g].sealed) {
+                pair8_tail_observe(certificate[g], a, pair8_gscore(r, g), 0);
+            }
+#endif
+#endif
         }
     }
     for (int g=0;g<2;++g) {
