@@ -746,6 +746,68 @@ Row TextSamples::slot_eight(Row row) const
     return base + popcount(sections_[0].load<uint64_t>(row >> tile_shift) & low_prefix(row & tile_mask));
 }
 
+#ifdef BWAOPT_REPEAT_PREFIX
+void TextSamples::start_true_position(const LegacyView &legacy,
+                                     repeat_prefix::TruePositionWalk &walk) const
+{
+    using Stage = repeat_prefix::TruePositionWalk::Stage;
+    walk.stage = stride_ == 8 ? Stage::Walk : Stage::Start;
+    if (stride_ == 8)
+        __builtin_prefetch(sections_[0].address<uint64_t>(walk.row >> tile_shift));
+    else
+        __builtin_prefetch(sections_[0].address<ResidueTile>(walk.row >> tile_shift));
+    __builtin_prefetch(&legacy.occ[walk.row >> CP_SHIFT]);
+}
+
+repeat_prefix::LocateResult TextSamples::step_true_position(const LegacyView &legacy,
+    repeat_prefix::TruePositionWalk &walk, Row &position) const
+{
+    using Stage = repeat_prefix::TruePositionWalk::Stage;
+    using Result = repeat_prefix::LocateResult;
+    if (walk.stage == Stage::Start) {
+        walk.remaining = residue(walk.row);
+        walk.stage = Stage::Walk;
+    }
+    if (walk.stage == Stage::Walk) {
+        if (walk.row == sentinel_) {
+            position = walk.distance;
+            return Result::Found;
+        }
+        const bool sampled = stride_ == 8 ? sampled_eight(walk.row) : walk.remaining == 0;
+        if (sampled) {
+            __builtin_prefetch(sections_[1].address<uint32_t>(walk.row >> tile_shift));
+            if (sections_[2].bytes)
+                __builtin_prefetch(sections_[2].address<Row>(walk.row >> directory_shift));
+            walk.stage = Stage::Rank;
+        } else {
+            if (walk.distance == stride_ - 1) return Result::Invalid;
+            walk.row = legacy.lf(walk.row);
+            if (walk.row >= rows_) return Result::Invalid;
+            ++walk.distance;
+            if (stride_ == 8)
+                __builtin_prefetch(sections_[0].address<uint64_t>(walk.row >> tile_shift));
+            else
+                --walk.remaining;
+            __builtin_prefetch(&legacy.occ[walk.row >> CP_SHIFT]);
+        }
+        return Result::Pending;
+    }
+    if (walk.stage == Stage::Rank) {
+        if (stride_ == 4 && residue(walk.row) != 0) return Result::Invalid;
+        walk.row = stride_ == 8 ? slot_eight(walk.row) : sample_index(walk.row);
+        const auto sample_size = wide_ ? sizeof(Row) : sizeof(uint32_t);
+        if (walk.row >= sections_[3].bytes / sample_size) return Result::Invalid;
+        __builtin_prefetch(sections_[3].data + walk.row * sample_size);
+        walk.stage = Stage::Sample;
+        return Result::Pending;
+    }
+    const Row q = quotient(walk.row);
+    if (q >= rows_) return Result::Invalid;
+    position = q * stride_ + walk.distance;
+    return position < rows_ ? Result::Found : Result::Invalid;
+}
+#endif
+
 void TextSamples::locate_grouped_eight(LegacyView legacy, const int64_t *rows, const int64_t *slots,
                                        size_t count, int64_t *output) const
 {

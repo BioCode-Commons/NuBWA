@@ -63,9 +63,12 @@
 #include <thread>
 #endif
 #include "FMI_search.h"
-#ifdef BWAOPT_EXPERIMENTAL
+#ifdef BWAOPT_REPEAT_PREFIX
 #include "macro.h"
 #include "repeat_prefix.h"
+#ifdef BWAOPT_TEXT_SA_INDEX
+#include "paired_fm_index.h"
+#endif
 #endif
 
 // The SIMD occurrence count needs AVX-512BW (512-bit vpshufb/vpsadbw); other
@@ -151,14 +154,15 @@ template<int K> static inline bool pass3_code(const uint8_t *window, uint32_t &c
 }
 #endif
 
-#ifdef BWAOPT_EXPERIMENTAL
+#ifdef BWAOPT_REPEAT_PREFIX
 struct RepeatNode {
     SMEM interval;
     int first, last;
 };
 
 struct RepeatBuild {
-    uint64_t row, distance, text;
+    repeat_prefix::TruePositionWalk witness;
+    uint64_t text;
     RepeatNode node;
     RepeatNode ancestors[8]; // midpoint tree for at most 255 output intervals
     int depth;
@@ -342,6 +346,97 @@ static inline int64_t checkpoint_rank(const CP_OCC &line, uint64_t mask, int bas
 {
     return line.cp_count[base] + _mm_countbits_64(line.one_hot_bwt_str[base] & mask);
 }
+
+#ifdef BWAOPT_REPEAT_PREFIX
+// Select the witness backend once for this batch. The grouped chaining
+// locator applies a low-coordinate projection, which a witness cannot use.
+class FMI_search::RepeatLocator {
+    const FMI_search &fmi;
+#ifdef BWAOPT_TEXT_SA_INDEX
+    const paired_fm::TextSamples *samples;
+    const paired_fm::LegacyView legacy;
+#endif
+
+    void prefetch_legacy(uint64_t row) const {
+#if SA_COMPRESSION
+        if (row & SA_COMPX_MASK) {
+            PF_LINE(fmi.cp_occ, row);
+            return;
+        }
+        row >>= SA_COMPX;
+#endif
+        _mm_prefetch(reinterpret_cast<const char *>(fmi.sa_ms_byte + row), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char *>(fmi.sa_ls_word + row), _MM_HINT_T0);
+    }
+
+public:
+    explicit RepeatLocator(const FMI_search &owner, [[maybe_unused]] bool enabled)
+        : fmi(owner)
+#ifdef BWAOPT_TEXT_SA_INDEX
+        , samples(enabled ? owner.text_samples_.get() : nullptr)
+        , legacy(samples ? owner.text_sa_view() : paired_fm::LegacyView{})
+#endif
+    {}
+
+    bool start(repeat_prefix::TruePositionWalk &walk, uint64_t row) const {
+        if (row >= uint64_t(fmi.reference_seq_len)) return false;
+        walk = {row, 0, 0, repeat_prefix::TruePositionWalk::Stage::Start};
+#ifdef BWAOPT_TEXT_SA_INDEX
+        if (samples) {
+            samples->start_true_position(legacy, walk);
+            return true;
+        }
+#endif
+        if (!fmi.sa_ms_byte || !fmi.sa_ls_word) return false;
+        prefetch_legacy(row);
+        return true;
+    }
+
+    repeat_prefix::LocateResult step(repeat_prefix::TruePositionWalk &walk, uint64_t &position) const {
+        using Result = repeat_prefix::LocateResult;
+#ifdef BWAOPT_TEXT_SA_INDEX
+        if (samples) return samples->step_true_position(legacy, walk, position);
+#endif
+        if (walk.row == uint64_t(fmi.sentinel_index)) {
+            position = walk.distance;
+            return Result::Found;
+        }
+#if SA_COMPRESSION
+        if (walk.row & SA_COMPX_MASK) {
+            const CP_OCC &tile = fmi.cp_occ[walk.row >> CP_SHIFT];
+            const unsigned offset = walk.row & CP_MASK;
+            const uint64_t bit = uint64_t(1) << (CP_MASK - offset);
+            const unsigned a = 2 * bool((tile.one_hot_bwt_str[2] | tile.one_hot_bwt_str[3]) & bit) +
+                               bool((tile.one_hot_bwt_str[1] | tile.one_hot_bwt_str[3]) & bit);
+            walk.row = fmi.count[a] + checkpoint_rank(tile, fmi.one_hot_mask_array[offset], a);
+            if (walk.row >= uint64_t(fmi.reference_seq_len) ||
+                ++walk.distance >= uint64_t(fmi.reference_seq_len)) return Result::Invalid;
+            prefetch_legacy(walk.row);
+            return Result::Pending;
+        }
+        const uint64_t slot = walk.row >> SA_COMPX;
+#else
+        const uint64_t slot = walk.row;
+#endif
+        position = walk.distance + ((uint64_t(uint8_t(fmi.sa_ms_byte[slot])) << 32) | fmi.sa_ls_word[slot]);
+        return position < uint64_t(fmi.reference_seq_len) ? Result::Found : Result::Invalid;
+    }
+};
+
+#ifdef BWAOPT_REPEAT_VERIFY_LOCATE
+bool FMI_search::repeat_witness_position(uint64_t row, uint64_t &position) const
+{
+    RepeatLocator locator(*this, true);
+    repeat_prefix::TruePositionWalk walk;
+    if (!locator.start(walk, row)) return false;
+    repeat_prefix::LocateResult result;
+    do {
+        result = locator.step(walk, position);
+    } while (result == repeat_prefix::LocateResult::Pending);
+    return result == repeat_prefix::LocateResult::Found;
+}
+#endif
+#endif
 
 template<int BASE>
 static inline SMEM bwd_ext_rank(const CP_OCC *cp_occ, const uint64_t *masks,
@@ -894,8 +989,9 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         return seedStep(t);
     };
 
-#ifdef BWAOPT_EXPERIMENTAL
+#ifdef BWAOPT_REPEAT_PREFIX
     RepeatBuild repeat_builds[REPEAT ? SMEM_BATCH_K_MAX : 1];
+    const RepeatLocator locator(*this, REPEAT);
     auto canTryRepeat = [&](const SmemSlot &t, const SMEM &parent) {
         const int left = parent.m, right = parent.n;
         const uint8_t a = enc_qdb[t.offset + t.x];
@@ -1042,51 +1138,25 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         return false;
     };
 
-    auto prefetchWitness = [&](RepeatBuild &job) {
-#if SA_COMPRESSION
-        if (job.row & SA_COMPX_MASK) {
-            PF_LINE(cp, job.row);
-            return;
-        }
-        const uint64_t sample = job.row >> SA_COMPX;
-#else
-        const uint64_t sample = job.row;
-#endif
-        _mm_prefetch(reinterpret_cast<const char *>(sa_ms_byte + sample), _MM_HINT_T0);
-        _mm_prefetch(reinterpret_cast<const char *>(sa_ls_word + sample), _MM_HINT_T0);
-    };
-
     auto beginWitness = [&](SmemSlot &t, const SMEM &parent) {
-        STAT(ST_REP_LOCATE, 1);
         RepeatBuild &job = repeat_builds[t.sid];
-        job.row = parent.k;
-        job.distance = 0;
+        if (!locator.start(job.witness, parent.k)) return false;
+        STAT(ST_REP_LOCATE, 1);
         t.phase = PH_WITNESS;
-        prefetchWitness(job);
+        return true;
     };
 
     auto stepWitness = [&](SmemSlot &t, const SMEM &parent) -> bool {
+        using Result = repeat_prefix::LocateResult;
         RepeatBuild &job = repeat_builds[t.sid];
-        uint64_t pos = job.distance;
-        if (job.row != uint64_t(sentinel_index)) {
-#if SA_COMPRESSION
-            if (job.row & SA_COMPX_MASK) {
-                const CP_OCC &tile = cp[job.row >> CP_SHIFT];
-                const unsigned offset = job.row & CP_MASK;
-                const uint64_t bit = uint64_t(1) << (CP_MASK - offset);
-                const unsigned a = 2 * bool((tile.one_hot_bwt_str[2] | tile.one_hot_bwt_str[3]) & bit) +
-                                   bool((tile.one_hot_bwt_str[1] | tile.one_hot_bwt_str[3]) & bit);
-                job.row = count[a] + checkpoint_rank(tile, one_hot_mask_array[offset], a);
-                ++job.distance;
-                STAT(ST_REP_LF, 1);
-                prefetchWitness(job);
-                return false;
-            }
-            const uint64_t sample = job.row >> SA_COMPX;
-#else
-            const uint64_t sample = job.row;
-#endif
-            pos += (uint64_t(uint8_t(sa_ms_byte[sample])) << 32) | sa_ls_word[sample];
+        [[maybe_unused]] const auto distance = job.witness.distance;
+        uint64_t pos;
+        const Result result = locator.step(job.witness, pos);
+        STAT(ST_REP_LF, job.witness.distance - distance);
+        if (result == Result::Pending) return false;
+        if (result == Result::Invalid) {
+            ensurePrev(t, t.len - t.x + 1);
+            return startOnePos(t);
         }
 #ifdef BWAOPT_REPEAT_VERIFY_LOCATE
         if (pos != uint64_t(get_sa_entry_compressed(parent.k))) abort();
@@ -1147,13 +1217,11 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             t.offset = query_cum_len_ar[rid];
             t.minIntv = intv_array[it];
             t.x = query_pos_array[it];
-#ifdef BWAOPT_EXPERIMENTAL
+#ifdef BWAOPT_REPEAT_PREFIX
             if constexpr (REPEAT) {
                 const SMEM &parent = parents[parent_indices[it]];
-                if (canTryRepeat(t, parent)) {
-                    beginWitness(t, parent);
+                if (canTryRepeat(t, parent) && beginWitness(t, parent))
                     return false;
-                }
             }
 #endif
             ensurePrev(t, (t.len > t.x ? t.len - t.x : 0) + 1);
@@ -1197,7 +1265,7 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             if (KIND == KIND_SEED) {
                 done = stepSeed(t);
             } else {
-#ifdef BWAOPT_EXPERIMENTAL
+#ifdef BWAOPT_REPEAT_PREFIX
                 if constexpr (REPEAT) {
                     if (t.phase == PH_REPEAT) {
                         done = stepRepeat(t);
@@ -1339,7 +1407,7 @@ void FMI_search::getSMEMsOnePosBatched(const uint8_t *enc_qdb,
                                    minSeedLen, matchArray, __numTotalSmem);
 }
 
-#ifdef BWAOPT_EXPERIMENTAL
+#ifdef BWAOPT_REPEAT_PREFIX
 void FMI_search::getSMEMsOnePosRepeat(const uint8_t *enc_qdb,
                                      int32_t *query_pos_array,
                                      const int32_t *min_intv_array,

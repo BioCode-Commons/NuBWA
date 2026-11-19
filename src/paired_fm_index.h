@@ -118,6 +118,11 @@ public:
     size_t locate_bytes() const;
     unsigned residue(Row row) const;
     Row true_position(LegacyView legacy, Row row) const;
+#ifdef BWAOPT_REPEAT_PREFIX
+    void start_true_position(const LegacyView &legacy, repeat_prefix::TruePositionWalk &walk) const;
+    repeat_prefix::LocateResult step_true_position(const LegacyView &legacy,
+        repeat_prefix::TruePositionWalk &walk, Row &position) const;
+#endif
     Row locate(LegacyView legacy, Row row) const;
     void locate_grouped(LegacyView legacy, const int64_t *rows, const int64_t *slots,
                         size_t count, int64_t *output) const;

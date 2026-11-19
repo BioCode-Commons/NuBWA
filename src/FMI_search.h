@@ -91,7 +91,18 @@ typedef struct smem_struct
     int64_t k, l, s;
 }SMEM;
 
-namespace repeat_prefix { class Annotation; }
+#ifdef BWAOPT_REPEAT_PREFIX
+namespace repeat_prefix {
+class Annotation;
+enum class LocateResult : uint8_t { Pending, Found, Invalid };
+struct TruePositionWalk {
+    enum class Stage : uint8_t { Start, Walk, Rank, Sample };
+    uint64_t row, distance;
+    unsigned remaining;
+    Stage stage;
+};
+}
+#endif
 
 #define SAL_PFD 16
 
@@ -191,6 +202,8 @@ class FMI_search: public indexEle
     static int smem_simd_built();
 #ifdef BWAOPT_EXPERIMENTAL
     static void smem_set_variant(int v);
+#endif
+#ifdef BWAOPT_REPEAT_PREFIX
     bool repeat_reseed_enabled() const { return repeat_annotation != nullptr; }
     void getSMEMsOnePosRepeat(const uint8_t *enc_qdb, int32_t *query_pos_array,
                               const int32_t *min_intv_array, const int32_t *rid_array,
@@ -198,6 +211,9 @@ class FMI_search: public indexEle
                               const int32_t *query_cum_len_ar, int32_t max_readlength,
                               int32_t minSeedLen, SMEM *matchArray, int64_t *numOut,
                               const SMEM *parents, const int64_t *parent_indices);
+#ifdef BWAOPT_REPEAT_VERIFY_LOCATE
+    bool repeat_witness_position(uint64_t row, uint64_t &position) const;
+#endif
 #endif
     // Sort the SMEMs of one block into the order produced by the stock
     // qsort(compare_smem) + per-read ks_introsort(intv_lt1).  Returns false
@@ -242,7 +258,8 @@ private:
         CP_OCC *cp_occ;
 
         uint64_t *one_hot_mask_array;
-#ifdef BWAOPT_EXPERIMENTAL
+#ifdef BWAOPT_REPEAT_PREFIX
+        class RepeatLocator;
         repeat_prefix::Annotation *repeat_annotation = nullptr;
 #endif
 

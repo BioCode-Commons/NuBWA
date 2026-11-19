@@ -52,6 +52,9 @@ ifeq ($(BWAOPT_TEXT_SA_INDEX),1)
 CPPFLAGS+=      -DBWAOPT_TEXT_SA_INDEX
 OBJS+=          src/paired_fm_index.o src/paired_fm_index_sidecar.o
 endif
+ifeq ($(BWAOPT_REPEAT_PREFIX),1)
+CPPFLAGS+=      -DBWAOPT_REPEAT_PREFIX
+endif
 BWA_LIB=    libbwa.a
 SAFE_STR_LIB=    ext/safestringlib/libsafestring.a
 

@@ -1227,11 +1227,11 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
 
     // fprintf(stderr, "num_smem1: %d\n", num_smem1);
     int64_t mem_lim = 0;
-#ifdef BWAOPT_EXPERIMENTAL
+#ifdef BWAOPT_REPEAT_PREFIX
     const uint64_t gather_start = __rdtsc();
     constexpr int64_t max_repeat_parents = 16384;
     static thread_local std::unique_ptr<int64_t[]> repeat_parents;
-    bool repeat = !use_stock && fmi->repeat_reseed_enabled() &&
+    bool repeat = fmi->repeat_reseed_enabled() && !use_stock &&
                   num_smem1 <= max_repeat_parents;
     if (repeat && !repeat_parents) {
         repeat_parents.reset(new (std::nothrow) int64_t[max_repeat_parents]);
@@ -1255,7 +1255,7 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
         assert(query_pos_ar[pos] < len);
 
         min_intv_ar[pos] = p->s + 1;
-#ifdef BWAOPT_EXPERIMENTAL
+#ifdef BWAOPT_REPEAT_PREFIX
         if (repeat) repeat_parents[pos] = i;
 #endif
         pos ++;
@@ -1263,7 +1263,7 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
         mem_lim += end - start;
     }
 
-#ifdef BWAOPT_EXPERIMENTAL
+#ifdef BWAOPT_REPEAT_PREFIX
     tprof[SMEM2][tid] += __rdtsc() - gather_start;
 #endif
     #if 1
@@ -1307,7 +1307,7 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
                                      opt->min_seed_len,
                                      matchArray + num_smem1,
                                      &num_smem2);
-#ifdef BWAOPT_EXPERIMENTAL
+#ifdef BWAOPT_REPEAT_PREFIX
     else if (repeat && pos)
         fmi->getSMEMsOnePosRepeat(enc_qdb, query_pos_ar, min_intv_ar, rid, pos,
                                   seq_, query_cum_len_ar, max_readlength,
