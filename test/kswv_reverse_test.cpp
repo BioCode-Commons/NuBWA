@@ -158,6 +158,51 @@ static void test_dirty_forward(kswv &dirty, int bits)
     expect(Batch::same(batch.run(dirty, 0), want), "forward after shared byte and word scratch reuse");
 }
 
+static Batch lazy_forward_batch(int count, int query_length)
+{
+    constexpr int flags = KSW_XBYTE | KSW_XSTART | KSW_XSUBO | 1;
+    Batch batch(8, count, 0);
+    for (int lane = 0; lane < count; ++lane) {
+        std::vector<uint8_t> target(131 + lane % 4, 1);
+        std::fill_n(target.begin() + 3 + lane % 4, 8 + lane % 4, 0);
+        std::fill_n(target.begin() + 95, 3, 0);
+        batch.set_lane(lane, target, std::vector<uint8_t>(query_length, 0), flags, 0, -1, -1);
+    }
+    return batch;
+}
+
+static void test_forward_reverse_forward(kswv &kernel)
+{
+    kswv fresh(6, 1, 6, 1, 1, -4, 1, 1024, 512);
+    Batch forward = lazy_forward_batch(65, 16);
+    const auto first = forward.run(kernel, 0);
+    expect(Batch::same(first, forward.run(fresh, 0)), "eligible forward before reverse");
+
+    Batch reverse = forward;
+    for (int lane = 0; lane < forward.count; ++lane) {
+        auto &p = reverse.pairs[lane];
+        const auto &f = first[p.regid];
+        expect(f.score == 8 + lane % 4 && f.te == 10 + 2 * (lane % 4) &&
+               f.qe == f.score - 1, "fixture forward endpoints");
+        auto target = reverse.ref.begin() + p.idr;
+        auto query = reverse.query.begin() + p.idq;
+        std::reverse(target, target + f.te + 1);
+        std::reverse(query, query + f.qe + 1);
+        const int reverse_end = f.score - 1;
+        p.h0 = KSW_XSTOP | f.score;
+        p.len2 = f.qe + 1;
+        reverse.incoming[p.regid] = f;
+        reverse.expected[p.regid] = f;
+        reverse.expected[p.regid].tb = f.te - reverse_end;
+        reverse.expected[p.regid].qb = f.qe - reverse_end;
+    }
+    expect(Batch::same(reverse.run(kernel, 1), reverse.expected), "in-place producer prefixes after lazy forward");
+
+    Batch after = lazy_forward_batch(7, 31);
+    expect(Batch::same(after.run(kernel, 0), after.run(fresh, 0)),
+           "eligible forward with different query quantum after reverse");
+}
+
 int main()
 {
     kswv standard(6, 1, 6, 1, 1, -4, 1, 1024, 512);
@@ -175,6 +220,7 @@ int main()
     }
     test_stops(exact, 8, 63, 0, true);
     test_saturation(standard);
+    test_forward_reverse_forward(standard);
     test_dirty_forward(standard, 16);
     test_dirty_forward(standard, 8);
     test_wide();
