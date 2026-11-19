@@ -51,16 +51,25 @@ int find_opt(const tprof_row &a, int len, uint64_t *max, uint64_t *min, double *
     return 1;
 }
 
-int display_stats(int nthreads)
+int display_stats(int nthreads, double elapsed, uint64_t ticks)
 {
+    // On very short runs the timing reads themselves can skew the rate.
+    constexpr double min_sample_seconds = 0.001;
+    const double proc_freq = elapsed >= min_sample_seconds ? ticks / elapsed : 0;
     uint64_t max, min;
     double avg;
     fprintf(stderr, "No. of OMP threads: %d\n", nthreads);
-    fprintf(stderr, "Processor is running @%lf MHz\n", proc_freq*1.0/1e6);
+    if (proc_freq > 0)
+        fprintf(stderr, "Processor is running @%lf MHz\n", proc_freq*1.0/1e6);
     fprintf(stderr, "Runtime profile:\n");
 
     fprintf(stderr, "\n\tTime taken for main_mem function: %0.2lf sec\n\n",
-            tprof[MEM][0]*1.0/proc_freq);
+            elapsed);
+
+    if (proc_freq == 0) {
+        fprintf(stderr, "\tStage timings unavailable: could not measure timestamp counter frequency\n");
+        return 1;
+    }
 
     fprintf(stderr, "\tIO times (sec) :\n");
     find_opt(tprof[READ_IO], 1, &max, &min, &avg);

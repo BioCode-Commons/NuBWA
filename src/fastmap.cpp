@@ -28,6 +28,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
          Heng Li <hli@jimmy.harvard.edu>
 *****************************************************************************************/
 
+#include <chrono>
 #include <iostream>
 #include <stdio.h>
 #include <stdlib.h>
@@ -650,6 +651,10 @@ static void usage(const mem_opt_t *opt)
 
 int main_mem(int argc, char *argv[])
 {
+    // Calibrate the stage counters over the alignment itself.
+    const auto start = std::chrono::steady_clock::now();
+    const uint64_t start_ticks = __rdtsc();
+
     int          i, c, ignore_alt = 0, no_mt_io = 0;
     int          fixed_chunk_size          = -1;
     char        *p, *rg_line               = 0, *hdr_line = 0;
@@ -1023,8 +1028,11 @@ int main_mem(int argc, char *argv[])
     delete(aux.fmi);
 
     /* Display runtime profiling stats */
-    tprof[MEM][0] = __rdtsc() - tprof[MEM][0];
-    display_stats(nt);
+    const auto finish = std::chrono::steady_clock::now();
+    const uint64_t finish_ticks = __rdtsc();
+    const std::chrono::duration<double> elapsed = finish - start;
+    const uint64_t ticks = finish_ticks > start_ticks ? finish_ticks - start_ticks : 0;
+    display_stats(nt, elapsed.count(), ticks);
 
     return 0;
 }

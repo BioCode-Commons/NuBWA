@@ -30,7 +30,6 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #ifndef _PROFILE_HPP
 #define _PROFILE_HPP
 
-int display_stats(int );
-extern uint64_t proc_freq;
+int display_stats(int nthreads, double elapsed, uint64_t ticks);
 extern tprof_row tprof[LIM_R];
 #endif

@@ -29,6 +29,7 @@ Contacts: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@
 *****************************************************************************************/
 
 // ----------------------------------
+#include <chrono>
 #include "main.h"
 
 #ifndef PACKAGE_VERSION
@@ -37,7 +38,7 @@ Contacts: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@
 
 
 // ----------------------------------
-uint64_t proc_freq, prof[LIM_R];
+uint64_t prof[LIM_R];
 tprof_row tprof[LIM_R];
 // ----------------------------------
 
@@ -53,25 +54,19 @@ int usage()
 
 int main(int argc, char* argv[])
 {
-        
-    // ---------------------------------    
-    uint64_t tim = __rdtsc();
-    sleep(1);
-    proc_freq = __rdtsc() - tim;
-
     int ret = -1;
     if (argc < 2) return usage();
 
     if (strcmp(argv[1], "index") == 0)
     {
-         uint64_t tim = __rdtsc();
+         const auto start = std::chrono::steady_clock::now();
          ret = bwa_index(argc-1, argv+1);
-         fprintf(stderr, "Total time taken: %0.4lf\n", (__rdtsc() - tim)*1.0/proc_freq);
+         const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+         fprintf(stderr, "Total time taken: %0.4lf\n", elapsed.count());
          return ret;
     }
     else if (strcmp(argv[1], "mem") == 0)
     {
-        tprof[MEM][0] = __rdtsc();
         kstring_t pg = {0,0,0};
         extern char *bwa_pg;
 
