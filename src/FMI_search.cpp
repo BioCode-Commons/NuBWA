@@ -35,6 +35,14 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
 #include "profiling.h"
 #include "index_memory.h"
 #include "sa_row_cache.h"
+#if defined(BWAOPT_TEXT_SA_REPLAY) || defined(BWAOPT_TEXT_SA_INDEX)
+#include "paired_fm_index.h"
+#endif
+#ifdef BWAOPT_TEXT_SA_INDEX
+#include <chrono>
+#include <stdexcept>
+#include <unistd.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -384,6 +392,95 @@ int FMI_search::build_index() {
     return 0;
 }
 
+#if defined(BWAOPT_TEXT_SA_REPLAY) || defined(BWAOPT_TEXT_SA_INDEX)
+paired_fm::LegacyView FMI_search::text_sa_view() const
+{
+    paired_fm::LegacyView legacy{};
+    legacy.rows = reference_seq_len;
+    legacy.sentinel = sentinel_index;
+    std::copy_n(count, legacy.first.size(), legacy.first.begin());
+    legacy.occ = cp_occ;
+    return legacy;
+}
+#endif
+
+#ifdef BWAOPT_TEXT_SA_INDEX
+void FMI_search::try_load_text_sa(FILE *legacy_file)
+{
+    const char *path = getenv("BWAOPT_TEXT_SA");
+    if (!path || !*path)
+        return;
+    using Clock = std::chrono::steady_clock;
+    const auto started = Clock::now();
+    try {
+        const auto stamps = paired_fm::reference_stamps(file_name);
+        if (paired_fm::reference_file_stamp(fileno(legacy_file)) != stamps[0])
+            throw std::runtime_error("reference BWT changed while loading");
+        const auto stamp_done = Clock::now();
+
+        const auto samples_begin = ftello(legacy_file);
+        if (samples_begin < 0 || fseeko(legacy_file, -static_cast<off_t>(sizeof(int64_t)), SEEK_END) != 0)
+            throw std::runtime_error("cannot seek to legacy sentinel");
+        int64_t sentinel;
+        const bool read_sentinel = fread(&sentinel, sizeof(sentinel), 1, legacy_file) == 1;
+        if (fseeko(legacy_file, samples_begin, SEEK_SET) != 0)
+            throw std::runtime_error("cannot restore legacy sample offset");
+        if (!read_sentinel || sentinel < 0 || sentinel >= reference_seq_len)
+            throw std::runtime_error("invalid legacy sentinel");
+
+        paired_fm::ReferenceFingerprint source;
+        const char *full_check = getenv("BWAOPT_TEXT_SA_FULL_SOURCE_HASH");
+        const auto hash_started = Clock::now();
+        const bool exact = full_check && strcmp(full_check, "1") == 0;
+        if (exact)
+            source = paired_fm::fingerprint_reference(file_name);
+        const auto hash_done = Clock::now();
+        paired_fm::TextSampleLoadTimes times;
+        const auto io = paired_fm::text_sample_io_from_env();
+        auto candidate = std::make_unique<paired_fm::TextSamples>(paired_fm::TextSamples::read_sidecar(
+            path, stamps, reference_seq_len, sentinel, times, exact ? &source : nullptr, io));
+        auto legacy = text_sa_view();
+        legacy.sentinel = sentinel;
+        const int descriptor = fileno(legacy_file);
+        const off_t sample_slots = (reference_seq_len >> SA_COMPX) + 1;
+        const off_t last_slot = (reference_seq_len - 1) >> SA_COMPX;
+        const auto verify_sample = [&](off_t slot) {
+            uint8_t high;
+            uint32_t low;
+            if (pread(descriptor, &high, sizeof(high), samples_begin + slot) != sizeof(high) ||
+                pread(descriptor, &low, sizeof(low), samples_begin + sample_slots + slot * sizeof(low)) != sizeof(low) ||
+                candidate->true_position(legacy, static_cast<paired_fm::Row>(slot) << SA_COMPX) !=
+                    ((paired_fm::Row{high} << 32) | low))
+                throw std::runtime_error("text samples disagree with legacy anchor");
+        };
+        if (candidate->true_position(legacy, sentinel) != 0 || (reference_seq_len > 1 &&
+            candidate->true_position(legacy, candidate->predecessor_of_sentinel()) != 1))
+            throw std::runtime_error("text samples disagree with legacy sentinel");
+        for (off_t i = 0; i <= last_slot; i += std::max<off_t>(1, last_slot / 16))
+            verify_sample(i);
+        verify_sample(last_slot);
+        if (paired_fm::reference_stamps(file_name) != stamps ||
+            paired_fm::reference_file_stamp(fileno(legacy_file)) != stamps[0])
+            throw std::runtime_error("reference changed while validating text samples");
+
+        sentinel_index = sentinel;
+        text_samples_ = std::move(candidate);
+        fprintf(stderr, "[text-sa] rows=%ld bytes=%zu stride=%u io=%s workers=%u "
+                        "stamp_s=%.6f source_hash_s=%.6f map_s=%.6f touch_s=%.6f payload_s=%.6f "
+                        "crc_s=%.6f validate_s=%.6f total_s=%.6f\n",
+                reference_seq_len, text_samples_->locate_bytes(), text_samples_->stride(),
+                paired_fm::text_sample_io_name(io.mode), io.workers,
+                std::chrono::duration<double>(stamp_done - started).count(),
+                std::chrono::duration<double>(hash_done - hash_started).count(),
+                times.mapping_seconds, times.first_touch_seconds, times.payload_seconds,
+                times.checksum_seconds, times.validation_seconds,
+                std::chrono::duration<double>(Clock::now() - started).count());
+    } catch (const std::exception &error) {
+        fprintf(stderr, "[text-sa] using legacy samples (%s)\n", error.what());
+    }
+}
+#endif
+
 void FMI_search::load_index(int nthreads)
 {
     one_hot_mask_array = (uint64_t *)_mm_malloc(64 * sizeof(uint64_t), 64);
@@ -439,26 +536,26 @@ void FMI_search::load_index(int nthreads)
     }
 
     #if SA_COMPRESSION
-
-    int64_t reference_seq_len_ = (reference_seq_len >> SA_COMPX) + 1;
-    sa_ms_byte = (int8_t *)index_malloc(reference_seq_len_ * sizeof(int8_t));
-    sa_ls_word = (uint32_t *)index_malloc(reference_seq_len_ * sizeof(uint32_t));
-    index_read(cpstream, sa_ms_byte, sizeof(int8_t) * reference_seq_len_, nthreads);
-    index_read(cpstream, sa_ls_word, sizeof(uint32_t) * reference_seq_len_, nthreads);
-    
+#ifdef BWAOPT_TEXT_SA_INDEX
+    try_load_text_sa(cpstream);
+    if (!text_samples_) {
+#endif
+        const int64_t legacy_samples = (reference_seq_len >> SA_COMPX) + 1;
+        sa_ms_byte = (int8_t *)index_malloc(legacy_samples * sizeof(int8_t));
+        sa_ls_word = (uint32_t *)index_malloc(legacy_samples * sizeof(uint32_t));
+        index_read(cpstream, sa_ms_byte, sizeof(int8_t) * legacy_samples, nthreads);
+        index_read(cpstream, sa_ls_word, sizeof(uint32_t) * legacy_samples, nthreads);
+        err_fread_noeof(&sentinel_index, sizeof(int64_t), 1, cpstream);
+#ifdef BWAOPT_TEXT_SA_INDEX
+    }
+#endif
+    fprintf(stderr, "* sentinel-index: %ld\n", sentinel_index);
     #else
-    
     sa_ms_byte = (int8_t *)index_malloc(reference_seq_len * sizeof(int8_t));
     sa_ls_word = (uint32_t *)index_malloc(reference_seq_len * sizeof(uint32_t));
     index_read(cpstream, sa_ms_byte, sizeof(int8_t) * reference_seq_len, nthreads);
     index_read(cpstream, sa_ls_word, sizeof(uint32_t) * reference_seq_len, nthreads);
-
-    #endif
-
     sentinel_index = -1;
-    #if SA_COMPRESSION
-    err_fread_noeof(&sentinel_index, sizeof(int64_t), 1, cpstream);
-    fprintf(stderr, "* sentinel-index: %ld\n", sentinel_index);
     #endif
     fclose(cpstream);
 
@@ -1056,6 +1153,10 @@ SMEM FMI_search::backwardExt(SMEM smem, uint8_t a)
 
 int64_t FMI_search::get_sa_entry(int64_t pos)
 {
+#ifdef BWAOPT_TEXT_SA_INDEX
+    if (text_samples_)
+        return text_samples_->true_position(text_sa_view(), static_cast<paired_fm::Row>(pos) << SA_COMPX);
+#endif
     int64_t sa_entry = sa_ms_byte[pos];
     sa_entry = sa_entry << 32;
     sa_entry = sa_entry + sa_ls_word[pos];
@@ -1069,9 +1170,7 @@ void FMI_search::get_sa_entries(int64_t *posArray, int64_t *coordArray, uint32_t
     for(i = 0; i < count; i++)
     {
         int64_t pos = posArray[i];
-        int64_t sa_entry = sa_ms_byte[pos];
-        sa_entry = sa_entry << 32;
-        sa_entry = sa_entry + sa_ls_word[pos];
+        const int64_t sa_entry = get_sa_entry(pos);
         //_mm_prefetch((const char *)(sa_ms_byte + pos + SAL_PFD), _MM_HINT_T0);
         coordArray[i] = sa_entry;
     }
@@ -1091,9 +1190,7 @@ void FMI_search::get_sa_entries(SMEM *smemArray, int64_t *coordArray, int32_t *c
         for(j = smem.k; (j < hi) && (c < max_occ); j+=step, c++)
         {
             int64_t pos = j;
-            int64_t sa_entry = sa_ms_byte[pos];
-            sa_entry = sa_entry << 32;
-            sa_entry = sa_entry + sa_ls_word[pos];
+            const int64_t sa_entry = get_sa_entry(pos);
             //_mm_prefetch((const char *)(sa_ms_byte + pos + SAL_PFD * step), _MM_HINT_T0);
             coordArray[totalCoordCount + c] = sa_entry;
         }
@@ -1105,6 +1202,10 @@ void FMI_search::get_sa_entries(SMEM *smemArray, int64_t *coordArray, int32_t *c
 // sa_compression
 int64_t FMI_search::get_sa_entry_compressed(int64_t pos, int tid)
 {
+#ifdef BWAOPT_TEXT_SA_INDEX
+    if (text_samples_)
+        return text_samples_->true_position(text_sa_view(), pos);
+#endif
     if ((pos & SA_COMPX_MASK) == 0) {
         
         #if  SA_COMPRESSION
@@ -1207,9 +1308,7 @@ void FMI_search::get_sa_entries(SMEM *smemArray, int64_t *coordArray, int32_t *c
 int64_t FMI_search::call_one_step(int64_t pos, int64_t &sa_entry, int64_t &offset)
 {
     if ((pos & SA_COMPX_MASK) == 0) {        
-        sa_entry = sa_ms_byte[pos >> SA_COMPX];        
-        sa_entry = sa_entry << 32;        
-        sa_entry = sa_entry + sa_ls_word[pos >> SA_COMPX];        
+        sa_entry = get_sa_entry(pos >> SA_COMPX);
         // return sa_entry;
         return 1;
     }
@@ -1244,9 +1343,7 @@ int64_t FMI_search::call_one_step(int64_t pos, int64_t &sa_entry, int64_t &offse
         offset ++;
         if ((sp & SA_COMPX_MASK) == 0) {
     
-            sa_entry = sa_ms_byte[sp >> SA_COMPX];        
-            sa_entry = sa_entry << 32;
-            sa_entry = sa_entry + sa_ls_word[sp >> SA_COMPX];
+            sa_entry = get_sa_entry(sp >> SA_COMPX);
             
             sa_entry += offset;
             // return sa_entry;
@@ -1266,6 +1363,14 @@ void FMI_search::get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray,
 {
     auto &cache = sa_lookup::row_cache();
     cache.begin_read();
+#if defined(BWAOPT_TEXT_SA_REPLAY) || defined(BWAOPT_TEXT_SA_INDEX)
+#ifdef BWAOPT_TEXT_SA_REPLAY
+    const auto *text_samples = paired_fm::text_sa_replay;
+#else
+    const auto *text_samples = text_samples_.get();
+#endif
+    const auto legacy = text_samples ? text_sa_view() : paired_fm::LegacyView{};
+#endif
 
     size_t requested = 0;
     for (int64_t i = 0; i < count; ++i)
@@ -1309,6 +1414,12 @@ void FMI_search::get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray,
     }
     if (!pos_ar) {
         enumerate([] {}, [&](int64_t row, size_t slot) {
+#if defined(BWAOPT_TEXT_SA_REPLAY) || defined(BWAOPT_TEXT_SA_INDEX)
+            if (text_samples) {
+                coordArray[slot] = text_samples->locate(legacy, row);
+                return;
+            }
+#endif
             int64_t value, offset = 0;
             while (!call_one_step(row, value, offset)) row = value;
             coordArray[slot] = value;
@@ -1339,6 +1450,11 @@ void FMI_search::get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray,
         map_ar[id++] = output_slot;
     });
     
+#if defined(BWAOPT_TEXT_SA_REPLAY) || defined(BWAOPT_TEXT_SA_INDEX)
+    if (text_samples)
+        text_samples->locate_grouped(legacy, pos_ar, map_ar, id, coordArray);
+    else {
+#endif
     const int32_t sa_batch_size = SA_PREFETCH_DEPTH;
     int64_t working_set[sa_batch_size], map_pos[sa_batch_size];;
     int64_t offset[sa_batch_size] = {-1};
@@ -1428,6 +1544,10 @@ void FMI_search::get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray,
             }
         }
     }
+
+#if defined(BWAOPT_TEXT_SA_REPLAY) || defined(BWAOPT_TEXT_SA_INDEX)
+    }
+#endif
 
     for (size_t q = duplicate_begin; q < requested; ++q)
         coordArray[map_ar[q]] = coordArray[pos_ar[q]];

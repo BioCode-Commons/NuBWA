@@ -48,6 +48,10 @@ OBJS=		src/fastmap.o src/bwtindex.o src/utils.o src/memcpy_bwamem.o src/kthread.
 			src/kstring.o src/ksw.o src/bntseq.o src/bwamem.o src/profiling.o src/bandedSWA.o \
 			src/FMI_search.o src/read_index_ele.o src/bwamem_pair.o src/kswv.o src/bwa.o \
 			src/bwamem_extra.o src/kopen.o src/FMI_smem_batch.o src/pipeio.o
+ifeq ($(BWAOPT_TEXT_SA_INDEX),1)
+CPPFLAGS+=      -DBWAOPT_TEXT_SA_INDEX
+OBJS+=          src/paired_fm_index.o src/paired_fm_index_sidecar.o
+endif
 BWA_LIB=    libbwa.a
 SAFE_STR_LIB=    ext/safestringlib/libsafestring.a
 

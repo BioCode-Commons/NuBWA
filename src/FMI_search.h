@@ -37,6 +37,15 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
 #include <immintrin.h>
 #include <limits.h>
 #include <fstream>
+#ifdef BWAOPT_TEXT_SA_INDEX
+#include <memory>
+#endif
+#if defined(BWAOPT_TEXT_SA_REPLAY) || defined(BWAOPT_TEXT_SA_INDEX)
+namespace paired_fm {
+class TextSamples;
+struct LegacyView;
+}
+#endif
 
 #include "read_index_ele.h"
 #include "bwa.h"
@@ -221,6 +230,14 @@ private:
         CP_OCC *cp_occ;
 
         uint64_t *one_hot_mask_array;
+
+#if defined(BWAOPT_TEXT_SA_REPLAY) || defined(BWAOPT_TEXT_SA_INDEX)
+        paired_fm::LegacyView text_sa_view() const;
+#endif
+#ifdef BWAOPT_TEXT_SA_INDEX
+        std::unique_ptr<paired_fm::TextSamples> text_samples_;
+        void try_load_text_sa(FILE *legacy_file);
+#endif
 
         int64_t pac_seq_len(const char *fn_pac);
         void pac2nt(const char *fn_pac,
