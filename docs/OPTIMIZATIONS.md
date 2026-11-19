@@ -66,14 +66,19 @@ created, the run falls back to the original pipeline.
 
 ### Parallel index loading
 
-The index arrays are loaded by several threads. Loading the GRCh38 index drops
-from about 12 s to under 2 s.
+The index arrays are loaded by several threads to reduce startup latency.
 
-### Suffix-array prefetch
+### Suffix-array lookup
 
-The suffix-array lookup in stock tests `pos & SA_COMPX_MASK == 0`, which is
-always false because of operator precedence, so the intended prefetch never
-runs. The condition is corrected.
+Independent LF walks are interleaved so index and sampled-coordinate prefetches
+can complete before use. One-hot BWT bits select the next symbol directly;
+sampled rows and the sentinel retain the scalar lookup's exact semantics.
+
+A thread-local row cache reuses coordinates for repeated rows within one call.
+It has 4,096 slots and records at most 4,096 duplicate coordinate pairs. Hash
+collisions and requests beyond that bound perform the normal walk. Each call
+starts a new cache epoch, including calls using another index, and coordinate
+order is preserved.
 
 ### Mate rescue and SAM stage
 
@@ -98,13 +103,24 @@ reused for the whole run.
 
 ### Chaining, filtering and contig lookup
 
-- `mem_chain_flt` uses thread-local scratch instead of allocating, and sorts
-  proxy keys with an exact introsort copy so tie order is unchanged.
+- `mem_chain_flt` uses thread-local scratch and an exact introsort copy so
+  chain ties retain stock order. Cached endpoints, weights and ALT flags
+  reduce repeated work. Overlaps are checked against the stopping prefix and
+  relevant unshadowed chains while preserving the stock loop's first-overlap,
+  `kept` and `first` decisions. Parameters or intervals outside the fast path's
+  representable range use the stock pairwise loop.
 - The k-b tree used for chaining is reused per thread rather than created and
   destroyed per read.
-- Contig lookup (`bns_intv2rid`) first checks the contig found by the previous
-  lookup; the check is the exact bracket condition the binary search would
-  satisfy, so the result is the same.
+- Contig lookup (`bns_intv2rid`) first checks the contig from the preceding
+  lookup; the check is the exact bracket condition the binary search satisfies.
+
+### Compute worker availability
+
+Logical worker slots and the work-queue stride stay fixed when compute threads
+cannot start. Available workers steal the remaining work; if no compute worker
+starts, the caller completes the queue. Only successfully created threads are
+joined. Reduced worker availability emits a warning and preserves chunk
+boundaries and ordered output.
 
 ### Per-thread scratch reuse
 
@@ -186,8 +202,7 @@ All options are environment variables and are optional.
 ### `BWAOPT_BSW_REGROUP=1`
 
 This option groups extension tasks differently from stock and defers some
-extensions until it is known that they are needed. It is about 10% faster end
-to end.
+extensions until it is known that they are needed.
 
 It is **not** guaranteed to give byte-identical output. The result of a banded
 extension can depend on which other tasks share its SIMD group, and changing
@@ -224,7 +239,7 @@ and BSW dumps and simulation. They are for testing only:
 | Item | Size |
 |---|---|
 | Resident index (GRCh38), unchanged format | about 17 GB (`cp_occ` 6.2, suffix array 3.9, `.0123` 6.2, packed reference 0.8) |
-| Typical peak RSS, 8 to 32 threads, default `-K` | about 19-22 GB |
+| Typical peak RSS, 8 to 32 threads, default `-K` | about 19-26 GB |
 
 Per-batch memory scales with threads x `-K`. Scratch buffers are retained per
 thread at their high-water size until the run ends. SMEM scratch above 4 MiB is
@@ -232,6 +247,15 @@ trimmed after each call. The pipeline holds up to three live batches plus
 bounded read-ahead (at most about 320 MiB per input file); a single record
 larger than the read-ahead bound is still admitted into an empty queue.
 `BWAOPT_THP=1` does not change the index format or results; resident memory changes only by alignment padding (a few MB).
+
+Alignment sequence byte buffers begin with capacity for 64 seed slots per
+read in each block; pair metadata has its own capacity. Reference and query
+storage grow as needed, with each left/right buffer pair growing together.
+Growth preserves existing bytes, 64-byte alignment and 256 bytes of padding,
+checks signed 32-bit sequence extents and allocation sizes, and reports failure
+before publishing replacement pointers. Initial reservation and peak resident
+memory are distinct; large inputs or batch sizes can require additional address
+space as these buffers grow.
 
 There is no fixed upper bound on RSS; with very long reads or very large `-K`
 it grows accordingly.
@@ -257,23 +281,30 @@ unchanged.
 
 ## Performance
 
-Measured on an AMD EPYC 9634 (Zen 4) host with GRCh38 (no-ALT analysis set) and 3,975,198
-HG002 NovaSeq 2x151 bp read pairs, default `-K`, gzip FASTQ input, SAM written to a file.
-Stock bwa-mem2 and this build were run on the same CPU set with the same `-t`, alternating,
-three runs each; medians shown. Output was byte-identical (excluding `@PG`) in every run.
+Measured on an AMD EPYC 9634 (Zen 4) host with GRCh38 (no-ALT analysis
+set) and 3,975,198 HG002 NovaSeq 2x151 bp read pairs, default `-K`,
+gzip FASTQ input, and SAM written to a file. Wall times are medians
+of three optimized-build runs at each thread count. Peak RSS is the
+maximum observed across those three runs.
 
-| CPUs (`-t`) | stock wall (s) | this build wall (s) | speedup | peak RSS (GB) | RSS limit min(3.7 x cores, 100) GB |
-|---|---:|---:|---:|---:|---:|
-| 8 physical cores (8) | 313.1 | 153.6 | 2.04x | 19.4 | 29.6 |
-| 16 physical cores (16) | 166.5 | 82.4 | 2.02x | 21.7 | 59.2 |
-| 18 physical cores (18) | 149.0 | 73.4 | 2.03x | 22.2 | 66.6 |
-| 18 cores + 14 SMT threads (32) | 114.2 | 60.8 | 1.88x | 26.2 | 100 |
-| 32 physical cores (32), `-K 100000000` | 91.8 | 44.1 | 2.08x | 19.7 | 100 |
+The stock comparison uses two stock runs and three optimized-build
+runs at 16 threads on the same CPU set. Stock was measured only at
+16 threads in this measurement set; other rows report optimized-build
+throughput and memory. All compared SAM outputs were byte-identical
+after excluding only `@PG`. Every run used the same 50 ms child-process
+monitor; external wall time includes monitoring, hashing and startup,
+while aligner stage timers cover only the aligner.
 
-Total CPU time (user) at 8-18 threads drops from about 2,290 s to about 1,150 s for this read set.
-Index loading takes about 1.7 s instead of about 12 s when the index files are in the page cache.
-On a larger 11.5M-pair set (16 threads) wall time was 367 s versus 790 s for stock.
-`BWAOPT_BSW_REGROUP=1` adds about 6% at 16 threads (not byte-identity guaranteed; see Options).
+| CPUs (`-t`) | stock wall (s) | optimized wall (s) | speedup | peak RSS (GB) |
+|---|---:|---:|---:|---:|
+| 8 physical cores (8) | — | 147.28 | — | 19.4 |
+| 16 physical cores (16) | 165.10 | 77.55 | 2.13x | 21.7 |
+| 18 physical cores (18) | — | 69.85 | — | 22.2 |
+| 18 cores + 14 SMT threads (32) | — | 57.83 | — | 26.3 |
+
+The table speedup is the ratio of the raw stock and optimized wall medians
+(2.13x at 16 threads). The median of the two matched stock/optimized
+run ratios is 2.12x; these are distinct summary statistics.
 
 ## Known limits
 
@@ -284,31 +315,7 @@ On a larger 11.5M-pair set (16 threads) wall time was 367 s versus 790 s for sto
 - **Index memory is not reduced.** The index is about 17 GB resident, and the
   format is unchanged.
 - **`BWAOPT_BSW_REGROUP=1` is not exact in principle** (see above).
-- **Relaxed stock options trade accuracy for speed.** Options such as `-y`, `-c`,
-  `-r` and `-m` limit the work done on hard reads and are not part of the exact
-  guarantee. They were measured on the 11.5M-pair chr20-focused set at 16
-  threads, with default `-K`, against the default optimized build, scoring read-level changes
-  and variant calls (SNP and indel F1 against the GIAB HG002 v4.2.1 truth set,
-  confident regions on chr20, at a fixed QUAL cutoff).
-
-  | Option | Wall speedup | Primary reads at a different locus |
-  |---|---|---|
-  | `-y 0` | 1.16-1.24x | 0.81% |
-  | `-c 100` | 1.10-1.18x | 1.12% |
-  | `-r 3` | 1.13-1.14x | 0.72% |
-  | `-r 10` | 1.47x | 1.42% |
-  | `-r 10` with other relaxations combined | 1.60x | 2.32% |
-
-  For comparison, two stock runs at different thread counts differ at a
-  different locus for 0.008% of primary reads. Speedups come with read-level
-  changes roughly two orders of magnitude larger than that.
-
-  Variant-level result for `-y 0`: SNP F1 changed by +0.003 percentage points
-  and indel F1 by -0.005 points relative to the stock default output
-  (SNP F1 99.13%, indel F1 92.09%). Variant accuracy is therefore essentially
-  unchanged, while individual read placements do change. `-y 0` disables the
-  third seeding pass, so it is a reasonable choice when
-  variant-level results matter more than per-read identity. `-c 100` and
-  `-r 3` lowered indel F1 by 0.009 and 0.023 points respectively.
-
-  Use these options only if per-read identity with stock is not required.
+- **Relaxed stock options can change alignments.** Options such as `-y`,
+  `-c`, `-r` and `-m` limit work on difficult reads. They can change read
+  placements and variant calls, and are outside the default-output guarantee.
+  Use them only when per-read identity with stock is not required.
