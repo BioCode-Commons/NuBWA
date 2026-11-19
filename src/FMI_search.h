@@ -91,6 +91,8 @@ typedef struct smem_struct
     int64_t k, l, s;
 }SMEM;
 
+namespace repeat_prefix { class Annotation; }
+
 #define SAL_PFD 16
 
 
@@ -189,6 +191,13 @@ class FMI_search: public indexEle
     static int smem_simd_built();
 #ifdef BWAOPT_EXPERIMENTAL
     static void smem_set_variant(int v);
+    bool repeat_reseed_enabled() const { return repeat_annotation != nullptr; }
+    void getSMEMsOnePosRepeat(const uint8_t *enc_qdb, int32_t *query_pos_array,
+                              const int32_t *min_intv_array, const int32_t *rid_array,
+                              int32_t numItems, const bseq1_t *seq_,
+                              const int32_t *query_cum_len_ar, int32_t max_readlength,
+                              int32_t minSeedLen, SMEM *matchArray, int64_t *numOut,
+                              const SMEM *parents, const int64_t *parent_indices);
 #endif
     // Sort the SMEMs of one block into the order produced by the stock
     // qsort(compare_smem) + per-read ks_introsort(intv_lt1).  Returns false
@@ -233,6 +242,9 @@ private:
         CP_OCC *cp_occ;
 
         uint64_t *one_hot_mask_array;
+#ifdef BWAOPT_EXPERIMENTAL
+        repeat_prefix::Annotation *repeat_annotation = nullptr;
+#endif
 
 #if defined(BWAOPT_TEXT_SA_REPLAY) || defined(BWAOPT_TEXT_SA_INDEX)
         paired_fm::LegacyView text_sa_view() const;
@@ -259,7 +271,7 @@ private:
         Pass3Entry *pass3_table = nullptr;
         int pass3_k = 0;
 #endif
-        template<int KIND, int SIMD, int TABLE_K = 0> void smemBatchedDriver(const uint8_t *enc_qdb,
+        template<int KIND, int SIMD, int TABLE_K = 0, bool REPEAT = false> void smemBatchedDriver(const uint8_t *enc_qdb,
                                                   int32_t *query_pos_array,
                                                   const int32_t *intv_array,
                                                   const int32_t *rid_array,
@@ -269,7 +281,9 @@ private:
                                                   int32_t max_readlength,
                                                   int32_t minSeedLen,
                                                   SMEM *matchArray,
-                                                  int64_t *numOut);
+                                                  int64_t *numOut,
+                                                  const SMEM *parents = nullptr,
+                                                  const int64_t *parent_indices = nullptr);
 };
 
 #endif

@@ -63,6 +63,10 @@
 #include <thread>
 #endif
 #include "FMI_search.h"
+#ifdef BWAOPT_EXPERIMENTAL
+#include "macro.h"
+#include "repeat_prefix.h"
+#endif
 
 // The SIMD occurrence count needs AVX-512BW (512-bit vpshufb/vpsadbw); other
 // builds (sse41/sse42/avx/avx2) always use the scalar batched path.
@@ -126,7 +130,7 @@ void FMI_search::smem_set_variant(int v)
 namespace {
 
 enum { KIND_ALLPOS = 0, KIND_ONEPOS = 1, KIND_SEED = 2 };
-enum { PH_FWD = 0, PH_BWD = 1, PH_SEED_TABLE = 2 };
+enum { PH_FWD = 0, PH_BWD = 1, PH_SEED_TABLE = 2, PH_REPEAT = 3, PH_WITNESS = 4, PH_ANNOTATION = 5 };
 
 #ifdef BWAOPT_PASS3_TABLE
 template<int K> static inline bool pass3_code(const uint8_t *window, uint32_t &code)
@@ -145,6 +149,22 @@ template<int K> static inline bool pass3_code(const uint8_t *window, uint32_t &c
     }
     return true;
 }
+#endif
+
+#ifdef BWAOPT_EXPERIMENTAL
+struct RepeatNode {
+    SMEM interval;
+    int first, last;
+};
+
+struct RepeatBuild {
+    uint64_t row, distance, text;
+    RepeatNode node;
+    RepeatNode ancestors[8]; // midpoint tree for at most 255 output intervals
+    int depth;
+    int next, end;
+    bool forward;
+};
 #endif
 
 // Pass 1: one non-empty SMEM search ("round") of a read: its ordinal among
@@ -227,12 +247,17 @@ thread_local SmemScratch tls_smem;
 
 /* Work counters for analysis builds (-DSMEM_STATS); compiled out otherwise. */
 enum { ST_ITEMS, ST_FWDC, ST_BWDSTEP, ST_BWDOPS, ST_BWDLINES, ST_SEEDF,
-       ST_FWD_SINGLETON, ST_FWD_SINGLE_MATCH, ST_FWD_SINGLE_SENTINEL, ST_N };
+       ST_FWD_SINGLETON, ST_FWD_SINGLE_MATCH, ST_FWD_SINGLE_SENTINEL,
+       ST_REP_LOCATE, ST_REP_MARKS, ST_REP_FULL, ST_REP_PARTIAL, ST_REP_EMPTY,
+       ST_REP_OUTPUT, ST_REP_REBUILD, ST_REP_RIGHT_REJECT, ST_REP_LEFT_REJECT, ST_REP_LF, ST_N };
 #ifdef SMEM_STATS
 static std::atomic<uint64_t> g_smem_st[3][ST_N];
+static std::once_flag smem_stats_once;
 static const char *st_names[ST_N] = {
     "items", "fwd_computed", "bwd_steps", "bwd_ops", "bwd_distinct_lines", "seed_fwd_computed",
-    "fwd_singletons", "fwd_singleton_matches", "fwd_singleton_sentinel"
+    "fwd_singletons", "fwd_singleton_matches", "fwd_singleton_sentinel",
+    "rep_locate", "rep_marks", "rep_full", "rep_partial", "rep_empty",
+    "rep_output", "rep_rebuild", "rep_right_reject", "rep_left_reject", "rep_lf"
 };
 static void smem_stats_print()
 {
@@ -495,7 +520,7 @@ void FMI_search::build_pass3_table(int nthreads, int min_seed_len)
 }
 #endif
 
-template<int KIND, int SIMD, int TABLE_K>
+template<int KIND, int SIMD, int TABLE_K, bool REPEAT>
 void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
                                    int32_t *query_pos_array,
                                    const int32_t *intv_array,
@@ -506,7 +531,9 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
                                    int32_t max_readlength,
                                    int32_t minSeedLen,
                                    SMEM *matchArray,
-                                   int64_t *numOut)
+                                   int64_t *numOut,
+                                   const SMEM *parents,
+                                   const int64_t *parent_indices)
 {
     SmemScratch &S = tls_smem;
 #ifdef BWAOPT_EXPERIMENTAL
@@ -519,8 +546,7 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
     const CP_OCC *cp = cp_occ;
 #ifdef SMEM_STATS
     uint64_t st[ST_N] = {0};
-    static std::once_flag st_once;
-    std::call_once(st_once, []() { atexit(smem_stats_print); });
+    std::call_once(smem_stats_once, []() { atexit(smem_stats_print); });
 #endif
     (void)max_readlength;  // prev arrays are sized per item
     if ((int)S.slotOut.size() < K) S.slotOut.resize(K);
@@ -868,6 +894,215 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         return seedStep(t);
     };
 
+#ifdef BWAOPT_EXPERIMENTAL
+    RepeatBuild repeat_builds[REPEAT ? SMEM_BATCH_K_MAX : 1];
+    auto canTryRepeat = [&](const SmemSlot &t, const SMEM &parent) {
+        const int left = parent.m, right = parent.n;
+        const uint8_t a = enc_qdb[t.offset + t.x];
+        return t.minIntv == 2 && parent.s == 1 && left <= t.x && right >= t.x &&
+               right < t.len && right - left < int(repeat_prefix::cap) &&
+               a < 4 && count[a + 1] - count[a] >= 2;
+    };
+
+    auto repeatGeometry = [&](SmemSlot &t, const SMEM &parent) -> bool {
+        const int left = parent.m, right = parent.n;
+        const uint8_t *q = enc_qdb + t.offset;
+        uint64_t text = repeat_builds[t.sid].text;
+        uint64_t mark = repeat_annotation->seek(text);
+        STAT(ST_REP_MARKS, 1);
+        int value = repeat_annotation->value(text, mark);
+        if (value <= 0) return false;
+        const bool left_boundary = left == 0 || q[left - 1] >= 4;
+        const bool right_boundary = right + 1 == t.len || q[right + 1] >= 4;
+        int longest = t.x - 1 + std::min(value, right - t.x + 1);
+        if (longest == right && !right_boundary) {
+            STAT(ST_REP_RIGHT_REJECT, 1);
+            return false;
+        }
+
+        // Save the same next-start value as the ordinary one-position sweep.
+        t.nextX = longest + 1 + (longest == right && right + 1 < t.len);
+
+        auto save = [&](int start, int end) {
+            if (end - start + 1 >= minSeedLen) {
+                SMEM hit{};
+                hit.rid = t.rid;
+                hit.m = start;
+                hit.n = end;
+                t.out->push_back(hit);
+            }
+        };
+        int start = t.x;
+        int end = longest;
+        while (start > left) {
+            --start;
+            --text;
+            mark = repeat_annotation->previous(mark);
+            STAT(ST_REP_MARKS, 1);
+            value = repeat_annotation->value(text, mark);
+            if (value < 0) {
+                t.out->clear();
+                return false;
+            }
+            end = start - 1 + std::min(value, right - start + 1);
+            if (end < longest) save(start + 1, longest);
+            if (end < t.x) break;
+            longest = end;
+        }
+        if (end >= t.x) {
+            if (!left_boundary) {
+                STAT(ST_REP_LEFT_REJECT, 1);
+                t.out->clear();
+                return false;
+            }
+            save(left, longest);
+        }
+
+        STAT(left == 0 && right == t.len - 1 ? ST_REP_FULL : ST_REP_PARTIAL, 1);
+        STAT(ST_REP_OUTPUT, t.out->size());
+        if (t.out->empty()) STAT(ST_REP_EMPTY, 1);
+        return true;
+    };
+
+    auto repeatExtend = [&](SMEM interval, int base) {
+        STAT(ST_REP_REBUILD, 1);
+        switch (base) {
+            case 0: return bwd_ext_rank<0>(cp, one_hot_mask_array, count, sentinel_index, interval);
+            case 1: return bwd_ext_rank<1>(cp, one_hot_mask_array, count, sentinel_index, interval);
+            case 2: return bwd_ext_rank<2>(cp, one_hot_mask_array, count, sentinel_index, interval);
+            default: return bwd_ext_rank<3>(cp, one_hot_mask_array, count, sentinel_index, interval);
+        }
+    };
+
+    auto prefetchRepeat = [&](RepeatBuild &job) {
+        // A forward edge stores the reverse-complement interval while it runs.
+        PF_LINE(cp, job.node.interval.k);
+        PF_LINE(cp, job.node.interval.k + job.node.interval.s);
+    };
+
+    // An output subtree reuses the exact interval for the intersection of
+    // its two children. Pause each edge at the next prefetched FM lookup.
+    auto scheduleRepeatChild = [&](SmemSlot &t, RepeatBuild &job) -> bool {
+        auto &out = *t.out;
+        auto &node = job.node;
+        if (node.first != node.last) {
+            const int mid = (node.first + node.last) / 2;
+            job.ancestors[job.depth++] = node;
+            job.next = out[node.last].n + 1;
+            job.end = out[mid].n;
+            job.forward = true;
+            node.last = mid;
+            std::swap(node.interval.k, node.interval.l);
+        } else {
+            out[node.first].k = node.interval.k;
+            out[node.first].l = node.interval.l;
+            out[node.first].s = node.interval.s;
+            if (job.depth == 0) return true;
+            node = job.ancestors[--job.depth];
+            const int mid = (node.first + node.last) / 2;
+            job.next = out[node.first].m - 1;
+            job.end = out[mid + 1].m;
+            job.forward = false;
+            node.first = mid + 1;
+        }
+        prefetchRepeat(job);
+        return false;
+    };
+
+    auto beginRepeat = [&](SmemSlot &t) -> bool {
+        if (t.out->empty()) return true;
+        const auto &out = *t.out;
+        const uint8_t a = enc_qdb[t.offset + out[0].m];
+        RepeatBuild &job = repeat_builds[t.sid];
+        job.node = {SMEM{}, 0, int(out.size()) - 1};
+        job.node.interval.k = count[a];
+        job.node.interval.l = count[3 - a];
+        job.node.interval.s = count[a + 1] - count[a];
+        job.depth = 0;
+        job.next = out[0].m + 1;
+        job.end = out.back().n;
+        job.forward = true;
+        t.phase = PH_REPEAT;
+        if (job.next > job.end) return scheduleRepeatChild(t, job);
+        std::swap(job.node.interval.k, job.node.interval.l);
+        prefetchRepeat(job);
+        return false;
+    };
+
+    auto stepRepeat = [&](SmemSlot &t) -> bool {
+        RepeatBuild &job = repeat_builds[t.sid];
+        const int base = enc_qdb[t.offset + job.next];
+        job.node.interval = repeatExtend(job.node.interval, job.forward ? 3 - base : base);
+        if (job.next == job.end) {
+            if (job.forward) std::swap(job.node.interval.k, job.node.interval.l);
+            return scheduleRepeatChild(t, job);
+        }
+        job.next += job.forward ? 1 : -1;
+        prefetchRepeat(job);
+        return false;
+    };
+
+    auto prefetchWitness = [&](RepeatBuild &job) {
+#if SA_COMPRESSION
+        if (job.row & SA_COMPX_MASK) {
+            PF_LINE(cp, job.row);
+            return;
+        }
+        const uint64_t sample = job.row >> SA_COMPX;
+#else
+        const uint64_t sample = job.row;
+#endif
+        _mm_prefetch(reinterpret_cast<const char *>(sa_ms_byte + sample), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char *>(sa_ls_word + sample), _MM_HINT_T0);
+    };
+
+    auto beginWitness = [&](SmemSlot &t, const SMEM &parent) {
+        STAT(ST_REP_LOCATE, 1);
+        RepeatBuild &job = repeat_builds[t.sid];
+        job.row = parent.k;
+        job.distance = 0;
+        t.phase = PH_WITNESS;
+        prefetchWitness(job);
+    };
+
+    auto stepWitness = [&](SmemSlot &t, const SMEM &parent) -> bool {
+        RepeatBuild &job = repeat_builds[t.sid];
+        uint64_t pos = job.distance;
+        if (job.row != uint64_t(sentinel_index)) {
+#if SA_COMPRESSION
+            if (job.row & SA_COMPX_MASK) {
+                const CP_OCC &tile = cp[job.row >> CP_SHIFT];
+                const unsigned offset = job.row & CP_MASK;
+                const uint64_t bit = uint64_t(1) << (CP_MASK - offset);
+                const unsigned a = 2 * bool((tile.one_hot_bwt_str[2] | tile.one_hot_bwt_str[3]) & bit) +
+                                   bool((tile.one_hot_bwt_str[1] | tile.one_hot_bwt_str[3]) & bit);
+                job.row = count[a] + checkpoint_rank(tile, one_hot_mask_array[offset], a);
+                ++job.distance;
+                STAT(ST_REP_LF, 1);
+                prefetchWitness(job);
+                return false;
+            }
+            const uint64_t sample = job.row >> SA_COMPX;
+#else
+            const uint64_t sample = job.row;
+#endif
+            pos += (uint64_t(uint8_t(sa_ms_byte[sample])) << 32) | sa_ls_word[sample];
+        }
+#ifdef BWAOPT_REPEAT_VERIFY_LOCATE
+        if (pos != uint64_t(get_sa_entry_compressed(parent.k))) abort();
+#endif
+        const uint64_t text_length = reference_seq_len - 1;
+        if (pos >= text_length || parent.n - parent.m + 1 > text_length - pos) {
+            ensurePrev(t, t.len - t.x + 1);
+            return startOnePos(t);
+        }
+        job.text = pos + t.x - parent.m;
+        repeat_annotation->prefetch(job.text);
+        t.phase = PH_ANNOTATION;
+        return false;
+    };
+#endif
+
     // ---- item management ----
     int32_t nextItem = 0;
     // Pass 1: end of one SMEM search (round) of the read in slot t; start
@@ -912,6 +1147,15 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             t.offset = query_cum_len_ar[rid];
             t.minIntv = intv_array[it];
             t.x = query_pos_array[it];
+#ifdef BWAOPT_EXPERIMENTAL
+            if constexpr (REPEAT) {
+                const SMEM &parent = parents[parent_indices[it]];
+                if (canTryRepeat(t, parent)) {
+                    beginWitness(t, parent);
+                    return false;
+                }
+            }
+#endif
             ensurePrev(t, (t.len > t.x ? t.len - t.x : 0) + 1);
             return startOnePos(t);
         } else {
@@ -953,7 +1197,25 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             if (KIND == KIND_SEED) {
                 done = stepSeed(t);
             } else {
-                done = stepOnePos(t);
+#ifdef BWAOPT_EXPERIMENTAL
+                if constexpr (REPEAT) {
+                    if (t.phase == PH_REPEAT) {
+                        done = stepRepeat(t);
+                    } else if (t.phase == PH_WITNESS) {
+                        done = stepWitness(t, parents[parent_indices[t.item]]);
+                    } else if (t.phase == PH_ANNOTATION) {
+                        if (repeatGeometry(t, parents[parent_indices[t.item]])) {
+                            done = beginRepeat(t);
+                        } else {
+                            ensurePrev(t, t.len - t.x + 1);
+                            done = startOnePos(t);
+                        }
+                    } else {
+                        done = stepOnePos(t);
+                    }
+                } else
+#endif
+                    done = stepOnePos(t);
                 if (KIND == KIND_ALLPOS && done)
                     done = allPosContinue(t);
             }
@@ -1076,6 +1338,32 @@ void FMI_search::getSMEMsOnePosBatched(const uint8_t *enc_qdb,
                                    numItems, seq_, query_cum_len_ar, max_readlength,
                                    minSeedLen, matchArray, __numTotalSmem);
 }
+
+#ifdef BWAOPT_EXPERIMENTAL
+void FMI_search::getSMEMsOnePosRepeat(const uint8_t *enc_qdb,
+                                     int32_t *query_pos_array,
+                                     const int32_t *min_intv_array,
+                                     const int32_t *rid_array,
+                                     int32_t numItems,
+                                     const bseq1_t *seq_,
+                                     const int32_t *query_cum_len_ar,
+                                     int32_t max_readlength,
+                                     int32_t minSeedLen,
+                                     SMEM *matchArray,
+                                     int64_t *numOut,
+                                     const SMEM *parents,
+                                     const int64_t *parent_indices)
+{
+#define REPEAT_DRIVER(SIMD) smemBatchedDriver<KIND_ONEPOS, SIMD, 0, true>( \
+    enc_qdb, query_pos_array, min_intv_array, rid_array, numItems, seq_, \
+    query_cum_len_ar, max_readlength, minSeedLen, matchArray, numOut, parents, parent_indices)
+    if (SMEM_HAVE_SIMD && smem_simd())
+        REPEAT_DRIVER(1);
+    else
+        REPEAT_DRIVER(0);
+#undef REPEAT_DRIVER
+}
+#endif
 
 int64_t FMI_search::bwtSeedStrategyBatched(const uint8_t *enc_qdb,
                                            const int32_t *max_intv_array,

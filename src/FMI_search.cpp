@@ -43,6 +43,9 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
 #include <stdexcept>
 #include <unistd.h>
 #endif
+#ifdef BWAOPT_EXPERIMENTAL
+#include "repeat_prefix.h"
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -70,6 +73,9 @@ FMI_search::~FMI_search()
 {
 #ifdef BWAOPT_PASS3_TABLE
     free(pass3_table);
+#endif
+#ifdef BWAOPT_EXPERIMENTAL
+    delete repeat_annotation;
 #endif
     if(sa_ms_byte)
         _mm_free(sa_ms_byte);
@@ -560,6 +566,20 @@ void FMI_search::load_index(int nthreads)
     index_read(cpstream, sa_ls_word, sizeof(uint32_t) * reference_seq_len, nthreads);
     sentinel_index = -1;
     #endif
+#ifdef BWAOPT_EXPERIMENTAL
+    if (const char *sidecar = getenv("BWAOPT_REPEAT_PREFIX"); sidecar && *sidecar) {
+        struct stat identity;
+        auto *annotation = new repeat_prefix::Annotation;
+        if (!fstat(fileno(cpstream), &identity) &&
+            annotation->load(sidecar, reference_seq_len, sentinel_index, identity)) {
+            repeat_annotation = annotation;
+            fprintf(stderr, "[REPEAT-PREFIX] enabled %s\n", sidecar);
+        } else {
+            delete annotation;
+            fprintf(stderr, "[REPEAT-PREFIX] using native reseeding, invalid or missing %s\n", sidecar);
+        }
+    }
+#endif
     fclose(cpstream);
 
     int64_t x;

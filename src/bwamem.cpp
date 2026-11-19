@@ -1225,6 +1225,12 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
 
     // fprintf(stderr, "num_smem1: %d\n", num_smem1);
     int64_t mem_lim = 0;
+#ifdef BWAOPT_EXPERIMENTAL
+    static thread_local std::vector<int64_t> repeat_parents;
+    const bool repeat = !use_stock && fmi->repeat_reseed_enabled();
+    if (repeat) repeat_parents.clear();
+    const uint64_t gather_start = __rdtsc();
+#endif
     for (int64_t i=0; i<num_smem1; i++)
     {
         SMEM *p = &matchArray[i];
@@ -1242,11 +1248,17 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
         assert(query_pos_ar[pos] < len);
 
         min_intv_ar[pos] = p->s + 1;
+#ifdef BWAOPT_EXPERIMENTAL
+        if (repeat) repeat_parents.push_back(i);
+#endif
         pos ++;
         // mem_lim += seq_[p->rid].l_seq;
         mem_lim += end - start;
     }
 
+#ifdef BWAOPT_EXPERIMENTAL
+    tprof[SMEM2][tid] += __rdtsc() - gather_start;
+#endif
     #if 1
     // fprintf(stderr, "num_smem2: %d, lim: %d\n", num_smem2, mem_lim + num_smem1 + offset);
     if (mmc->wsize_mem[tid] < mem_lim + num_smem1 || smem_test_force_realloc()) {
@@ -1288,6 +1300,13 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
                                      opt->min_seed_len,
                                      matchArray + num_smem1,
                                      &num_smem2);
+#ifdef BWAOPT_EXPERIMENTAL
+    else if (repeat && pos)
+        fmi->getSMEMsOnePosRepeat(enc_qdb, query_pos_ar, min_intv_ar, rid, pos,
+                                  seq_, query_cum_len_ar, max_readlength,
+                                  opt->min_seed_len, matchArray + num_smem1, &num_smem2,
+                                  matchArray, repeat_parents.data());
+#endif
     else
         fmi->getSMEMsOnePosBatched(enc_qdb, query_pos_ar, min_intv_ar, rid, pos,
                                    seq_, query_cum_len_ar, max_readlength,
