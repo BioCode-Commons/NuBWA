@@ -74,7 +74,7 @@ static void *ktf_worker(void *data)
 		int ed = (i + 1) * BATCH_SIZE < w->t->n? (i + 1) * BATCH_SIZE : w->t->n;
 		w->t->func(w->t->data, st, ed-st, w - w->t->w);
 	}
-	pthread_exit(0);
+	return 0;
 }
 
 void kt_for(void (*func)(void*, int, int, int), void *data, int n)
@@ -95,6 +95,7 @@ void kt_for(void (*func)(void*, int, int, int), void *data, int n)
     pthread_attr_init(&attr);
 	
 	// printf("getcpu: %d\n", sched_getcpu());
+	int started = 0;
 	for (i = 0; i < t.n_threads; ++i) {
 #if AFF && (__linux__)
 		cpu_set_t cpus;
@@ -102,12 +103,17 @@ void kt_for(void (*func)(void*, int, int, int), void *data, int n)
 		// CPU_SET(i, &cpus);
 		CPU_SET(affy[i], &cpus);
 		pthread_attr_setaffinity_np(&attr, sizeof(cpu_set_t), &cpus);	
-		pthread_create(&tid[i], &attr, ktf_worker, &t.w[i]);
+		if (pthread_create(&tid[started], &attr, ktf_worker, &t.w[i]) == 0) ++started;
 #else
-		pthread_create(&tid[i], NULL, ktf_worker, &t.w[i]);
+		if (pthread_create(&tid[started], NULL, ktf_worker, &t.w[i]) == 0) ++started;
 #endif
 	}
-	for (i = 0; i < t.n_threads; ++i) pthread_join(tid[i], 0);
+	// Created workers steal all logical slots, including slots whose thread
+	// could not start. If none started, the caller handles the complete queue.
+	if (started < t.n_threads)
+		fprintf(stderr, "[W::kt_for] Started %d of %d workers; completing work with available threads\n", started, t.n_threads);
+	if (started == 0) ktf_worker(&t.w[0]);
+	for (i = 0; i < started; ++i) pthread_join(tid[i], 0);
 
     pthread_attr_destroy(&attr);
     free(t.w);
