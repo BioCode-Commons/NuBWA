@@ -34,6 +34,13 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "limits.h"
 #include "p5_counters.h"
 
+#if defined(BWAOPT_RESCUE_LAZY_QE) && __AVX512BW__ && !MAINY
+#include <new>
+#define KSWV8_LAZY_QE 1
+#else
+#define KSWV8_LAZY_QE 0
+#endif
+
 
 // ------------------------------------------------------------------------------------
 // MACROs for vector code
@@ -67,6 +74,81 @@ static constexpr int KSWV8_NR = 4;
 
 // -----------------------------------------------------------------------------------
 #if __AVX512BW__
+
+#if KSWV8_LAZY_QE
+namespace {
+
+// Independent eight-bit DP lane states only share the slot that holds their
+// entry row. The current read and destination slots have separate ownership.
+struct RescueCheckpoint8 {
+    static_assert(KSWV8_NR == 4, "checkpoint replay uses four rows");
+    static constexpr int slots = SIMD_WIDTH8 + 2;
+    static constexpr int maxCols = 256;
+    static constexpr size_t arenaBytes = size_t(slots) * (maxCols + 1) * SIMD_WIDTH8 * 2;
+
+    uint8_t *base;
+    size_t planeBytes;
+    int input = 0, output = -1;
+    int freeCount = slots - 1;
+    uint8_t freeSlots[slots];
+    uint8_t refs[slots]{};
+    int8_t winners[SIMD_WIDTH8];
+
+    RescueCheckpoint8(uint8_t *arena, int cols)
+        : base(arena), planeBytes(size_t(cols + 1) * SIMD_WIDTH8)
+    {
+        for (int i = 0; i < freeCount; ++i) freeSlots[i] = slots - 1 - i;
+        memset(winners, -1, sizeof(winners));
+    }
+
+    uint8_t *h(int slot) const { return base + size_t(slot) * planeBytes * 2; }
+    uint8_t *f(int slot) const { return h(slot) + planeBytes; }
+
+    void begin_pass() {
+        assert(freeCount > 0);
+        output = freeSlots[--freeCount];
+    }
+
+    void retain(uint64_t lanes) {
+        refs[input] += __builtin_popcountll(lanes);
+        while (lanes) {
+            const int lane = __builtin_ctzll(lanes);
+            lanes &= lanes - 1;
+            const int old = winners[lane];
+            if (old >= 0 && --refs[old] == 0 && old != input)
+                freeSlots[freeCount++] = old;
+            winners[lane] = input;
+        }
+    }
+
+    void advance() {
+        if (refs[input] == 0) freeSlots[freeCount++] = input;
+        input = output;
+    }
+};
+
+// The optional arena shares the lifetime of the native qslot8 allocation,
+// without changing the kswv object layout seen by any calling translation unit.
+struct alignas(64) RescueScratch8 {
+    uint8_t *planes = nullptr;
+    bool triedAllocation = false;
+
+    static RescueScratch8 *from_slots(uint64_t *slots) {
+        return reinterpret_cast<RescueScratch8 *>(reinterpret_cast<uint8_t *>(slots) -
+                                                   sizeof(RescueScratch8));
+    }
+
+    uint8_t *get_planes() {
+        if (!triedAllocation) {
+            triedAllocation = true;
+            planes = static_cast<uint8_t *>(_mm_malloc(RescueCheckpoint8::arenaBytes, 64));
+        }
+        return planes;
+    }
+};
+
+} // namespace
+#endif
 
 #define MAIN_SAM_CODE8_OPT(s1, s2, h00, h11, e11, f11, f21, max512, sft512) \
     {                                                                   \
@@ -194,9 +276,11 @@ static constexpr int KSWV8_NR = 4;
             }                                                               \
             hout = _mm512_max_epi8(m11, e11);                               \
             hout = _mm512_max_epi8(hout, fin);                              \
-            __mmask64 cmp0 = _mm512_cmpgt_epi8_mask(hout, imax);            \
+            if constexpr (UseQueryMasks) {                                  \
+                const __mmask64 inc = _mm512_cmpgt_epi8_mask(hout, imax);    \
+                _store_mask64((__mmask64 *)(qmask) + j, inc);                \
+            }                                                              \
             imax = _mm512_max_epi8(imax, hout);                             \
-            _store_mask64((__mmask64 *)(qmask) + j, cmp0);                  \
             __m512i gapE512 = _mm512_subs_epi8(hout, oe_ins512);            \
             e11 = _mm512_subs_epi8(e11, e_ins512);                          \
             e11 = _mm512_max_epi8(gapE512, e11);                            \
@@ -205,7 +289,7 @@ static constexpr int KSWV8_NR = 4;
             fout = _mm512_max_epi8(gapD512, fout);                          \
         }
 
-#define KSWV8G_CELL(SAME_GAP, MODE)                                         \
+#define KSWV8G_CELL(SAME_GAP, MODE, FINISH)                                  \
         {                                                                   \
             __m512i hnext = _mm512_load_si512((__m512i *)(H0 + (j + 1) * SIMD_WIDTH8)); \
             __m512i s2  = _mm512_load_si512((__m512i *)(seq2SoA + (j) * SIMD_WIDTH8)); \
@@ -219,19 +303,22 @@ static constexpr int KSWV8_NR = 4;
             else { hc = hb; fc = fb; }                                      \
             if (KSWV8_NR >= 4) KSWV8G_SUB(s1d, h00d, rowNhiD, MODE, SAME_GAP, ed, fc, imaxd, qmd, hd, fd) \
             else { hd = hc; fd = fc; }                                      \
-            _mm512_store_si512((__m512i *)(H0 + (j + 1) * SIMD_WIDTH8), hd); \
-            _mm512_store_si512((__m512i *)(F + (j + 1)* SIMD_WIDTH8), fd);  \
+            FINISH                                                            \
             h00a = hnext; h00b = ha; h00c = hb; h00d = hc;                  \
         }
+
+#define KSWV8G_SAVE                                                        \
+    _mm512_store_si512((__m512i *)(Hout + (j + 1) * SIMD_WIDTH8), hd);       \
+    _mm512_store_si512((__m512i *)(Fout + (j + 1) * SIMD_WIDTH8), fd);
 
 #define KSWV8G_PASS(SAME_GAP, FULL_ROWS)                                    \
     {                                                                       \
         if (FULL_ROWS) {                                                    \
-            for (j=0; j<jfast; j++) KSWV8G_CELL(SAME_GAP, 0)                \
+            for (j=0; j<jfast; j++) KSWV8G_CELL(SAME_GAP, 0, KSWV8G_SAVE)                \
         } else {                                                            \
-            for (j=0; j<jfast; j++) KSWV8G_CELL(SAME_GAP, 1)                \
+            for (j=0; j<jfast; j++) KSWV8G_CELL(SAME_GAP, 1, KSWV8G_SAVE)                \
         }                                                                   \
-        for (; j<ncol; j++) KSWV8G_CELL(SAME_GAP, 2)                        \
+        for (; j<ncol; j++) KSWV8G_CELL(SAME_GAP, 2, KSWV8G_SAVE)                        \
     }
 
 #define MAIN_SAM_CODE16_OPT(s1, s2, h00, h11, e11, f11, f21, max512)    \
@@ -315,7 +402,15 @@ kswv::kswv(const int o_del, const int e_del, const int o_ins,
     soa1 = (uint8_t *)_mm_malloc((size_t)this->maxRefLen * 64 * numThreads, 64);
     soa2 = (uint8_t *)_mm_malloc((size_t)this->maxQerLen * 64 * numThreads, 64);
     colMask8 = (uint64_t *)_mm_malloc((size_t)this->maxQerLen * 2 * sizeof(uint64_t), 64);
-    qslot8 = (uint64_t *)_mm_malloc((size_t)this->maxQerLen * KSWV8_NSLOT * sizeof(uint64_t), 64);
+    const size_t qslotBytes = size_t(this->maxQerLen) * KSWV8_NSLOT * sizeof(uint64_t);
+#if KSWV8_LAZY_QE
+    auto *storage = static_cast<uint8_t *>(_mm_malloc(qslotBytes + sizeof(RescueScratch8), 64));
+    assert(storage);
+    new (storage) RescueScratch8;
+    qslot8 = reinterpret_cast<uint64_t *>(storage + sizeof(RescueScratch8));
+#else
+    qslot8 = (uint64_t *)_mm_malloc(qslotBytes, 64);
+#endif
     assert(soa1 != NULL && soa2 != NULL && colMask8 != NULL && qslot8 != NULL);
 
     F8 = (uint8_t*) F16;
@@ -329,7 +424,14 @@ kswv::kswv(const int o_del, const int e_del, const int o_ins,
 kswv::~kswv() {
     _mm_free(F16); _mm_free(H16_0); _mm_free(H16_max); _mm_free(H16_1);
     _mm_free(rowMax16Base);
-    _mm_free(soa1); _mm_free(soa2); _mm_free(colMask8); _mm_free(qslot8);
+    _mm_free(soa1); _mm_free(soa2); _mm_free(colMask8);
+#if KSWV8_LAZY_QE
+    auto *scratch = RescueScratch8::from_slots(qslot8);
+    _mm_free(scratch->planes);
+    _mm_free(scratch);
+#else
+    _mm_free(qslot8);
+#endif
 }
 
 
@@ -521,6 +623,28 @@ void kswv::kswvBatchWrapper8(SeqPair *pairArray,
             }
 #endif
 
+#if KSWV8_LAZY_QE
+            bool eligible = phase == 0 && fast8 && w_match == 1 && w_mismatch == -4 &&
+                o_del == 6 && o_ins == 6 && e_del == 1 && e_ins == 1 &&
+                maxLen1 > 0 && maxLen1 <= INT16_MAX &&
+                maxLen2 > 0 && maxLen2 <= RescueCheckpoint8::maxCols;
+            if (eligible) {
+                const int real = numPairs - i < SIMD_WIDTH8 ? numPairs - i : SIMD_WIDTH8;
+                for (int lane = 0; lane < real; ++lane) {
+                    const int flags = pairArray[i + lane].h0;
+                    const int threshold = flags & 0xffff;
+                    eligible &= (flags & ~0xffff) == (KSW_XBYTE | KSW_XSTART | KSW_XSUBO) &&
+                        threshold > 0 && threshold < 250;
+                }
+            }
+            uint8_t *planes = eligible ? RescueScratch8::from_slots(qslot8)->get_planes() : nullptr;
+            if (planes)
+                kswv512_u8_with_endpoint<false>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2,
+                                              pairArray + i, aln, i, tid, numPairs, phase, planes);
+            else
+                kswv512_u8_with_endpoint<true>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2,
+                                             pairArray + i, aln, i, tid, numPairs, phase, nullptr);
+#else
             kswv512_u8(mySeq1SoA, mySeq2SoA,
                        maxLen1, maxLen2,
                        pairArray + i,
@@ -528,6 +652,7 @@ void kswv::kswvBatchWrapper8(SeqPair *pairArray,
                        tid,
                        numPairs,
                        phase);
+#endif
         }
     }
 
@@ -570,6 +695,13 @@ void kswv::kswvBatchWrapper8(SeqPair *pairArray,
     return;
 }
 
+#if KSWV8_LAZY_QE
+template<bool UseQueryMasks>
+int kswv::kswv512_u8_with_endpoint(uint8_t seq1SoA[], uint8_t seq2SoA[],
+                                   int16_t nrow, int16_t ncol, SeqPair *p,
+                                   kswr_t *aln, int po_ind, uint16_t tid,
+                                   int32_t numPairs, int phase, uint8_t *rescuePlanes)
+#else
 int kswv::kswv512_u8(uint8_t seq1SoA[],
                      uint8_t seq2SoA[],
                      int16_t nrow,
@@ -580,7 +712,11 @@ int kswv::kswv512_u8(uint8_t seq1SoA[],
                      uint16_t tid,
                      int32_t numPairs,
                      int phase)
+#endif
 {
+#if !KSWV8_LAZY_QE
+    constexpr bool UseQueryMasks = true;
+#endif
     int m_b, n_b;
     uint8_t minsc[SIMD_WIDTH8] __attribute__((aligned(64))) = {0};
     uint8_t endsc[SIMD_WIDTH8] __attribute__((aligned(64))) = {0};
@@ -764,14 +900,34 @@ int kswv::kswv512_u8(uint8_t seq1SoA[],
         if (sref[S] == 0) sfree[nfree++] = S;                               \
     }
 
+#if KSWV8_LAZY_QE
+#define KSWV8_QE_FORWARD(C, S)                                            \
+    if constexpr (UseQueryMasks) KSWV8_QE_SLOT(C, S)                       \
+    else changedWinners |= C;
+#else
+#define KSWV8_QE_FORWARD(C, S) KSWV8_QE_SLOT(C, S)
+#endif
+
     i = 0;
     if (this->fast8)
     {
+        uint8_t *const nativeH = H0, *const nativeF = F;
+        uint8_t *Hout = H0, *Fout = F;
+#if KSWV8_LAZY_QE
+        RescueCheckpoint8 checkpoint(rescuePlanes, ncol);
+        uint64_t changedWinners = 0;
+        if constexpr (!UseQueryMasks) {
+            H0 = checkpoint.h(checkpoint.input);
+            F = checkpoint.f(checkpoint.input);
+        }
+#endif
         int8_t laneSlot[SIMD_WIDTH8];
         int16_t sref[KSWV8_NSLOT];
         int sfree[KSWV8_NSLOT], nfree = KSWV8_NSLOT;
-        for (int l = 0; l < SIMD_WIDTH8; l++) laneSlot[l] = -1;
-        for (int k = 0; k < KSWV8_NSLOT; k++) { sref[k] = 0; sfree[k] = KSWV8_NSLOT - 1 - k; }
+        if constexpr (UseQueryMasks) {
+            for (int l = 0; l < SIMD_WIDTH8; l++) laneSlot[l] = -1;
+            for (int k = 0; k < KSWV8_NSLOT; k++) { sref[k] = 0; sfree[k] = KSWV8_NSLOT - 1 - k; }
+        }
         /* Fast DP (KSWV8G_*): G = H - 128. Rows past nrow in the last pass
          * are computed but never processed (the wrapper fills KSWV8_NR - 1
          * spare rows of seq1SoA with 0xFF, so they read defined bytes). */
@@ -796,14 +952,25 @@ int kswv::kswv512_u8(uint8_t seq1SoA[],
             __m512i ea = neg128, eb = neg128, ec = neg128, ed = neg128;
             __m512i imaxa = neg128, imaxb = neg128, imaxc = neg128, imaxd = neg128;
             // mask slots of rows a..d (at most 64 slots are referenced by lanes)
-            const int slotA = sfree[--nfree], slotB = sfree[--nfree];
-            const int slotC = KSWV8_NR >= 3? sfree[--nfree] : slotB;
-            const int slotD = KSWV8_NR >= 4? sfree[--nfree] : slotC;
-            uint64_t *qma = qslot8 + (size_t)slotA * this->maxQerLen;
-            uint64_t *qmb = qslot8 + (size_t)slotB * this->maxQerLen;
-            uint64_t *qmc = qslot8 + (size_t)slotC * this->maxQerLen;
-            uint64_t *qmd = qslot8 + (size_t)slotD * this->maxQerLen;
+            int slotA = 0, slotB = 0, slotC = 0, slotD = 0;
+            uint64_t *qma = nullptr, *qmb = nullptr, *qmc = nullptr, *qmd = nullptr;
+            if constexpr (UseQueryMasks) {
+                slotA = sfree[--nfree]; slotB = sfree[--nfree];
+                slotC = KSWV8_NR >= 3? sfree[--nfree] : slotB;
+                slotD = KSWV8_NR >= 4? sfree[--nfree] : slotC;
+                qma = qslot8 + (size_t)slotA * this->maxQerLen;
+                qmb = qslot8 + (size_t)slotB * this->maxQerLen;
+                qmc = qslot8 + (size_t)slotC * this->maxQerLen;
+                qmd = qslot8 + (size_t)slotD * this->maxQerLen;
+            }
             __m512i h00a = neg128, h00b = neg128, h00c = neg128, h00d = neg128; // H(., -1) = 0
+#if KSWV8_LAZY_QE
+            if constexpr (!UseQueryMasks) {
+                checkpoint.begin_pass();
+                Hout = checkpoint.h(checkpoint.output);
+                Fout = checkpoint.f(checkpoint.output);
+            }
+#endif
             int j;
             if ((rowNhiA & rowNhiB & rowNhiC & rowNhiD) == ~(__mmask64)0) {
                 if (sameGap) KSWV8G_PASS(1, 1) else KSWV8G_PASS(0, 1)
@@ -812,43 +979,126 @@ int kswv::kswv512_u8(uint8_t seq1SoA[],
             }
             __m512i rm;
             rm = _mm512_xor_si512(imaxa, neg128); allmax = _mm512_max_epu8(allmax, rm);
-            KSWV8_ROW_END(rm, slotA, fast_done, KSWV8_QE_SLOT)
+            KSWV8_ROW_END(rm, slotA, fast_done, KSWV8_QE_FORWARD)
             if (i >= nrow) break;
             rm = _mm512_xor_si512(imaxb, neg128); allmax = _mm512_max_epu8(allmax, rm);
-            KSWV8_ROW_END(rm, slotB, fast_done, KSWV8_QE_SLOT)
+            KSWV8_ROW_END(rm, slotB, fast_done, KSWV8_QE_FORWARD)
             if (KSWV8_NR >= 3) {
                 if (i >= nrow) break;
                 rm = _mm512_xor_si512(imaxc, neg128); allmax = _mm512_max_epu8(allmax, rm);
-                KSWV8_ROW_END(rm, slotC, fast_done, KSWV8_QE_SLOT)
+                KSWV8_ROW_END(rm, slotC, fast_done, KSWV8_QE_FORWARD)
             }
             if (KSWV8_NR >= 4) {
                 if (i >= nrow) break;
                 rm = _mm512_xor_si512(imaxd, neg128); allmax = _mm512_max_epu8(allmax, rm);
-                KSWV8_ROW_END(rm, slotD, fast_done, KSWV8_QE_SLOT)
+                KSWV8_ROW_END(rm, slotD, fast_done, KSWV8_QE_FORWARD)
             }
+#if KSWV8_LAZY_QE
+            if constexpr (!UseQueryMasks) {
+                checkpoint.retain(changedWinners);
+                changedWinners = 0;
+                checkpoint.advance();
+                H0 = Hout;
+                F = Fout;
+            }
+#endif
         }
     fast_done:
         // a processed row reached 255 - sft somewhere: stock's uint8 clamp
         // may have applied, recompute the block exactly below
         if (_mm512_cmpge_epu8_mask(allmax, _mm512_set1_epi8((char)(255 - shift))) == 0)
         {
-            uint8_t qeL[SIMD_WIDTH8] __attribute((aligned(64)));
-            for (int l = 0; l < SIMD_WIDTH8; l++)
-            {
-                qeL[l] = 0;   // stock's qe512 starts at 0
-                if (laneSlot[l] < 0) continue;
-                const uint64_t *mk = qslot8 + (size_t)laneSlot[l] * this->maxQerLen;
-                int c = ncol - 1;
-                while (c >= 0 && !((mk[c] >> l) & 1)) c--;
-                qeL[l] = (uint8_t) c;
+            if constexpr (UseQueryMasks) {
+                uint8_t qeL[SIMD_WIDTH8] __attribute((aligned(64)));
+                for (int l = 0; l < SIMD_WIDTH8; l++)
+                {
+                    qeL[l] = 0;   // stock's qe512 starts at 0
+                    if (laneSlot[l] < 0) continue;
+                    const uint64_t *mk = qslot8 + (size_t)laneSlot[l] * this->maxQerLen;
+                    int c = ncol - 1;
+                    while (c >= 0 && !((mk[c] >> l) & 1)) c--;
+                    qeL[l] = (uint8_t) c;
+                }
+                qe512 = _mm512_load_si512((__m512i *) qeL);
             }
-            qe512 = _mm512_load_si512((__m512i *) qeL);
+#if KSWV8_LAZY_QE
+            else {
+                // Every winning lane refers to the H/F entry for its exact
+                // best target row. Gather the entries and replay once.
+                checkpoint.retain(changedWinners);
+                alignas(64) int16_t bestRows[SIMD_WIDTH8];
+                _mm512_store_si512(bestRows, te512);
+                _mm512_store_si512(bestRows + SIMD_WIDTH16, te512_);
+                alignas(64) uint8_t replayRows[KSWV8_NR][SIMD_WIDTH8];
+                memset(replayRows, 0xff, sizeof(replayRows));
+                uint64_t slotMask[RescueCheckpoint8::slots]{};
+                uint64_t rowEndMask[KSWV8_NR]{};
+                uint8_t used[SIMD_WIDTH8];
+                int usedCount = 0;
+                for (int lane = 0; lane < SIMD_WIDTH8; ++lane) {
+                    const int slot = checkpoint.winners[lane];
+                    if (slot < 0) continue;
+                    const int row = bestRows[lane];
+                    assert(row >= 0 && row < nrow);
+                    const int passStart = row & ~(KSWV8_NR - 1);
+                    const uint64_t bit = uint64_t(1) << lane;
+                    if (!slotMask[slot]) used[usedCount++] = slot;
+                    slotMask[slot] |= bit;
+                    rowEndMask[row % KSWV8_NR] |= bit;
+                    for (int r = 0; r < KSWV8_NR; ++r)
+                        replayRows[r][lane] = seq1SoA[(passStart + r) * SIMD_WIDTH8 + lane];
+                }
+                uint64_t pending = rowEndMask[0] | rowEndMask[1] | rowEndMask[2] | rowEndMask[3];
+                if (pending) {
+                    H0 = nativeH;
+                    F = nativeF;
+                    for (int c = 1; c <= ncol; ++c) {
+                        __m512i h = neg128, f = neg128;
+                        const size_t offset = size_t(c) * SIMD_WIDTH8;
+                        for (int k = 0; k < usedCount; ++k) {
+                            const int slot = used[k];
+                            h = _mm512_mask_loadu_epi8(h, slotMask[slot], checkpoint.h(slot) + offset);
+                            f = _mm512_mask_loadu_epi8(f, slotMask[slot], checkpoint.f(slot) + offset);
+                        }
+                        _mm512_store_si512(H0 + offset, h);
+                        _mm512_store_si512(F + offset, f);
+                    }
+                    const __m512i s1a = _mm512_load_si512(replayRows[0]);
+                    const __m512i s1b = _mm512_load_si512(replayRows[1]);
+                    const __m512i s1c = _mm512_load_si512(replayRows[2]);
+                    const __m512i s1d = _mm512_load_si512(replayRows[3]);
+                    const __mmask64 rowNhiA = ~_mm512_movepi8_mask(s1a);
+                    const __mmask64 rowNhiB = ~_mm512_movepi8_mask(s1b);
+                    const __mmask64 rowNhiC = ~_mm512_movepi8_mask(s1c);
+                    const __mmask64 rowNhiD = ~_mm512_movepi8_mask(s1d);
+                    __m512i ea = neg128, eb = neg128, ec = neg128, ed = neg128;
+                    __m512i imaxa = neg128, imaxb = neg128, imaxc = neg128, imaxd = neg128;
+                    uint64_t *qma = nullptr, *qmb = nullptr, *qmc = nullptr, *qmd = nullptr;
+                    __m512i h00a = neg128, h00b = neg128, h00c = neg128, h00d = neg128;
+                    const __m512i best = _mm512_xor_si512(gmax512, neg128);
+#define KSWV8G_FIND                                                        \
+    const uint64_t found = pending & (                                      \
+        _mm512_mask_cmpeq_epi8_mask(rowEndMask[0], ha, best) |               \
+        _mm512_mask_cmpeq_epi8_mask(rowEndMask[1], hb, best) |               \
+        _mm512_mask_cmpeq_epi8_mask(rowEndMask[2], hc, best) |               \
+        _mm512_mask_cmpeq_epi8_mask(rowEndMask[3], hd, best));                \
+    qe512 = _mm512_mask_set1_epi8(qe512, found, (uint8_t)j);                 \
+    pending &= ~found;
+                    for (int j = 0; j < ncol && pending; ++j)
+                        KSWV8G_CELL(1, 2, KSWV8G_FIND)
+#undef KSWV8G_FIND
+                    assert(!pending);
+                }
+            }
+#endif
             goto dp_done;
         }
 #ifdef BWAOPT_EXPERIMENTAL
         this->exactReruns8++;
 #endif
-        // reset everything the fast DP touched
+        // Exact rerun always uses the native scratch arrays.
+        H0 = nativeH;
+        F = nativeF;
         i = 0; limit = nrow;
         gmax512 = zero512;
         te512 = _mm512_set1_epi16(-1);
@@ -887,6 +1137,7 @@ dp_done:
 #undef KSWV8_ROW_END
 #undef KSWV8_QE_BLEND
 #undef KSWV8_QE_SLOT
+#undef KSWV8_QE_FORWARD
 
     pimax512 = _mm512_mask_blend_epi8(mask512, pimax512, zero512);
     pimax512 = _mm512_mask_blend_epi8(minsc_msk, zero512, pimax512);

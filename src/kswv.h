@@ -310,6 +310,17 @@ private:
 	int64_t setupTicks;
 	int64_t swTicks;
 	int64_t sort2Ticks;
+
+#if __AVX512BW__
+    template<bool UseQueryMasks>
+#if defined(__GNUC__) && !defined(__clang__)
+    __attribute__((noipa))
+#endif
+    int kswv512_u8_with_endpoint(uint8_t seq1SoA[], uint8_t seq2SoA[],
+                                int16_t nrow, int16_t ncol, SeqPair *p,
+                                kswr_t *aln, int po_ind, uint16_t tid,
+                                int32_t numPairs, int phase, uint8_t *rescuePlanes);
+#endif
 };
 
 #endif
