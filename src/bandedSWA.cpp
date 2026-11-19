@@ -3113,7 +3113,7 @@ struct Bsw16Row {
     __mmask32 lehead, incur;
 };
 
-template <int SUB, bool GS, bool SAMEOE>
+template <int SUB, bool GS, bool SAMEOE, bool TRIM = false>
 static inline __attribute__((always_inline))
 void bsw16_cols(Bsw16Row &r, int16_t *H_h, int16_t *F, const uint16_t *seq2SoA, int jb, int je)
 {
@@ -3124,13 +3124,15 @@ void bsw16_cols(Bsw16Row &r, int16_t *H_h, int16_t *F, const uint16_t *seq2SoA, 
     __mmask32 lehead = r.lehead, incur = r.incur;
     for (int j = jb; j < je; j++)
     {
-        __m512i h00 = _mm512_load_si512((__m512i *)(H_h + j * SIMD_WIDTH16));
-        __m512i f11 = _mm512_load_si512((__m512i *)(F + j * SIMD_WIDTH16));
         __m512i s2  = _mm512_load_si512((__m512i *)(seq2SoA + j * SIMD_WIDTH16));
         __m512i j1  = _mm512_add_epi16(jv, one);
         __mmask32 lehn   = _mm512_cmple_epi16_mask(r.head, j1);
         __mmask32 innext = _mm512_mask_cmple_epi16_mask(lehn, j1, r.tail);
         __mmask32 inb    = _mm512_mask_cmple_epi16_mask(lehead, j1, r.tail);
+        const int16_t *h = H_h + j * SIMD_WIDTH16;
+        const int16_t *f = F + j * SIMD_WIDTH16;
+        __m512i h00 = TRIM ? _mm512_maskz_loadu_epi16(inb, h) : _mm512_load_si512(h);
+        __m512i f11 = TRIM ? _mm512_maskz_loadu_epi16(inb, f) : _mm512_load_si512(f);
         __mmask32 nz     = _mm512_test_epi16_mask(h00, h00);
         __m512i m11, e_new, f21;
         if (SUB == 2) {
@@ -3193,11 +3195,29 @@ static inline __attribute__((always_inline)) __mmask32 bsw16_nz(const int16_t *f
     return _mm512_test_epi16_mask(x, x);
 }
 
+// Find the largest signed lane head. Flipping the low 15 bits maps signed
+// order to reversed unsigned order for the 8-lane minimum reduction.
+static inline int bsw16_max_head(__m512i head)
+{
+    __m256i m16 = _mm256_max_epi16(_mm512_castsi512_si256(head), _mm512_extracti64x4_epi64(head, 1));
+    __m128i m8 = _mm_max_epi16(_mm256_castsi256_si128(m16), _mm256_extracti128_si256(m16, 1));
+    __m128i reversed = _mm_xor_si128(m8, _mm_set1_epi16(0x7fff));
+    return (int16_t)(_mm_extract_epi16(_mm_minpos_epu16(reversed), 0) ^ 0x7fff);
+}
+
 // SAMEOE: o_ins + e_ins == o_del + e_del, so m11 - (o + e) is computed once.
 template <int SUB, bool SAMEOE>
 static inline __attribute__((always_inline))
-void bsw16_row(Bsw16Row &r, int16_t *H_h, int16_t *F, const uint16_t *seq2SoA, int beg, int jg, int end)
+void bsw16_row(Bsw16Row &r, int16_t *H_h, int16_t *F, const uint16_t *seq2SoA,
+               int beg, int jg, int end, int trim_end)
 {
+    if (SUB != 2 && trim_end > beg) {
+        int trim_jg = trim_end < jg ? trim_end : jg;
+        bsw16_cols<SUB, false, SAMEOE, true>(r, H_h, F, seq2SoA, beg, trim_jg);
+        bsw16_cols<SUB, true, SAMEOE, true>(r, H_h, F, seq2SoA, trim_jg, trim_end);
+        beg = trim_end;
+        if (jg < beg) jg = beg;
+    }
     bsw16_cols<SUB, false, SAMEOE>(r, H_h, F, seq2SoA, beg, jg);
     bsw16_cols<SUB, true, SAMEOE>(r, H_h, F, seq2SoA, jg, end);
 }
@@ -3393,16 +3413,26 @@ void BandedPairWiseSW::smithWaterman512_16(uint16_t seq1SoA[],
         tail512  = _mm512_min_epu16(tail512, qlen512);
         /* Banding ends */
         
-        // NEW, trimming.
+        const __m512i bv = _mm512_set1_epi16(beg);
+        const __mmask32 le_beg = _mm512_cmple_epi16_mask(head512, bv);
+        int trim_end = beg;
         __mmask32 cmph = _mm512_cmpeq_epi16_mask(head512, phead512);
         __mmask32 cmpt = _mm512_cmpeq_epi16_mask(tail512, ptail512);
         cmph &= cmpt;
-        // Zero H/F left of the new head (and right of tail) for l < max(head);
-        // same stores as the stock loop, which zeroes where
-        // head > l || l+1 > tail and stops at the first l with no head > l.
-        if (cmph != dmask)
+        // On changed rows the original trim stops at the first column with
+        // every head at or below it. For nonwrapping columns, zero the old
+        // H/F lanes as the recurrence loads and overwrites those columns.
+        // Keep the original stores for generic scoring or wrapped coordinates.
+        if (cmph != dmask && le_beg != dmask && beg < end &&
+            !generic && beg >= 0 && end <= INT16_MAX)
         {
-            __m512i lv = _mm512_set1_epi16(beg);
+            const int max_head = bsw16_max_head(head512);
+            trim_end = max_head < end ? max_head : end;
+            BSW16_STAT(BSW16_STAT_TRIM, trim_end - beg);
+        }
+        else if (cmph != dmask && le_beg != dmask)
+        {
+            __m512i lv = bv;
             for (int l = beg; l < end; l++)
             {
                 __mmask32 le = _mm512_cmple_epi16_mask(head512, lv);
@@ -3448,21 +3478,21 @@ void BandedPairWiseSW::smithWaterman512_16(uint16_t seq1SoA[],
             r.s10 = s10; r.head = head512; r.tail = tail512; r.i1 = i1_512;
             r.ramb = _mm512_movepi16_mask(s10);
             r.mex0 = _mm512_movepi16_mask(exit0);
-            r.jv = _mm512_set1_epi16(beg);
-            r.lehead = _mm512_cmple_epi16_mask(head512, r.jv);
+            r.jv = bv;
+            r.lehead = le_beg;
             r.incur = _mm512_mask_cmple_epi16_mask(r.lehead, r.jv, tail512);
             r.h10m = _mm512_maskz_mov_epi16(r.incur, h10);
             r.e11 = zero512; r.maxRS1 = maxRS1; r.y1 = y1_512;
             r.gscore = gscore; r.max_ie = max_ie512;
             int jg = minq < beg ? beg : (minq > end ? end : minq);
             if (generic)
-                bsw16_row<2, false>(r, H_h, F, seq2SoA, beg, jg, end);
+                bsw16_row<2, false>(r, H_h, F, seq2SoA, beg, jg, end, trim_end);
             else if (qamb || r.ramb) {
-                if (sameoe) bsw16_row<1, true>(r, H_h, F, seq2SoA, beg, jg, end);
-                else bsw16_row<1, false>(r, H_h, F, seq2SoA, beg, jg, end);
+                if (sameoe) bsw16_row<1, true>(r, H_h, F, seq2SoA, beg, jg, end, trim_end);
+                else bsw16_row<1, false>(r, H_h, F, seq2SoA, beg, jg, end, trim_end);
             } else {
-                if (sameoe) bsw16_row<0, true>(r, H_h, F, seq2SoA, beg, jg, end);
-                else bsw16_row<0, false>(r, H_h, F, seq2SoA, beg, jg, end);
+                if (sameoe) bsw16_row<0, true>(r, H_h, F, seq2SoA, beg, jg, end, trim_end);
+                else bsw16_row<0, false>(r, H_h, F, seq2SoA, beg, jg, end, trim_end);
             }
             maxRS1 = r.maxRS1; y1_512 = r.y1; gscore = r.gscore; max_ie512 = r.max_ie;
             j = beg < end ? end : beg;
