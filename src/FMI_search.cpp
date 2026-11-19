@@ -572,7 +572,7 @@ void FMI_search::load_index(int nthreads)
         struct stat identity;
         auto *annotation = new (std::nothrow) repeat_prefix::Annotation;
         if (annotation && !fstat(fileno(cpstream), &identity) &&
-            annotation->load(sidecar, reference_seq_len, sentinel_index, identity)) {
+            annotation->load(sidecar, reference_seq_len, sentinel_index, identity, nthreads)) {
             repeat_annotation = annotation;
             fprintf(stderr, "[REPEAT-PREFIX] enabled %s\n", sidecar);
         } else {

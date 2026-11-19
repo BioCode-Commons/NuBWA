@@ -1,11 +1,15 @@
 #ifndef BWAOPT_REPEAT_PREFIX_H
 #define BWAOPT_REPEAT_PREFIX_H
 
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <immintrin.h>
+#include <pthread.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -73,7 +77,16 @@ public:
     size_t size() const { return size_; }
 };
 
+struct LoadTimes {
+    double copy_ms = 0, crc_ms = 0, payload_ms = 0, layout_ms = 0;
+    unsigned workers = 1, readers = 1, validators = 1;
+};
+
 class Annotation {
+    static constexpr unsigned max_workers = 8;
+    static constexpr size_t chunk_bytes = 2u << 20;
+    using Clock = std::chrono::steady_clock;
+
     int fd_ = -1;
     uint8_t *payload_ = nullptr;
     size_t bytes_ = 0;
@@ -81,55 +94,165 @@ class Annotation {
     const uint8_t *directory_ = nullptr;
     uint64_t rows_ = 0;
 
-    bool read_exact(void *buffer, size_t count) const {
+    static double ms(Clock::time_point start, Clock::time_point end) {
+        return std::chrono::duration<double, std::milli>(end - start).count();
+    }
+
+    void release() {
+        if (payload_) munmap(payload_, bytes_);
+        if (fd_ >= 0) close(fd_);
+        fd_ = -1;
+        payload_ = nullptr;
+        bytes_ = 0;
+        marks_ = nullptr;
+        directory_ = nullptr;
+        rows_ = 0;
+    }
+
+    bool pread_exact(void *buffer, size_t count, off_t offset) const {
         auto *data = static_cast<uint8_t *>(buffer);
         while (count) {
-            const ssize_t size = read(fd_, data, count);
+            const ssize_t size = pread(fd_, data, count, offset);
             if (size < 0 && errno == EINTR) continue;
             if (size <= 0) return false;
             data += size;
             count -= size;
+            offset += size;
         }
         return true;
     }
 
-    bool valid_layout() const {
-        const uint64_t last = 2 * (rows_ - 1);
-        if ((marks_[last / 64] >> (last % 64)) != 1) return false;
-        uint64_t word = 0, rank_before = 0;
-        for (uint64_t pos = 0; pos < rows_; pos += step) {
-            const uint8_t length = directory_[pos / step];
-            const uint64_t bit = 2 * pos + length;
-            if (pos + length >= rows_ || bit / 64 < word) return false;
-            while (word < bit / 64)
-                rank_before += __builtin_popcountll(marks_[word++]);
+    template<class Task>
+    static unsigned run_ranges(unsigned workers, Task &task) {
+        struct Job { Task *task; unsigned part; };
+        Job jobs[max_workers - 1];
+        pthread_t threads[max_workers - 1];
+        auto entry = [](void *argument) -> void * {
+            const auto &job = *static_cast<Job *>(argument);
+            (*job.task)(job.part);
+            return nullptr;
+        };
+        unsigned started = 1;
+        for (; started < workers; ++started) {
+            jobs[started - 1] = {&task, started};
+            if (pthread_create(&threads[started - 1], nullptr, entry, &jobs[started - 1]))
+                break;
+        }
+        task(0);
+        for (unsigned part = started; part < workers; ++part)
+            task(part);
+        for (unsigned part = 1; part < started; ++part)
+            if (pthread_join(threads[part - 1], nullptr)) std::abort();
+        return started;
+    }
+
+    bool copy_and_check(uint64_t expected, unsigned workers, size_t chunks, LoadTimes *times) {
+        struct Part {
+            uLong crc = 0;
+            size_t bytes = 0;
+            double copy_ms = 0, crc_ms = 0;
+            bool ok = false;
+        };
+        Part parts[max_workers];
+        auto copy = [&](unsigned part) {
+            auto &result = parts[part];
+            const size_t start = chunk_bytes * (part * chunks / workers);
+            const size_t end = std::min(bytes_, chunk_bytes * ((part + 1) * chunks / workers));
+            for (size_t from = start; from < end; from += chunk_bytes) {
+                const size_t length = std::min(chunk_bytes, end - from);
+                const auto began = times ? Clock::now() : Clock::time_point{};
+                if (!pread_exact(payload_ + from, length, sizeof(Header) + from)) return;
+                const auto copied = times ? Clock::now() : Clock::time_point{};
+                result.crc = crc32_z(result.crc, payload_ + from, length);
+                if (times) {
+                    result.copy_ms += ms(began, copied);
+                    result.crc_ms += ms(copied, Clock::now());
+                }
+            }
+            result.bytes = end - start;
+            result.ok = true;
+        };
+        const auto start = times ? Clock::now() : Clock::time_point{};
+        const unsigned readers = run_ranges(workers, copy);
+        uLong crc = 0;
+        for (unsigned part = 0; part < workers; ++part) {
+            const auto &result = parts[part];
+            if (!result.ok) return false;
+            crc = crc32_combine(crc, result.crc, result.bytes);
+            if (times) {
+                times->copy_ms = std::max(times->copy_ms, result.copy_ms);
+                times->crc_ms = std::max(times->crc_ms, result.crc_ms);
+            }
+        }
+        if (times) {
+            times->payload_ms = ms(start, Clock::now());
+            times->readers = readers;
+        }
+        return crc == expected;
+    }
+
+    bool sample_bit(uint64_t sample, uint64_t &bit) const {
+        const uint64_t pos = sample * step;
+        const uint8_t length = directory_[sample];
+        bit = 2 * pos + length;
+        return pos + length < rows_;
+    }
+
+    // An interior range counts from its first sampled mark, inclusive.
+    // Its predecessor proves that mark's absolute rank. Both ranges check
+    // the shared mark, the first starts at bit zero and the last checks N.
+    bool valid_range(uint64_t begin, uint64_t end, uint64_t count) const {
+        uint64_t start_bit = 0;
+        if (begin && !sample_bit(begin, start_bit)) return false;
+        uint64_t word = start_bit / 64;
+        uint64_t bits = marks_[word] & (~uint64_t(0) << (start_bit % 64));
+        uint64_t rank_before = begin * step;
+        for (uint64_t sample = begin; sample <= end && sample < count; ++sample) {
+            uint64_t bit;
+            if (!sample_bit(sample, bit) || bit / 64 < word) return false;
+            while (word < bit / 64) {
+                rank_before += __builtin_popcountll(bits);
+                bits = marks_[++word];
+            }
             const uint64_t selected = uint64_t(1) << (bit % 64);
-            if (!(marks_[word] & selected) ||
-                rank_before + __builtin_popcountll(marks_[word] & (selected - 1)) != pos)
+            if (!(bits & selected) ||
+                rank_before + __builtin_popcountll(bits & (selected - 1)) != sample * step)
                 return false;
         }
-        const uint64_t end = words(rows_);
-        while (word < end) rank_before += __builtin_popcountll(marks_[word++]);
+        if (end != count) return true;
+        for (;;) {
+            rank_before += __builtin_popcountll(bits);
+            if (++word == words(rows_)) break;
+            bits = marks_[word];
+        }
         return rank_before == rows_;
     }
 
-public:
-    Annotation() = default;
-    Annotation(const Annotation &) = delete;
-    Annotation &operator=(const Annotation &) = delete;
-    ~Annotation() {
-        if (payload_) munmap(payload_, bytes_);
-        if (fd_ >= 0) close(fd_);
+    bool valid_layout(unsigned workers, LoadTimes *times) const {
+        const uint64_t last = 2 * (rows_ - 1);
+        if ((marks_[last / 64] >> (last % 64)) != 1) return false;
+        const uint64_t count = samples(rows_);
+        bool part_ok[max_workers] = {};
+        auto check = [&](unsigned part) {
+            part_ok[part] = valid_range(part * count / workers, (part + 1) * count / workers, count);
+        };
+        const auto start = times ? Clock::now() : Clock::time_point{};
+        const auto validators = run_ranges(workers, check);
+        if (times) {
+            times->layout_ms = ms(start, Clock::now());
+            times->validators = validators;
+        }
+        return std::all_of(part_ok, part_ok + workers, [](bool ok) { return ok; });
     }
 
-    bool load(const char *path, uint64_t rows, uint64_t sentinel, const struct stat &s) {
-        if (!rows || rows > 0x7fffffffffULL || sentinel >= rows || fd_ != -1) return false;
+    bool load_candidate(const char *path, uint64_t rows, uint64_t sentinel, const struct stat &s,
+                        int nthreads, LoadTimes *times) {
         fd_ = ::open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         if (fd_ < 0 || flock(fd_, LOCK_SH | LOCK_NB)) return false;
         struct stat source;
         Header h;
         if (fstat(fd_, &source) || !S_ISREG(source.st_mode) ||
-            source.st_size < int64_t(sizeof(h)) || !read_exact(&h, sizeof(h)))
+            source.st_size < int64_t(sizeof(h)) || !pread_exact(&h, sizeof(h), 0))
             return false;
         const auto identity = IndexIdentity::from(s);
         if (memcmp(h.format, magic, sizeof(h.format)) != 0 ||
@@ -141,20 +264,44 @@ public:
         if (payload_size > SIZE_MAX || uint64_t(source.st_size) - sizeof(h) != payload_size)
             return false;
 
-        // Seal a private snapshot so a subsequently replaced or truncated
-        // file cannot alter values or fault a live annotation reader.
+        // Read directly into one owned mapping. An external change after
+        // validation cannot change this snapshot or fault a later lookup.
         void *memory = mmap(nullptr, payload_size, PROT_READ | PROT_WRITE,
                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (memory == MAP_FAILED) return false;
         payload_ = static_cast<uint8_t *>(memory);
         bytes_ = payload_size;
-        if (!read_exact(payload_, bytes_) || crc32_z(0, payload_, bytes_) != h.payload_crc ||
+        const size_t chunks = (bytes_ - 1) / chunk_bytes + 1;
+        const unsigned workers = std::min(chunks, size_t(std::clamp(nthreads, 1, int(max_workers))));
+        if (times) times->workers = workers;
+        if (!copy_and_check(h.payload_crc, workers, chunks, times) ||
             mprotect(payload_, bytes_, PROT_READ))
             return false;
+        struct stat current;
+        if (fstat(fd_, &current)) return false;
+        const auto before = IndexIdentity::from(source);
+        const auto after = IndexIdentity::from(current);
+        if (memcmp(&before, &after, sizeof(before))) return false;
+
         marks_ = reinterpret_cast<const uint64_t *>(payload_);
         directory_ = payload_ + words(rows) * 8;
         rows_ = rows;
-        return valid_layout();
+        return valid_layout(workers, times);
+    }
+
+public:
+    Annotation() = default;
+    Annotation(const Annotation &) = delete;
+    Annotation &operator=(const Annotation &) = delete;
+    ~Annotation() { release(); }
+
+    bool load(const char *path, uint64_t rows, uint64_t sentinel, const struct stat &s,
+              int nthreads = 1, LoadTimes *times = nullptr) {
+        if (!rows || rows > 0x7fffffffffULL || sentinel >= rows || fd_ != -1) return false;
+        if (times) *times = {};
+        if (load_candidate(path, rows, sentinel, s, nthreads, times)) return true;
+        release();
+        return false;
     }
 
     void prefetch(uint64_t pos) const {
