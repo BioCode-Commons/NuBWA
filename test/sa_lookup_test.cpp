@@ -60,8 +60,7 @@ static void check(FMI_search &fmi, std::vector<SMEM> seeds, int max_occ)
     assert(actual.front() == guard && actual.back() == guard);
     assert(std::equal(expected.begin(), expected.end(), actual.begin() + 1));
     const auto &cache = sa_lookup::row_cache();
-    assert(cache.duplicates.size() <= cache.duplicate_limit);
-    assert(cache.duplicates.capacity() <= cache.duplicate_limit);
+    assert(cache.duplicate_count <= cache.duplicate_limit);
     assert(cache.requests.capacity <= sa_lookup::retained_slots * 2 * sizeof(int64_t));
 }
 
@@ -130,21 +129,24 @@ int main(int argc, char **argv)
     // Distinct rows leave all 19/20/21 initial walk slots active.
     for (int n : {19, 20, 21}) {
         check(fmi, {interval(1, n)}, n);
-        assert(sa_lookup::row_cache().duplicates.empty());
+        assert(sa_lookup::row_cache().duplicate_count == 0);
     }
     auto &cache = sa_lookup::row_cache();
     for (unsigned n : {cache.duplicate_limit, cache.duplicate_limit + 1,
                        cache.duplicate_limit + 2, 100000U}) {
         check(fmi, std::vector<SMEM>(n, interval(fmi.reference_seq_len - 1)), 1);
-        assert(cache.duplicates.size() == std::min<unsigned>(n - 1, cache.duplicate_limit));
+        assert(cache.duplicate_count == std::min<unsigned>(n - 1, cache.duplicate_limit));
         check(fmi, {interval(0), interval(0)}, 1);
-        assert(cache.duplicates.size() == 1);
+        assert(cache.duplicate_count == 1);
         check(fmi, {}, 1);
-        assert(cache.duplicates.empty());
+        assert(cache.duplicate_count == 0);
     }
-    // Exercise defensive capacity shrink as well as the normal bounded path.
-    cache.duplicates.reserve(2 * cache.duplicate_limit);
-    check(fmi, {interval(0), interval(0)}, 1);
+    // Exhaust one read's duplicate quota and overlap its rows with the next.
+    // The next read starts a new epoch and records its own duplicate.
+    std::vector<SMEM> group(cache.duplicate_limit + 4, interval(fmi.sentinel_index));
+    group[group.size() - 2].rid = group.back().rid = 1;
+    check(fmi, group, 1);
+    assert(cache.duplicate_count == 1);
 
     // Poison an epoch-one entry so a missing wrap clear would copy a guard.
     cache.epoch = UINT32_MAX;
@@ -152,7 +154,7 @@ int main(int argc, char **argv)
     cache.row[0] = 0;
     cache.slot[0] = 1;
     check(fmi, {interval(0)}, 1);
-    assert(cache.epoch == 1 && cache.duplicates.empty());
+    assert(cache.epoch == 1 && cache.duplicate_count == 0);
 
     // The same row number can have different coordinates in another index.
     FMI_search other(argv[2]);

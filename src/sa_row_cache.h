@@ -3,8 +3,6 @@
 
 #include <cstdint>
 #include <cstring>
-#include <utility>
-#include <vector>
 #include "mech_scratch.h"
 
 namespace sa_lookup {
@@ -17,8 +15,8 @@ inline int32_t emitted_count(int64_t interval_size, int32_t max_occ)
     return std::min<int64_t>(interval_size, max_occ);
 }
 
-// Scratch belongs to the calling thread, not to an index. Each call starts a
-// new epoch, including when the caller switches indexes.
+// Scratch belongs to the calling thread. Each read starts a new epoch,
+// including when the caller switches indexes.
 struct RowCache {
     static constexpr unsigned bits = 12;
     static constexpr unsigned size = 1 << bits;
@@ -27,16 +25,12 @@ struct RowCache {
     int32_t slot[size] = {};
     uint32_t row_epoch[size] = {};
     uint32_t epoch = 0;
-    std::vector<std::pair<int32_t, int32_t>> duplicates;
+    unsigned duplicate_count = 0;
     mech_buffer requests;
 
-    void begin_call()
+    void begin_read()
     {
-        duplicates.clear();
-        // Do not retain oversized storage, even if supplied by another user
-        // of this scratch. Normal recording never grows beyond the limit.
-        if (duplicates.capacity() > duplicate_limit)
-            decltype(duplicates)().swap(duplicates);
+        duplicate_count = 0;
         if (++epoch == 0) {
             std::memset(row_epoch, 0, sizeof(row_epoch));
             epoch = 1;

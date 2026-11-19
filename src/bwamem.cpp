@@ -1377,7 +1377,28 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
     return matchArray;
 }
 
-/** NEW ONE **/
+#if SA_COMPRESSION
+static int64_t sa_window_end(const SMEM *matches, int64_t end, int64_t num_smem,
+                             const bseq1_t *reads, uint32_t read_end,
+                             const mem_opt_t *opt, size_t &slots)
+{
+    constexpr size_t slot_limit = 256;
+    while (end < num_smem && slots < slot_limit && matches[end].rid < read_end) {
+        const uint32_t rid = matches[end].rid;
+        if (reads[rid].l_seq < opt->min_seed_len) break;
+        size_t next_slots = slots;
+        int64_t next = end;
+        do {
+            next_slots += sa_lookup::emitted_count(matches[next++].s, opt->max_occ);
+        } while (next_slots <= slot_limit && next < num_smem && matches[next].rid == rid);
+        if (next_slots > slot_limit) break;
+        slots = next_slots;
+        end = next;
+    }
+    return end;
+}
+#endif
+
 void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
                      const bntseq_t *bns,
                      const bseq1_t *seq_,
@@ -1398,6 +1419,11 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
     memset(num, 0, nseq*sizeof(int));
     int64_t seedBufCount = 0;
     int rid_hint = 0;
+    int64_t *sa_coord = nullptr;
+#if SA_COMPRESSION
+    int64_t window_end = 0, sa_slot = 0;
+    constexpr int window_reads = 8;
+#endif
 
     for (int l=0; l<nseq; l++)
         kv_init(chain_ar[l]);
@@ -1443,17 +1469,26 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
         } while (pos < num_smem - 1 && matchArray[pos].rid == matchArray[pos + 1].rid);
         l_rep += e - b;
 
-        // Coordinates are only used for this read. Large reads may need a
-        // temporary buffer without growing the worker's retained allocation.
         mech_buffer oversized_sa;
-        mech_buffer &coord_buffer = sa_slots <= sa_lookup::retained_slots ? scratch.sa : oversized_sa;
-        int64_t *sa_coord = static_cast<int64_t *>(coord_buffer.reserve_elements(sa_slots, sizeof(int64_t)));
-        int64_t id = 0, cnt_ = 0, mypos = 0;
         #if SA_COMPRESSION
-        uint64_t tim = __rdtsc();
-        fmi->get_sa_entries_prefetch(&matchArray[smem_ptr], sa_coord, &cnt_,
-                                     pos - smem_ptr + 1, opt->max_occ, tid, id);  // sa compressed prefetch
-        tprof[MEM_SA][tid] += __rdtsc() - tim;
+        if (smem_ptr == window_end) {
+            // Interleave the walks from a few adjacent reads. Chain each read
+            // below in input order and consume its coordinates in seed order.
+            window_end = sa_window_end(matchArray, pos + 1, num_smem, seq_,
+                                       std::min(l + window_reads, nseq), opt, sa_slots);
+            // A read beyond the retention limit occupies its own window.
+            mech_buffer &coord_buffer = sa_slots <= sa_lookup::retained_slots ? scratch.sa : oversized_sa;
+            sa_coord = static_cast<int64_t *>(coord_buffer.reserve_elements(sa_slots, sizeof(int64_t)));
+            sa_slot = 0;
+            int64_t id = 0, ncoords = 0;
+            uint64_t tim = __rdtsc();
+            fmi->get_sa_entries_prefetch(&matchArray[smem_ptr], sa_coord, &ncoords,
+                                         window_end - smem_ptr, opt->max_occ, tid, id);
+            tprof[MEM_SA][tid] += __rdtsc() - tim;
+        }
+        #else
+        mech_buffer &coord_buffer = sa_slots <= sa_lookup::retained_slots ? scratch.sa : oversized_sa;
+        sa_coord = static_cast<int64_t *>(coord_buffer.reserve_elements(sa_slots, sizeof(int64_t)));
         #endif
 
         for (i = smem_ptr; i <= pos; i++)
@@ -1478,7 +1513,7 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
                 int rid, to_add = 0;
 
                 #if SA_COMPRESSION
-                s.rbeg = tmp.pos = sa_coord[mypos++];
+                s.rbeg = tmp.pos = sa_coord[sa_slot++];
                 #else
                 s.rbeg = tmp.pos = sa_coord[cnt++];
                 #endif

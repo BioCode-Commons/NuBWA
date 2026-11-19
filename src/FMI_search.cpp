@@ -29,7 +29,6 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
 
 #include <stdio.h>
 #include <memory>
-#include <new>
 #include "sais.h"
 #include "FMI_search.h"
 #include "memcpy_bwamem.h"
@@ -1266,7 +1265,7 @@ void FMI_search::get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray,
                                          const int32_t max_occ, int tid, int64_t &id_)
 {
     auto &cache = sa_lookup::row_cache();
-    cache.begin_call();
+    cache.begin_read();
 
     size_t requested = 0;
     for (int64_t i = 0; i < count; ++i)
@@ -1284,10 +1283,11 @@ void FMI_search::get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray,
     }
     id_ += static_cast<int64_t>(requested);
 
-    auto enumerate = [&](auto emit) {
+    auto enumerate = [&](auto begin_read, auto emit) {
         size_t slot = 0;
         for (int64_t i = 0; i < count; ++i) {
             const SMEM &smem = smemArray[i];
+            if (i != 0 && smem.rid != smemArray[i - 1].rid) begin_read();
             const int32_t n = sa_lookup::emitted_count(smem.s, max_occ);
             const int64_t step = smem.s > max_occ ? smem.s / max_occ : 1;
             for (int32_t j = 0; j < n; ++j)
@@ -1308,7 +1308,7 @@ void FMI_search::get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray,
         }
     }
     if (!pos_ar) {
-        enumerate([&](int64_t row, size_t slot) {
+        enumerate([] {}, [&](int64_t row, size_t slot) {
             int64_t value, offset = 0;
             while (!call_one_step(row, value, offset)) row = value;
             coordArray[slot] = value;
@@ -1316,37 +1316,28 @@ void FMI_search::get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray,
         return;
     }
     int64_t *map_ar = pos_ar + requested;
-    enumerate([&](int64_t row, size_t slot) {
-        pos_ar[slot] = row;
-        map_ar[slot] = slot;
-    });
 
-    // Reuse coordinates for repeated rows within this call. A hash collision
-    // only causes an extra walk; duplicates refer directly to an original slot.
-    auto &duplicates = cache.duplicates;
-    bool record_duplicates = true;
+    // Unique walks grow from the start of the arrays, pending copies from the
+    // end. Each request occupies one entry and copies always name a walk slot.
+    size_t duplicate_begin = requested;
     int id = 0;
-    for (size_t q = 0; q < requested; ++q) {
-        const int64_t row = pos_ar[q];
+    enumerate([&] { cache.begin_read(); }, [&](int64_t row, size_t slot) {
         const uint32_t h = (uint32_t)(((uint64_t) row * 0x9E3779B97F4A7C15ULL) >> (64 - sa_lookup::RowCache::bits));
-        if (record_duplicates && duplicates.size() < sa_lookup::RowCache::duplicate_limit &&
+        const int32_t output_slot = static_cast<int32_t>(slot);
+        if (cache.duplicate_count < sa_lookup::RowCache::duplicate_limit &&
             cache.row_epoch[h] == cache.epoch && cache.row[h] == row) {
-            // Reserve exactly the bound once; excess requests walk normally.
-            try {
-                if (duplicates.capacity() < sa_lookup::RowCache::duplicate_limit)
-                    duplicates.reserve(sa_lookup::RowCache::duplicate_limit);
-                duplicates.emplace_back(map_ar[q], cache.slot[h]);
-                continue;
-            } catch (const std::bad_alloc &) {
-                record_duplicates = false;
-            }
+            ++cache.duplicate_count;
+            --duplicate_begin;
+            pos_ar[duplicate_begin] = cache.slot[h];
+            map_ar[duplicate_begin] = output_slot;
+            return;
         }
         cache.row_epoch[h] = cache.epoch;
         cache.row[h] = row;
-        cache.slot[h] = map_ar[q];
+        cache.slot[h] = output_slot;
         pos_ar[id] = row;
-        map_ar[id++] = map_ar[q];
-    }
+        map_ar[id++] = output_slot;
+    });
     
     const int32_t sa_batch_size = SA_PREFETCH_DEPTH;
     int64_t working_set[sa_batch_size], map_pos[sa_batch_size];;
@@ -1438,6 +1429,6 @@ void FMI_search::get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray,
         }
     }
 
-    for (size_t q = 0; q < duplicates.size(); q++)
-        coordArray[duplicates[q].first] = coordArray[duplicates[q].second];
+    for (size_t q = duplicate_begin; q < requested; ++q)
+        coordArray[map_ar[q]] = coordArray[pos_ar[q]];
 }
