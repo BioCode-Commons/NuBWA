@@ -242,6 +242,7 @@ private:
 						   uint16_t numThreads,
 						   int phase);
 
+	template<bool RealLanesOnly>
 	int kswv512_u8(uint8_t seq1SoA[],
 				   uint8_t seq2SoA[],
 				   int16_t nrow,
@@ -261,6 +262,7 @@ private:
 							uint16_t numThreads,
 							int phase);
 	
+	template<bool RealLanesOnly>
 	int kswv512_16(int16_t seq1SoA[],
                    int16_t seq2SoA[],
                    int16_t nrow,
@@ -312,7 +314,7 @@ private:
 	int64_t sort2Ticks;
 
 #if __AVX512BW__
-    template<bool UseQueryMasks>
+    template<bool UseQueryMasks, bool RealLanesOnly>
 #if defined(__GNUC__) && !defined(__clang__)
     __attribute__((noipa))
 #endif

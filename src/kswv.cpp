@@ -623,6 +623,18 @@ void kswv::kswvBatchWrapper8(SeqPair *pairArray,
             }
 #endif
 
+#if !MAINY && !SORT_PAIRS
+            if (phase == 1 && maxLen1 <= SHRT_MAX && maxLen2 <= SHRT_MAX) {
+#if KSWV8_LAZY_QE
+                kswv512_u8_with_endpoint<true, true>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2,
+                                                   pairArray + i, aln, i, tid, numPairs, phase, nullptr);
+#else
+                kswv512_u8<true>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2,
+                                 pairArray + i, aln, i, tid, numPairs, phase);
+#endif
+                continue;
+            }
+#endif
 #if KSWV8_LAZY_QE
             bool eligible = phase == 0 && fast8 && w_match == 1 && w_mismatch == -4 &&
                 o_del == 6 && o_ins == 6 && e_del == 1 && e_ins == 1 &&
@@ -639,13 +651,13 @@ void kswv::kswvBatchWrapper8(SeqPair *pairArray,
             }
             uint8_t *planes = eligible ? RescueScratch8::from_slots(qslot8)->get_planes() : nullptr;
             if (planes)
-                kswv512_u8_with_endpoint<false>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2,
-                                              pairArray + i, aln, i, tid, numPairs, phase, planes);
+                kswv512_u8_with_endpoint<false, false>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2,
+                                                     pairArray + i, aln, i, tid, numPairs, phase, planes);
             else
-                kswv512_u8_with_endpoint<true>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2,
-                                             pairArray + i, aln, i, tid, numPairs, phase, nullptr);
+                kswv512_u8_with_endpoint<true, false>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2,
+                                                    pairArray + i, aln, i, tid, numPairs, phase, nullptr);
 #else
-            kswv512_u8(mySeq1SoA, mySeq2SoA,
+            kswv512_u8<false>(mySeq1SoA, mySeq2SoA,
                        maxLen1, maxLen2,
                        pairArray + i,
                        aln, i,
@@ -696,12 +708,13 @@ void kswv::kswvBatchWrapper8(SeqPair *pairArray,
 }
 
 #if KSWV8_LAZY_QE
-template<bool UseQueryMasks>
+template<bool UseQueryMasks, bool RealLanesOnly>
 int kswv::kswv512_u8_with_endpoint(uint8_t seq1SoA[], uint8_t seq2SoA[],
                                    int16_t nrow, int16_t ncol, SeqPair *p,
                                    kswr_t *aln, int po_ind, uint16_t tid,
                                    int32_t numPairs, int phase, uint8_t *rescuePlanes)
 #else
+template<bool RealLanesOnly>
 int kswv::kswv512_u8(uint8_t seq1SoA[],
                      uint8_t seq2SoA[],
                      int16_t nrow,
@@ -717,6 +730,7 @@ int kswv::kswv512_u8(uint8_t seq1SoA[],
 #if !KSWV8_LAZY_QE
     constexpr bool UseQueryMasks = true;
 #endif
+    static_assert(UseQueryMasks || !RealLanesOnly, "reverse rescue uses the native query endpoint");
     int m_b, n_b;
     uint8_t minsc[SIMD_WIDTH8] __attribute__((aligned(64))) = {0};
     uint8_t endsc[SIMD_WIDTH8] __attribute__((aligned(64))) = {0};
@@ -760,8 +774,13 @@ int kswv::kswv512_u8(uint8_t seq1SoA[],
     
     // __m512i minsc512, endsc512;
     __mmask64 minsc_msk_a = 0x0000, endsc_msk_a = 0x0000;
+    // Physical padding has no result and may have a stale XSTOP flag.
+    // Empty real descriptors still participate in the stop check.
+    const int remaining = numPairs - po_ind;
+    const int lanes = RealLanesOnly && remaining < SIMD_WIDTH8 ? remaining : SIMD_WIDTH8;
+    const __mmask64 initialExit = ~uint64_t{0} >> (SIMD_WIDTH8 - lanes);
     int val = 0;
-    for (int i=0; i<SIMD_WIDTH8; i++)
+    for (int i=0; i<lanes; i++)
     {
         int xtra = p[i].h0;
         val = (xtra & KSW_XSUBO)? xtra & 0xffff : 0x10000;
@@ -790,7 +809,7 @@ int kswv::kswv512_u8(uint8_t seq1SoA[],
     __m512i te512       = _mm512_set1_epi16(-1);  // changed to -1
     __m512i te512_      = _mm512_set1_epi16(-1);  // changed to -1
     
-    __mmask64 exit0 = 0xFFFFFFFFFFFFFFFF;
+    __mmask64 exit0 = initialExit;
 
     tid = 0;  // no threading for now !!
     uint8_t *H0     = H8_0 + tid * SIMD_WIDTH8 * this->maxQerLen;
@@ -1106,7 +1125,7 @@ int kswv::kswv512_u8(uint8_t seq1SoA[],
         qe512 = zero512;
         pimax512 = zero512;
         mask512 = 0; minsc_msk = 0;
-        exit0 = 0xFFFFFFFFFFFFFFFF;
+        exit0 = initialExit;
         for (int c = 0; c <= ncol; c++)
         {
             _mm512_store_si512((__m512*) (H0 + c * SIMD_WIDTH8), zero512);
@@ -1165,7 +1184,7 @@ dp_done:
         else te = te1;
 #if !MAINY
         ind = p[l].regid;    // index of corr. aln
-        if (phase) {
+        if (RealLanesOnly || phase) {
             if (aln[ind].score == score[l]) {
                 aln[ind].tb = aln[ind].te - te[l];
                 aln[ind].qb = aln[ind].qe - qe[l];
@@ -1193,7 +1212,7 @@ dp_done:
     }
     
 #if !MAINY
-    if (phase) return 1;
+    if (RealLanesOnly || phase) return 1;
 #endif
 
     if (live == 0) return 1;
@@ -1478,7 +1497,14 @@ void kswv::kswvBatchWrapper16(SeqPair *pairArray,
                 }
             }
 
-            kswv512_16(mySeq1SoA, mySeq2SoA,
+#if !MAINY && !SORT_PAIRS
+            if (phase == 1 && maxLen1 <= SHRT_MAX && maxLen2 <= SHRT_MAX) {
+                kswv512_16<true>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2,
+                                 pairArray + i, aln, i, tid, numPairs, phase);
+                continue;
+            }
+#endif
+            kswv512_16<false>(mySeq1SoA, mySeq2SoA,
                        maxLen1, maxLen2,
                        pairArray + i,
                        aln, i,
@@ -1525,6 +1551,7 @@ void kswv::kswvBatchWrapper16(SeqPair *pairArray,
     return; 
 }
 
+template<bool RealLanesOnly>
 int kswv::kswv512_16(int16_t seq1SoA[],
                      int16_t seq2SoA[],
                      int16_t nrow,
@@ -1537,7 +1564,7 @@ int kswv::kswv512_16(int16_t seq1SoA[],
                      int phase)
 {
     int m_b, n_b;
-    int16_t minsc[SIMD_WIDTH16] = {0}, endsc[SIMD_WIDTH16] = {0};
+    alignas(64) int16_t minsc[SIMD_WIDTH16] = {0}, endsc[SIMD_WIDTH16] = {0};
     uint64_t *b;
     int limit = nrow;
     
@@ -1569,8 +1596,11 @@ int kswv::kswv512_16(int16_t seq1SoA[],
     m_b = n_b = 0; b = 0;
 
     __mmask32 minsc_msk_a = 0x0000, endsc_msk_a = 0x0000;
+    const int remaining = numPairs - po_ind;
+    const int lanes = RealLanesOnly && remaining < SIMD_WIDTH16 ? remaining : SIMD_WIDTH16;
+    const __mmask32 initialExit = ~uint32_t{0} >> (SIMD_WIDTH16 - lanes);
     int val = 0;
-    for (int i=0; i<SIMD_WIDTH16; i++) {
+    for (int i=0; i<lanes; i++) {
         int xtra = p[i].h0;
         val = (xtra & KSW_XSUBO)? xtra & 0xffff : 0x10000;
         if (val <= SHRT_MAX) {
@@ -1599,7 +1629,7 @@ int kswv::kswv512_16(int16_t seq1SoA[],
     __m512i gmax512     = zero512; // exit1 = zero512;
     // __m512i te512       = zero512;  // change to -1
     __m512i te512       = _mm512_set1_epi16(-1);
-    __mmask32 exit0 = 0xFFFFFFFF;
+    __mmask32 exit0 = initialExit;
 
     
     tid = 0;  // no threading here.
@@ -1722,7 +1752,7 @@ int kswv::kswv512_16(int16_t seq1SoA[],
         int ind = po_ind + l;
 #if !MAINY
         ind = p[l].regid;    // index of corr. aln
-        if (phase) {
+        if (RealLanesOnly || phase) {
             if (aln[ind].score == score[l]) {
                 aln[ind].tb = aln[ind].te - te[l];
                 aln[ind].qb = aln[ind].qe - qe[l];
@@ -1740,7 +1770,7 @@ int kswv::kswv512_16(int16_t seq1SoA[],
     }
     
 #if !MAINY
-    if (phase) return 1;
+    if (RealLanesOnly || phase) return 1;
 #endif
 
     /*************** Score2 and te2 *******************/
