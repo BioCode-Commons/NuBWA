@@ -559,14 +559,18 @@ static int sort_dedup_impl(const mem_opt_t *opt, const bntseq_t *bns,
      * regions are pairwise non-redundant and their keys distinct. */
     if (fixed_point && bns == 0 && m == n && opt->max_chain_gap >= 0 &&
         opt->mask_level_redun >= 0.0f && opt->mask_level_redun < 1.0f) {
-        int ok = 1, run = 0; // run: start of the maximal equal-rid run ending at i-1
-        for (i = 0; i < n && ok; ++i)
-            if (!(pp[i]->re > pp[i]->rb && pp[i]->qe > pp[i]->qb)) ok = 0;
-        for (i = 1; i < n && ok; ++i) {
-            if (pp[i-1]->rid != (i >= 2? pp[i-2]->rid : pp[i-1]->rid)) run = i - 1;
-            int lo2 = 0, hi2 = i; // first index s < i with pp[s]->re > pp[i]->rb
-            while (lo2 < hi2) { int mid = (lo2 + hi2) >> 1; if (pp[mid]->re > pp[i]->rb) hi2 = mid; else lo2 = mid + 1; }
-            if (lo2 < i && (pp[i-1]->rid != pp[i]->rid || run > lo2)) ok = 0;
+        const mem_alnreg_t *last_other = nullptr;
+        int ok = 1;
+        for (i = 0; i < n; ++i) {
+            const mem_alnreg_t *p = pp[i];
+            // The preceding run's last region has the greatest end of any
+            // earlier region with a different rid, even when ends are tied.
+            if (i > 0 && pp[i - 1]->rid != p->rid) last_other = pp[i - 1];
+            if (!(p->re > p->rb && p->qe > p->qb) ||
+                (last_other && last_other->re > p->rb)) {
+                ok = 0;
+                break;
+            }
         }
         *fixed_point = ok;
     }

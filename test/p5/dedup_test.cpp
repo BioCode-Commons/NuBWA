@@ -6,10 +6,12 @@
 //     inconsistent rids and non-default -G / mask_level_redun
 //  3. the deterministic negative -G regression (a certified "fixed point" is not one)
 //  4. mem_mark_primary_se with mixed is_alt
+//  5. fixed-point decisions compared with binary-search and direct predecessor oracles
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <algorithm>
 #include <random>
 #include <vector>
 #include "common.h"
@@ -154,6 +156,114 @@ struct Rescue {
     }
 };
 
+static bool binary_search_fixed_point(const std::vector<mem_alnreg_t> &regions) {
+    int n = (int)regions.size(), run = 0;
+    for (const auto &p : regions)
+        if (!(p.re > p.rb && p.qe > p.qb)) return false;
+    for (int i = 1; i < n; ++i) {
+        if (i >= 2 && regions[i-1].rid != regions[i-2].rid) run = i - 1;
+        int lo = 0, hi = i;
+        while (lo < hi) {
+            int mid = (lo + hi) / 2;
+            if (regions[mid].re > regions[i].rb) hi = mid;
+            else lo = mid + 1;
+        }
+        if (lo < i && (regions[i-1].rid != regions[i].rid || run > lo)) return false;
+    }
+    return true;
+}
+
+static bool all_predecessors_fixed_point(const std::vector<mem_alnreg_t> &regions) {
+    for (size_t i = 0; i < regions.size(); ++i) {
+        const auto &p = regions[i];
+        if (p.re <= p.rb || p.qe <= p.qb) return false;
+        for (size_t j = 0; j < i; ++j)
+            if (regions[j].rid != p.rid && regions[j].re > p.rb) return false;
+    }
+    return true;
+}
+
+static bool check_fixed_point(const mem_opt_t *opt, const std::vector<mem_alnreg_t> &input,
+                              bool expected) {
+    auto stock = input, actual = input;
+    stock.resize(stock_dedup(opt, nullptr, nullptr, nullptr, (int)stock.size(), stock.data()));
+    mem_sort_dedup_cache_reset();
+    Rescue rescue;
+    rescue.opt = opt;
+    rescue.dedup(actual, -2, 0);
+    if (rescue.fx != expected || !same(stock, actual)) {
+        printf("FAIL fixed point: n=%zu G=%d mlr=%.2f result=%d expected=%d identity=%d\n",
+               input.size(), opt->max_chain_gap, opt->mask_level_redun, rescue.fx, expected,
+               same(stock, actual));
+        return false;
+    }
+    return true;
+}
+
+static int test_fixed_point_predicate() {
+    mem_opt_t *opt = mem_opt_init();
+    opt->max_chain_gap = 0;
+    opt->mask_level_redun = 0.0f;
+    int tested = 0;
+    for (int n = 0, cases = 1; n <= 4; ++n, cases *= 18) {
+        for (int ordinal = 0; ordinal < cases; ++ordinal) {
+            int digits = ordinal;
+            std::vector<mem_alnreg_t> regions(n);
+            for (int i = 0; i < n; ++i) {
+                int kind = digits % 18;
+                digits /= 18;
+                auto &p = regions[i];
+                p.rid = kind % 2;
+                p.re = 20 + 10 * (kind / 6);
+                p.rb = p.re - 10 * (kind / 2 % 3);
+                p.qb = i * 16;
+                p.qe = p.qb + 8;
+                p.score = 80 - i;
+            }
+            // Distinct scores and disjoint query intervals keep every region.
+            std::stable_sort(regions.begin(), regions.end(), [](const auto &a, const auto &b) {
+                return a.re < b.re;
+            });
+            const bool expected = all_predecessors_fixed_point(regions);
+            if (binary_search_fixed_point(regions) != expected) {
+                printf("FAIL fixed-point oracles disagree: n=%d case=%d\n", n, ordinal);
+                free(opt);
+                return 1;
+            }
+            if (!check_fixed_point(opt, regions, n <= 1 || expected)) {
+                printf("  exhaustive case %d\n", ordinal);
+                free(opt);
+                return 1;
+            }
+            ++tested;
+        }
+    }
+
+    std::vector<mem_alnreg_t> regions(2);
+    regions[0].re = regions[0].qe = 10;
+    regions[0].score = 20;
+    regions[1] = regions[0];
+    regions[1].rid = 1;  // Duplicate score/rb/qb key is removed in the final sort.
+    bool ok = check_fixed_point(opt, regions, false);
+
+    regions[1].rb = 10;
+    regions[1].re = 20;
+    regions[1].qb = regions[1].qe;  // An invalid query span is filtered out.
+    ok = check_fixed_point(opt, regions, true) && ok;
+    regions[1].qe = 20;
+    opt->max_chain_gap = -1;
+    ok = check_fixed_point(opt, regions, false) && ok;
+    opt->max_chain_gap = 0;
+    for (float mask : {-.1f, 1.0f, 1.2f}) {
+        opt->mask_level_redun = mask;
+        ok = check_fixed_point(opt, regions, false) && ok;
+    }
+    free(opt);
+    if (!ok) return 1;
+    printf("  fixed-point certification matches both oracles (%d generated lists plus guard cases)\n", tested);
+    return 0;
+}
+
 static int g_consistent = 0;
 static void rnd(mem_alnreg_t &r, std::mt19937_64 &g, int span) {
     memset(&r, 0, sizeof r);
@@ -283,6 +393,7 @@ static int test_mark_primary_random(std::mt19937_64 &g) {
 
 int main() {
     std::mt19937_64 g(11);
+    if (test_fixed_point_predicate()) return 1;
     if (test_negative_gap_regression()) return 1;
     long patched = 0;
     if (test_patching(g, &patched)) return 1;
