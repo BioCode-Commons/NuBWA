@@ -2761,6 +2761,9 @@ void BandedPairWiseSW::smithWaterman512_8(uint8_t seq1SoA[],
 }
 //----------------------------AVX512 vec 16 bit SIMD lane -------------------------------------
 #define PFD16 2
+#if !SORT_PAIRS
+#include "bandedSWA_pair8.h"
+#endif
 void BandedPairWiseSW::getScores16(SeqPair *pairArray,
                                    uint8_t *seqBufRef,
                                    uint8_t *seqBufQer,
@@ -2883,10 +2886,44 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
         if (max < w_ambig) max = w_ambig;
         
         int nstart = 0, nend = numPairs;
-        
+#if !SORT_PAIRS
+        const int pair8_params[] = {o_del, e_del, o_ins, e_ins, zdrop, eb, w_match, -w_mismatch};
+#endif
+
 //#pragma omp for schedule(dynamic, 128)
         for(i = nstart; i < nend; i+=SIMD_WIDTH16)
         {
+#if !SORT_PAIRS
+            if (nend - i >= 2 * SIMD_WIDTH16) {
+                Pair8Shape shape;
+                if (pair8_eligible(pair8_params, pairArray + i, w, shape)) {
+                    if (shape.second_slot_rows() <= MAX_SEQ_LEN16) {
+                        // Byte and word rows are both 64 bytes. The first slot holds
+                        // the reference and the second holds disjoint query/H/F/Hv rows.
+                        // Legacy DP buffers stay available for subsequent fallback groups.
+                        constexpr int row_bytes = SIMD_WIDTH16 * sizeof(uint16_t);
+                        auto *rs = reinterpret_cast<uint8_t *>(mySeq1SoA);
+                        auto *qs = reinterpret_cast<uint8_t *>(mySeq2SoA);
+                        auto *h = qs + row_bytes * shape.query_rows();
+                        auto *f = h + row_bytes * shape.horizontal_rows();
+                        auto *hv = f + row_bytes * shape.query_rows();
+#ifdef BWAOPT_BSW_PAIR8_TEST
+                        ++pair8_accepted;
+#endif
+                        pair8_kernel(pair8_params, pairArray + i, seqBufRef, seqBufQer,
+                                     w, shape, rs, qs, h, f, hv);
+                        i += SIMD_WIDTH16;
+                        continue;
+                    }
+#ifdef BWAOPT_BSW_PAIR8_TEST
+                    ++pair8_capacity_rejected;
+#endif
+                }
+            }
+#ifdef BWAOPT_BSW_PAIR8_TEST
+            ++pair8_legacy_groups;
+#endif
+#endif
             int32_t j, k;
             uint16_t maxLen1 = 0;
             uint16_t maxLen2 = 0;

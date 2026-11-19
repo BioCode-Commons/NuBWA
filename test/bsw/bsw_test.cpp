@@ -115,6 +115,11 @@ static long bad_state = 0;
 static void compare_state(int bits, const char *where, long id)
 {
     if (bits == 0) return;
+#if __AVX512BW__ && !SORT_PAIRS && __has_include("bandedSWA_pair8.h")
+    // Paired groups use the SoA slots, leaving the legacy 16-bit DP buffers alone.
+    static const bool fallback_only = getenv("BSW_TEST_FALLBACK_ONLY") && atoi(getenv("BSW_TEST_FALLBACK_ONLY"));
+    if (bits == 16 && !fallback_only) return;
+#endif
     const void *f[2], *h[2], *v[2];
     size_t na = stock_run_bufs(bits, &f[0], &h[0], &v[0]);
     size_t nb = new_run_bufs(bits, &f[1], &h[1], &v[1]);

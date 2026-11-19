@@ -1,0 +1,385 @@
+#pragma once
+
+// Two adjacent AVX-512BW 16-bit groups with independent band state.
+// Include from bandedSWA.cpp only in the ordinary AVX-512BW wrapper.
+#include <algorithm>
+#include <cstring>
+#ifdef BWAOPT_BSW_PAIR8_TRACE
+#include "pair8_trace.h"
+#endif
+#include "kswv.h"
+
+static_assert(SIMD_WIDTH16 == 32 && DEFAULT_AMBIG == -1 && AMBIG == 4);
+
+#ifdef BWAOPT_BSW_PAIR8_TEST
+static thread_local uint64_t pair8_accepted, pair8_capacity_rejected, pair8_legacy_groups;
+
+extern "C" void bsw_pair8_test_routes(uint64_t *counts) {
+    counts[0] = pair8_accepted;
+    counts[1] = pair8_capacity_rejected;
+    counts[2] = pair8_legacy_groups;
+}
+#endif
+
+struct Pair8Shape {
+    int nr[2] = {};
+    int nc[2] = {};
+
+    int reference_rows() const { return std::max(nr[0], nr[1]) + 1; }
+    int query_rows() const { return std::max(nc[0], nc[1]) + 1; }
+    int horizontal_rows() const { return std::max(2, query_rows()); }
+    int second_slot_rows() const { return reference_rows() + 2 * query_rows() + horizontal_rows(); }
+};
+
+struct Pair8Half {
+    int nr, nc, beg, end, nbeg, nend;
+    int trim_end;
+    bool done;
+    __m512i head, tail, qlen, band, mlen, score, x, y, off, gtle;
+    __mmask32 live;
+};
+
+static inline __m512i pair8_join(__m256i a, __m256i b) {
+    return _mm512_inserti64x4(_mm512_castsi256_si512(a), b, 1);
+}
+static inline __m512i pair8_widen(__m512i a, int g) {
+    return _mm512_cvtepu8_epi16(g ? _mm512_extracti64x4_epi64(a, 1) : _mm512_castsi512_si256(a));
+}
+static inline __m512i pair8_pack(__m512i a, __m512i b) {
+    return pair8_join(_mm512_cvtusepi16_epi8(a), _mm512_cvtusepi16_epi8(b));
+}
+static inline __mmask64 pair8_mask(__mmask32 a, int g) { return uint64_t(a) << (32*g); }
+static inline __mmask32 pair8_nz(const uint8_t *h, const uint8_t *f, int col, int g) {
+    __m256i v = _mm256_or_si256(_mm256_load_si256((const __m256i *)(h+64*col+32*g)),
+                               _mm256_load_si256((const __m256i *)(f+64*col+32*g)));
+    return ~uint32_t(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, _mm256_setzero_si256())));
+}
+
+struct Pair8Row {
+    __m512i s, head, tail, qlen, match, mis, amb, oi, ei, od, ed;
+    __m512i e, h, mx, y, gs;
+    __mmask64 live, valid, gu;
+};
+
+template<bool BOTH, bool GS, bool AMB, bool SAME, bool TRIM = false>
+static inline void pair8_cols(Pair8Row &r, uint8_t *h, uint8_t *f, const uint8_t *q,
+                             int beg, int end, __mmask64 active, __mmask64 trim = 0) {
+    const __m512i one = _mm512_set1_epi8(1);
+    __m512i jv = _mm512_set1_epi8(beg);
+    __mmask64 le = _mm512_cmple_epu8_mask(r.head, jv);
+    __mmask64 in = le & _mm512_cmple_epu8_mask(jv, r.tail);
+    for (int j=beg; j<end; ++j) {
+        __m512i s2 = _mm512_load_si512(q+64*j);
+        __m512i j1 = _mm512_add_epi8(jv, one);
+        __mmask64 len = _mm512_cmple_epu8_mask(r.head, j1);
+        __mmask64 inn = len & _mm512_cmple_epu8_mask(j1, r.tail);
+        __mmask64 inb = le & _mm512_cmple_epu8_mask(j1, r.tail);
+        const __mmask64 old_state = inb | ~trim;
+        __m512i h00 = TRIM ? _mm512_maskz_loadu_epi8(old_state, h + 64*j) : _mm512_load_si512(h + 64*j);
+        __m512i f11 = TRIM ? _mm512_maskz_loadu_epi8(old_state, f + 64*j) : _mm512_load_si512(f + 64*j);
+        __mmask64 nz = _mm512_test_epi8_mask(h00, h00);
+        __m512i mc = _mm512_maskz_subs_epu8(nz, h00, r.mis);
+        __mmask64 eqm = nz;
+        if (AMB) {
+            __mmask64 am = _mm512_movepi8_mask(r.s) | _mm512_movepi8_mask(s2);
+            mc = _mm512_mask_subs_epu8(mc, nz & am, h00, r.amb);
+            eqm &= ~am;
+        }
+        __mmask64 eq = _mm512_mask_cmpeq_epi8_mask(eqm, r.s, s2);
+        mc = _mm512_mask_add_epi8(mc, eq, h00, r.match);
+        __m512i hn = _mm512_maskz_max_epu8(inn, _mm512_max_epu8(mc, r.e), f11);
+        __m512i mo = _mm512_subs_epu8(mc, r.oi);
+        __m512i en = _mm512_max_epu8(mo, _mm512_subs_epu8(r.e, r.ei));
+        if (!SAME) mo = _mm512_subs_epu8(mc, r.od);
+        __m512i fn = _mm512_maskz_max_epu8(in, mo, _mm512_subs_epu8(f11, r.ed));
+#ifdef BWAOPT_BSW_PAIR8_TRACE
+        pair8_check_cell(j,active,en,hn,fn,r.h);
+#endif
+        if (BOTH) {
+            _mm512_store_si512(f+64*j, fn);
+            _mm512_store_si512(h+64*j, r.h);
+        } else {
+            _mm512_mask_storeu_epi8(f+64*j, active, fn);
+            _mm512_mask_storeu_epi8(h+64*j, active, r.h);
+            inb &= active;
+        }
+        __mmask64 upd = _mm512_mask_cmpge_epu8_mask(inb, hn, r.mx);
+        r.y = _mm512_mask_mov_epi8(r.y, upd, j1);
+        r.mx = _mm512_mask_max_epu8(r.mx, inb, r.mx, hn);
+        if (GS) {
+            __mmask64 gm = r.live & active & _mm512_cmpeq_epi8_mask(j1, r.qlen)
+                         & _mm512_cmple_epu8_mask(j1, r.tail);
+            __mmask64 gu = gm & (~r.valid | _mm512_cmpge_epu8_mask(hn, r.gs));
+            r.gs = _mm512_mask_mov_epi8(r.gs, gu, hn);
+            r.gu |= gu; r.valid |= gm;
+        }
+        if (BOTH) { r.e=en; r.h=hn; }
+        else { r.e=_mm512_mask_mov_epi8(r.e, active, en); r.h=_mm512_mask_mov_epi8(r.h, active, hn); }
+        le=len; in=inn; jv=j1;
+    }
+}
+
+static int pair8_trim_end(const Pair8Half &s, __m512i prev_head, __m512i prev_tail) {
+    if (s.beg >= s.end ||
+        (_mm512_cmpeq_epi16_mask(prev_head, s.head) & _mm512_cmpeq_epi16_mask(prev_tail, s.tail)) == ~0u ||
+        _mm512_cmple_epi16_mask(s.head, _mm512_set1_epi16(s.beg)) == ~0u)
+        return s.beg;
+    // Heads are nonnegative. Reverse their unsigned order for a minpos reduction.
+    const __m256i m16 = _mm256_max_epi16(_mm512_castsi512_si256(s.head), _mm512_extracti64x4_epi64(s.head, 1));
+    const __m128i m8 = _mm_max_epi16(_mm256_castsi256_si128(m16), _mm256_extracti128_si256(m16, 1));
+    const __m128i reversed = _mm_xor_si128(m8, _mm_set1_epi16(0x7fff));
+    const int max_head = _mm_extract_epi16(_mm_minpos_epu16(reversed), 0) ^ 0x7fff;
+    return std::min(max_head, s.end);
+}
+
+template<bool AMB, bool SAME>
+static inline int pair8_trim_segment(Pair8Row &r, uint8_t *h, uint8_t *f, const uint8_t *q,
+                                     const Pair8Half *s, int beg, int end, int minq, __mmask64 active) {
+    // A half can finish trimming independently without changing either half's
+    // state. The recurrence still visits the same columns in each half.
+    int next = end;
+    __mmask64 trim = 0;
+    for (int g = 0; g < 2; ++g) {
+        const __mmask64 half = pair8_mask(~0u, g);
+        if ((active & half) && beg < s[g].trim_end) {
+            trim |= half;
+            next = std::min(next, s[g].trim_end);
+        }
+    }
+    if (!trim) return beg;
+    const int split = std::max(beg, std::min(next, minq));
+    if (active == ~uint64_t(0)) {
+        pair8_cols<true, false, AMB, SAME, true>(r, h, f, q, beg, split, active, trim);
+        pair8_cols<true, true, AMB, SAME, true>(r, h, f, q, split, next, active, trim);
+    } else {
+        pair8_cols<false, false, AMB, SAME, true>(r, h, f, q, beg, split, active, trim);
+        pair8_cols<false, true, AMB, SAME, true>(r, h, f, q, split, next, active, trim);
+    }
+    return next;
+}
+
+template<bool AMB, bool SAME>
+static void pair8_segments(Pair8Row &r, uint8_t *h, uint8_t *f, const uint8_t *q,
+                          Pair8Half *s, int minq) {
+    int edges[4] = {s[0].beg, s[0].end, s[1].beg, s[1].end};
+    std::sort(edges, edges+4);
+    for (int k=0; k<3; ++k) {
+        int b=edges[k], e=edges[k+1];
+        if (b>=e) continue;
+        __mmask64 active=0;
+        for (int g=0;g<2;++g) if (!s[g].done && b>=s[g].beg && e<=s[g].end)
+            active |= pair8_mask(~0u,g);
+        if (!active) continue;
+        while (b < e) {
+            const int next = pair8_trim_segment<AMB, SAME>(r, h, f, q, s, b, e, minq, active);
+            if (next == b) break;
+            b = next;
+        }
+        if (b == e) continue;
+        int split=std::max(b,std::min(e,minq));
+        if (active==~uint64_t(0)) {
+            pair8_cols<true,false,AMB,SAME>(r,h,f,q,b,split,active);
+            pair8_cols<true,true,AMB,SAME>(r,h,f,q,split,e,active);
+        } else {
+            pair8_cols<false,false,AMB,SAME>(r,h,f,q,b,split,active);
+            pair8_cols<false,true,AMB,SAME>(r,h,f,q,split,e,active);
+        }
+    }
+}
+
+static bool pair8_eligible(const int *p, const SeqPair *sp, int w, Pair8Shape &shape) {
+    // No generic arithmetic: all penalties fit bytes, and 16-bit boundary
+    // initialisation must not wrap. Row controls retain signed 16-bit math.
+    if (p[6]<0 || p[6]>127 || p[7]<0 || p[7]>127 || w<0 || w>32767) return false;
+    for (int k=0;k<4;k+=2)
+        if (p[k]<0 || p[k+1]<1 || int64_t(p[k])+p[k+1]>255) return false;
+    for (int l=0;l<64;++l) {
+        const SeqPair &a=sp[l];
+        if (a.len1<0 || a.len1>=32767 || a.len2<0 || a.len2>254 || a.h0<0 ||
+            int64_t(a.h0)+int64_t(std::min(a.len1,a.len2))*p[6]>255) return false;
+        shape.nr[l/32] = std::max(shape.nr[l/32], a.len1);
+        shape.nc[l/32] = std::max(shape.nc[l/32], a.len2);
+    }
+    for (int l=0;l<64;++l)
+        if (int64_t(sp[l].h0)-p[0]-int64_t(std::max(0,shape.nr[l/32]-1))*p[1]<-32768) return false;
+    return true;
+}
+
+template<bool QUERY>
+static bool pair8_fill(uint8_t *dst, int rows, const uint8_t *base, const SeqPair *p) {
+    const uint8_t *src[64];
+    int32_t len[64];
+    alignas(64) uint16_t len16[64];
+    int minlen = rows;
+    for (int lane = 0; lane < 64; ++lane) {
+        len[lane] = QUERY ? p[lane].len2 : p[lane].len1;
+        len16[lane] = len[lane];
+        src[lane] = len[lane] ? base + (QUERY ? p[lane].idq : p[lane].idr) : nullptr;
+        minlen = std::min(minlen, len[lane]);
+    }
+    kswv_soa::fill64(dst, rows, src, len, nullptr, 1, 255);
+    const __m512i pad = _mm512_set1_epi8(QUERY ? DUMMY2 : DUMMY1);
+    const __m512i len0 = _mm512_load_si512(len16);
+    const __m512i len1 = _mm512_load_si512(len16 + 32);
+    __mmask64 ambiguous = 0;
+    for (int row = 0; row < rows; ++row) {
+        if (!QUERY && row < minlen) continue;
+        __m512i v = _mm512_load_si512(dst + 64 * row);
+        if (row >= minlen) {
+            const __m512i index = _mm512_set1_epi16(row);
+            const __mmask64 padding = pair8_mask(_mm512_cmple_epu16_mask(len0, index), 0)
+                                    | pair8_mask(_mm512_cmple_epu16_mask(len1, index), 1);
+            v = _mm512_mask_mov_epi8(v, padding, pad);
+            _mm512_store_si512(dst + 64 * row, v);
+        }
+        if (QUERY) ambiguous |= _mm512_cmpeq_epi8_mask(v, _mm512_set1_epi8(-1));
+    }
+    return ambiguous != 0;
+}
+
+static void pair8_boundaries(const int *par, const Pair8Half *s, uint8_t *h, uint8_t *f, uint8_t *hv) {
+    const __m512i seed = pair8_pack(s[0].score, s[1].score);
+    const __m512i ed = _mm512_set1_epi8(par[1]);
+    const __m512i ei = _mm512_set1_epi8(par[3]);
+    const int nr = std::max(s[0].nr, s[1].nr);
+    const int nc = std::max(s[0].nc, s[1].nc);
+    _mm512_store_si512(hv, seed);
+    __m512i v = _mm512_subs_epu8(seed, _mm512_set1_epi8(par[0]));
+    for (int row = 1; row <= nr; ++row) {
+        v = _mm512_subs_epu8(v, ed);
+        const __mmask64 terminal = pair8_mask(s[0].nr == row ? ~0u : 0u, 0)
+                                 | pair8_mask(s[1].nr == row ? ~0u : 0u, 1);
+        _mm512_store_si512(hv + 64 * row, _mm512_mask_mov_epi8(v, terminal, _mm512_set1_epi8(DUMMY1)));
+    }
+    _mm512_store_si512(h, seed);
+    v = _mm512_subs_epu8(seed, _mm512_set1_epi8(par[2] + par[3]));
+    _mm512_store_si512(h + 64, v);
+    for (int col = 2; col <= nc; ++col) {
+        v = _mm512_subs_epu8(v, ei);
+        const __mmask64 terminal = pair8_mask(s[0].nc == col ? ~0u : 0u, 0)
+                                 | pair8_mask(s[1].nc == col ? ~0u : 0u, 1);
+        _mm512_store_si512(h + 64 * col, _mm512_maskz_mov_epi8(~terminal, v));
+    }
+    // Both halves' terminal F[ncol] are part of the cleared rectangle.
+    memset(f, 0, (nc + 1) * 64);
+}
+
+static void pair8_kernel(const int *par, SeqPair *p, const uint8_t *ref, const uint8_t *qer,
+                         int w, const Pair8Shape &shape, uint8_t *rs, uint8_t *qs,
+                         uint8_t *h, uint8_t *f, uint8_t *hv) {
+    const __m512i zero=_mm512_setzero_si512(), one=_mm512_set1_epi16(1), two=_mm512_set1_epi16(2);
+    Pair8Half s[2];
+    int minq=254;
+    for (int g=0;g<2;++g) {
+        auto &a=s[g]; a.nr=shape.nr[g]; a.nc=shape.nc[g]; a.done=false; a.nbeg=0;
+        a.nend=a.nc;
+        alignas(64) uint16_t ql[32],ba[32],ml[32],sc[32];
+        for (int l=0;l<32;++l) {
+            int lane=32*g+l; const auto &t=p[lane];
+            ql[l]=t.len2; sc[l]=t.h0;
+            int qi=uint16_t(int64_t(t.len2)*par[6]+par[5]-par[2]);
+            int qd=uint16_t(int64_t(t.len2)*par[6]+par[5]-par[0]);
+            ba[l]=std::min(w,std::min(std::max(1,qi/par[3]+1),std::max(1,qd/par[1]+1)));
+            ml[l]=std::min<uint16_t>(uint16_t(ql[l]+ba[l]),t.len1);
+            minq=std::min(minq,t.len2-1);
+        }
+        a.qlen=_mm512_load_si512(ql); a.band=_mm512_load_si512(ba); a.mlen=_mm512_load_si512(ml);
+        a.head=zero; a.tail=a.qlen; a.score=_mm512_load_si512(sc);
+        a.x=a.y=a.off=a.gtle=zero; a.live=~0u;
+    }
+    pair8_fill<false>(rs, shape.reference_rows(), ref, p);
+    const bool qamb = pair8_fill<true>(qs, shape.query_rows(), qer, p);
+    pair8_boundaries(par, s, h, f, hv);
+    Pair8Row r;
+    r.qlen=pair8_pack(s[0].qlen,s[1].qlen); r.match=_mm512_set1_epi8(par[6]);
+    r.mis=_mm512_set1_epi8(par[7]); r.amb=_mm512_set1_epi8(1);
+    r.oi=_mm512_set1_epi8(par[2]+par[3]); r.ei=_mm512_set1_epi8(par[3]);
+    r.od=_mm512_set1_epi8(par[0]+par[1]); r.ed=_mm512_set1_epi8(par[1]);
+    r.gs=zero; r.valid=0;
+    for (int i=0;i<std::max(s[0].nr,s[1].nr);++i) {
+#ifdef BWAOPT_BSW_PAIR8_TRACE
+        pair8_check_row=i;
+#endif
+        __m512i iv=_mm512_set1_epi16(i), i1=_mm512_set1_epi16(i+1);
+        r.e=r.h=r.mx=r.y=zero; r.live=r.gu=0;
+        for (int g=0;g<2;++g) {
+            auto &a=s[g];
+            if (i>=a.nr) a.done=true;
+            if (a.done) { a.beg=a.end=0; continue; }
+            a.beg=std::max(a.nbeg,i-w); a.end=std::min(a.nend,std::min(i+w+1,a.nc));
+            __m512i ph=a.head, pt=a.tail;
+            a.head=_mm512_max_epi16(a.head,_mm512_sub_epi16(iv,a.band));
+            a.tail=_mm512_min_epu16(a.qlen,_mm512_min_epu16(a.tail,_mm512_add_epi16(i1,a.band)));
+            a.trim_end = pair8_trim_end(a, ph, pt);
+            a.live &= ~(_mm512_cmpgt_epi16_mask(i1,a.mlen)|_mm512_cmpge_epi16_mask(a.head,a.tail));
+            r.live |= pair8_mask(a.live,g);
+            if (a.beg==0) {
+                __mmask32 in=_mm512_cmple_epi16_mask(a.head,zero)&_mm512_cmple_epi16_mask(zero,a.tail);
+                r.h=_mm512_mask_mov_epi8(r.h,pair8_mask(in,g),_mm512_load_si512(hv+64*(i+1)));
+            }
+        }
+        if (s[0].done && s[1].done) break;
+        r.head=pair8_pack(s[0].head,s[1].head); r.tail=pair8_pack(s[0].tail,s[1].tail);
+        r.s=_mm512_load_si512(rs+64*i);
+        bool amb=qamb || _mm512_movepi8_mask(r.s);
+        bool same=par[0]+par[1]==par[2]+par[3];
+        if (amb) { if (same) pair8_segments<true,true>(r,h,f,qs,s,minq); else pair8_segments<true,false>(r,h,f,qs,s,minq); }
+        else { if (same) pair8_segments<false,true>(r,h,f,qs,s,minq); else pair8_segments<false,false>(r,h,f,qs,s,minq); }
+        for (int g=0;g<2;++g) {
+            auto &a=s[g]; if (a.done) continue;
+            // If the scalar band reaches ncol, the empty row below finishes
+            // this half before the next row could put beg beyond ncol.
+            int end=std::max(a.beg,a.end);
+            _mm512_mask_storeu_epi8(h+64*end,pair8_mask(~0u,g),r.h);
+            _mm512_mask_storeu_epi8(f+64*end,pair8_mask(~0u,g),zero);
+#ifdef BWAOPT_BSW_PAIR8_TRACE
+            pair8_check_snapshot(i,a.nc,g,h,f);
+#endif
+            a.gtle=_mm512_mask_mov_epi16(a.gtle,__mmask32(r.gu>>(32*g)),i1);
+            __m512i mx=pair8_widen(r.mx,g), yy=pair8_widen(r.y,g);
+            __mmask32 nz=_mm512_test_epi16_mask(mx,mx);
+            if (!nz) { a.done=true; continue; }
+            a.live &= nz;
+            __m512i old=a.score;
+            a.score=_mm512_mask_max_epi16(a.score,a.live,a.score,mx);
+            __mmask32 up=_mm512_cmpgt_epi16_mask(a.score,old);
+            a.x=_mm512_mask_mov_epi16(a.x,up,i1); a.y=_mm512_mask_mov_epi16(a.y,up,yy);
+            a.off=_mm512_mask_max_epi16(a.off,up,a.off,_mm512_abs_epi16(_mm512_sub_epi16(yy,i1)));
+            __m512i di=_mm512_sub_epi16(i1,a.x), dj=_mm512_sub_epi16(yy,a.y);
+            __m512i d=_mm512_mask_blend_epi16(_mm512_cmpgt_epi16_mask(di,dj),
+                _mm512_sub_epi16(dj,di),_mm512_sub_epi16(di,dj));
+            // The 16-bit kernel's z-drop does not multiply this distance by e.
+            __m512i zd=_mm512_sub_epi16(_mm512_sub_epi16(a.score,mx),d);
+            a.live &= ~_mm512_cmpgt_epi16_mask(zd,_mm512_set1_epi16(par[4]));
+            int j;
+            for (j=a.beg;j<a.end;++j) { if (pair8_nz(h,f,j,g)) break; a.nbeg=j; }
+            for (j=a.end;j>=a.beg;--j) if (pair8_nz(h,f,j,g)) break;
+            a.nend=std::min(j+2,a.nc);
+            __m512i fn=_mm512_set1_epi16(a.nend); __mmask32 need=a.live;
+            for (j=a.nbeg;j<a.nend && need;++j) {
+                __mmask32 nz=pair8_nz(h,f,j,g);
+                fn=_mm512_mask_mov_epi16(fn,need&nz,_mm512_set1_epi16(j)); need &= ~nz;
+            }
+            a.head=_mm512_mask_mov_epi16(a.head,a.live&_mm512_cmpgt_epi16_mask(fn,_mm512_set1_epi16(a.nbeg)),fn);
+            __m512i ln=_mm512_set1_epi16(a.nbeg-1); need=a.live;
+            for (j=a.nend;j>=a.nbeg && need;--j) {
+                __mmask32 nz=pair8_nz(h,f,j,g);
+                ln=_mm512_mask_mov_epi16(ln,need&nz,_mm512_set1_epi16(j)); need &= ~nz;
+            }
+            __m512i ix=_mm512_mask_mov_epi16(a.tail,a.live&_mm512_cmplt_epi16_mask(ln,_mm512_set1_epi16(a.nend)),ln);
+            a.tail=_mm512_min_epi16(_mm512_add_epi16(ix,two),a.qlen);
+        }
+    }
+    for (int g=0;g<2;++g) {
+        auto &a=s[g]; alignas(64) int16_t out[7][32];
+        _mm512_store_si512(out[0],a.score); _mm512_store_si512(out[1],a.x); _mm512_store_si512(out[2],a.y);
+        _mm512_store_si512(out[3],a.off); _mm512_store_si512(out[4],a.gtle);
+        __m512i gs=pair8_widen(r.gs,g);
+        gs=_mm512_mask_mov_epi16(_mm512_set1_epi16(-1),__mmask32(r.valid>>(32*g)),gs);
+        _mm512_store_si512(out[5],gs);
+        for (int l=0;l<32;++l) {
+            auto &t=p[g*32+l]; t.score=out[0][l];t.tle=out[1][l];t.qle=out[2][l];
+            t.max_off=out[3][l];t.gtle=out[4][l];t.gscore=out[5][l];
+        }
+    }
+}
