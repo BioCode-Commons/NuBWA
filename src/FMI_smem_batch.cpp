@@ -201,10 +201,14 @@ thread_local SmemScratch tls_smem;
 #define PF_LINE(cp, idx) _mm_prefetch((const char *)(&(cp)[(idx) >> CP_SHIFT]), _MM_HINT_T0)
 
 /* Work counters for analysis builds (-DSMEM_STATS); compiled out otherwise. */
-enum { ST_ITEMS, ST_FWDC, ST_BWDSTEP, ST_BWDOPS, ST_BWDLINES, ST_SEEDF, ST_N };
+enum { ST_ITEMS, ST_FWDC, ST_BWDSTEP, ST_BWDOPS, ST_BWDLINES, ST_SEEDF,
+       ST_FWD_SINGLETON, ST_FWD_SINGLE_MATCH, ST_FWD_SINGLE_SENTINEL, ST_N };
 #ifdef SMEM_STATS
 static std::atomic<uint64_t> g_smem_st[3][ST_N];
-static const char *st_names[ST_N] = {"items", "fwd_computed", "bwd_steps", "bwd_ops", "bwd_distinct_lines", "seed_fwd_computed"};
+static const char *st_names[ST_N] = {
+    "items", "fwd_computed", "bwd_steps", "bwd_ops", "bwd_distinct_lines", "seed_fwd_computed",
+    "fwd_singletons", "fwd_singleton_matches", "fwd_singleton_sentinel"
+};
 static void smem_stats_print()
 {
     for (int k = 0; k < 3; k++) {
@@ -465,6 +469,27 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         }
         return true;
     };
+    auto fwdExtend = [&](SMEM interval, int a) SMEM_INLINE {
+        if constexpr (KIND == KIND_ALLPOS) {
+            if (interval.s == 1) {
+                STAT(ST_FWD_SINGLETON, 1);
+                STAT(ST_FWD_SINGLE_SENTINEL, interval.k == sentinel_index);
+                const CP_OCC &checkpoint = cp[interval.k >> CP_SHIFT];
+                const int offset = interval.k & CP_MASK;
+                const uint64_t bits = checkpoint.one_hot_bwt_str[a];
+                if ((bits >> (CP_MASK - offset)) & 1) {
+                    // The sole row matched, so the opposite start stays put.
+                    STAT(ST_FWD_SINGLE_MATCH, 1);
+                    interval.k = count[a] + checkpoint.cp_count[a] +
+                        _mm_countbits_64(bits & one_hot_mask_array[offset]);
+                    return interval;
+                }
+            }
+        }
+        SMEM extended;
+        BWD_EXT_INLINE(extended, interval, a);
+        return extended;
+    };
     auto fwdStep = [&](SmemSlot &t) SMEM_INLINE -> bool {
         const uint8_t *q = enc_qdb + t.offset;
         STAT(ST_FWDC, 1);
@@ -475,8 +500,7 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             // Forward extension is backward extension with the BWT of reverse complement
             smem_.k = t.smem.l;
             smem_.l = t.smem.k;
-            SMEM newSmem_;
-            BWD_EXT_INLINE(newSmem_, smem_, 3 - a);
+            SMEM newSmem_ = fwdExtend(smem_, 3 - a);
             SMEM newSmem = newSmem_;
             newSmem.k = newSmem_.l;
             newSmem.l = newSmem_.k;
