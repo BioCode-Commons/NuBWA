@@ -129,19 +129,21 @@ void memoryAlloc(ktp_aux_t *aux, worker_t &w, int32_t nreads, int32_t nthreads)
 
     /* SWA mem allocation */
     int64_t wsize = BATCH_SIZE * SEEDS_PER_READ;
+    // Sequence storage grows to fit each block; pair metadata keeps its own capacity.
+    const int64_t seq_capacity = BATCH_SIZE * AVG_SEEDS_PER_READ;
     for(int l=0; l<nthreads; l++)
     {
         w.mmc.seqBufLeftRef[l*CACHE_LINE]  = (uint8_t *)
-            _mm_malloc(wsize * MAX_SEQ_LEN_REF * sizeof(int8_t) + MAX_LINE_LEN, 64);
+            _mm_malloc(seq_capacity * MAX_SEQ_LEN_REF * sizeof(int8_t) + MAX_LINE_LEN, 64);
         w.mmc.seqBufLeftQer[l*CACHE_LINE]  = (uint8_t *)
-            _mm_malloc(wsize * MAX_SEQ_LEN_QER * sizeof(int8_t) + MAX_LINE_LEN, 64);
+            _mm_malloc(seq_capacity * MAX_SEQ_LEN_QER * sizeof(int8_t) + MAX_LINE_LEN, 64);
         w.mmc.seqBufRightRef[l*CACHE_LINE] = (uint8_t *)
-            _mm_malloc(wsize * MAX_SEQ_LEN_REF * sizeof(int8_t) + MAX_LINE_LEN, 64);
+            _mm_malloc(seq_capacity * MAX_SEQ_LEN_REF * sizeof(int8_t) + MAX_LINE_LEN, 64);
         w.mmc.seqBufRightQer[l*CACHE_LINE] = (uint8_t *)
-            _mm_malloc(wsize * MAX_SEQ_LEN_QER * sizeof(int8_t) + MAX_LINE_LEN, 64);
+            _mm_malloc(seq_capacity * MAX_SEQ_LEN_QER * sizeof(int8_t) + MAX_LINE_LEN, 64);
 
-        w.mmc.wsize_buf_ref[l*CACHE_LINE] = wsize * MAX_SEQ_LEN_REF;
-        w.mmc.wsize_buf_qer[l*CACHE_LINE] = wsize * MAX_SEQ_LEN_QER;
+        w.mmc.wsize_buf_ref[l*CACHE_LINE] = seq_capacity * MAX_SEQ_LEN_REF;
+        w.mmc.wsize_buf_qer[l*CACHE_LINE] = seq_capacity * MAX_SEQ_LEN_QER;
 
         assert(w.mmc.seqBufLeftRef[l*CACHE_LINE]  != NULL);
         assert(w.mmc.seqBufLeftQer[l*CACHE_LINE]  != NULL);
@@ -163,8 +165,8 @@ void memoryAlloc(ktp_aux_t *aux, worker_t &w, int32_t nreads, int32_t nthreads)
     }
 
 
-    allocMem = (wsize * MAX_SEQ_LEN_REF * sizeof(int8_t) + MAX_LINE_LEN) * opt->n_threads * 2+
-        (wsize * MAX_SEQ_LEN_QER * sizeof(int8_t) + MAX_LINE_LEN) * opt->n_threads  * 2 +
+    allocMem = (seq_capacity * MAX_SEQ_LEN_REF * sizeof(int8_t) + MAX_LINE_LEN) * opt->n_threads * 2+
+        (seq_capacity * MAX_SEQ_LEN_QER * sizeof(int8_t) + MAX_LINE_LEN) * opt->n_threads  * 2 +
         wsize * sizeof(SeqPair) * opt->n_threads * 3;
     fprintf(stderr, "2. Memory pre-allocation for BSW: %0.4lf MB\n", allocMem/1e6);
 

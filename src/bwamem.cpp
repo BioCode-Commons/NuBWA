@@ -37,6 +37,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "kstring.h"
 #include <pthread.h>
 #include "mech_scratch.h"
+#include "bsw_buffer.h"
 #include <atomic>
 #include <optional>
 #include <climits>
@@ -3397,43 +3398,19 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                     sp.idq = leftQerOffset;
                     sp.idr = leftRefOffset;
 
-                    leftQerOffset += s->qbeg;
-                    if (leftQerOffset >= *wsize_buf_qer)
-                    {
-                        fprintf(stderr, "[%0.4d] Re-allocating (doubling) seqBufQers in %s (left)\n",
-                                tid, __func__);
-                        int64_t tmp = *wsize_buf_qer;
-                        *wsize_buf_qer *= 2;
-                        assert(*wsize_buf_qer > leftQerOffset);
-                        
-                        uint8_t *seqBufQer_ = (uint8_t*)
-                            _mm_realloc(seqBufLeftQer, tmp, *wsize_buf_qer, sizeof(uint8_t));
-                        mmc->seqBufLeftQer[tid*CACHE_LINE] = seqBufLeftQer = seqBufQer_;
-
-                        seqBufQer_ = (uint8_t*)
-                            _mm_realloc(seqBufRightQer, tmp, *wsize_buf_qer, sizeof(uint8_t));
-                        mmc->seqBufRightQer[tid*CACHE_LINE] = seqBufRightQer = seqBufQer_;
-                    }
+                    leftQerOffset = bsw_buffer_end(leftQerOffset, s->qbeg);
+                    bsw_grow_buffers(seqBufLeftQer, seqBufRightQer, *wsize_buf_qer, leftQerOffset);
+                    mmc->seqBufLeftQer[tid*CACHE_LINE] = seqBufLeftQer;
+                    mmc->seqBufRightQer[tid*CACHE_LINE] = seqBufRightQer;
 
                     uint8_t *qs = seqBufLeftQer + sp.idq;
                     for (int i = 0; i < s->qbeg; ++i) qs[i] = query[s->qbeg - 1 - i];
 
                     tmp = s->rbeg - rmax[0];
-                    leftRefOffset += tmp;
-                    if (leftRefOffset >= *wsize_buf_ref)
-                    {
-                        fprintf(stderr, "[%0.4d] Re-allocating (doubling) seqBufRefs in %s (left)\n",
-                                tid, __func__);
-                        int64_t tmp = *wsize_buf_ref;
-                        *wsize_buf_ref *= 2;
-                        uint8_t *seqBufRef_ = (uint8_t*)
-                            _mm_realloc(seqBufLeftRef, tmp, *wsize_buf_ref, sizeof(uint8_t));
-                        mmc->seqBufLeftRef[tid*CACHE_LINE] = seqBufLeftRef = seqBufRef_;
-
-                        seqBufRef_ = (uint8_t*)
-                            _mm_realloc(seqBufRightRef, tmp, *wsize_buf_ref, sizeof(uint8_t));
-                        mmc->seqBufRightRef[tid*CACHE_LINE] = seqBufRightRef = seqBufRef_;
-                    }
+                    leftRefOffset = bsw_buffer_end(leftRefOffset, tmp);
+                    bsw_grow_buffers(seqBufLeftRef, seqBufRightRef, *wsize_buf_ref, leftRefOffset);
+                    mmc->seqBufLeftRef[tid*CACHE_LINE] = seqBufLeftRef;
+                    mmc->seqBufRightRef[tid*CACHE_LINE] = seqBufRightRef;
 
                     uint8_t *rs = seqBufLeftRef + sp.idr;
                     for (int64_t i = 0; i < tmp; ++i) rs[i] = rseq[tmp - 1 - i]; //seq1
@@ -3499,39 +3476,15 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                     sp.idq = rightQerOffset;
                     sp.idr = rightRefOffset;
 
-                    rightQerOffset += sp.len2;
-                    if (rightQerOffset >= *wsize_buf_qer)
-                    {
-                        fprintf(stderr, "[%0.4d] Re-allocating (doubling) seqBufQers in %s (right)\n",
-                                tid, __func__);
-                        int64_t tmp = *wsize_buf_qer;
-                        *wsize_buf_qer *= 2;
-                        assert(*wsize_buf_qer > rightQerOffset);
-                        
-                        uint8_t *seqBufQer_ = (uint8_t*)
-                            _mm_realloc(seqBufLeftQer, tmp, *wsize_buf_qer, sizeof(uint8_t));
-                        mmc->seqBufLeftQer[tid*CACHE_LINE] = seqBufLeftQer = seqBufQer_;
+                    rightQerOffset = bsw_buffer_end(rightQerOffset, sp.len2);
+                    bsw_grow_buffers(seqBufLeftQer, seqBufRightQer, *wsize_buf_qer, rightQerOffset);
+                    mmc->seqBufLeftQer[tid*CACHE_LINE] = seqBufLeftQer;
+                    mmc->seqBufRightQer[tid*CACHE_LINE] = seqBufRightQer;
 
-                        seqBufQer_ = (uint8_t*)
-                            _mm_realloc(seqBufRightQer, tmp, *wsize_buf_qer, sizeof(uint8_t));
-                        mmc->seqBufRightQer[tid*CACHE_LINE] = seqBufRightQer = seqBufQer_;
-                    }
-
-                    rightRefOffset += sp.len1;
-                    if (rightRefOffset >= *wsize_buf_ref)
-                    {
-                        fprintf(stderr, "[%0.4d] Re-allocating (doubling) seqBufRefs in %s (right)\n",
-                                tid, __func__);
-                        int64_t tmp = *wsize_buf_ref;
-                        *wsize_buf_ref *= 2;
-                        uint8_t *seqBufRef_ = (uint8_t*)
-                            _mm_realloc(seqBufLeftRef, tmp, *wsize_buf_ref, sizeof(uint8_t));
-                        mmc->seqBufLeftRef[tid*CACHE_LINE] = seqBufLeftRef = seqBufRef_;
-
-                        seqBufRef_ = (uint8_t*)
-                            _mm_realloc(seqBufRightRef, tmp, *wsize_buf_ref, sizeof(uint8_t));
-                        mmc->seqBufRightRef[tid*CACHE_LINE] = seqBufRightRef = seqBufRef_;
-                    }
+                    rightRefOffset = bsw_buffer_end(rightRefOffset, sp.len1);
+                    bsw_grow_buffers(seqBufLeftRef, seqBufRightRef, *wsize_buf_ref, rightRefOffset);
+                    mmc->seqBufLeftRef[tid*CACHE_LINE] = seqBufLeftRef;
+                    mmc->seqBufRightRef[tid*CACHE_LINE] = seqBufRightRef;
 
                     tprof[PE23][tid] += sp.len1 + sp.len2;
 
