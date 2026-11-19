@@ -44,6 +44,7 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
 #include <unistd.h>
 #endif
 #ifdef BWAOPT_EXPERIMENTAL
+#include <new>
 #include "repeat_prefix.h"
 #endif
 
@@ -569,8 +570,8 @@ void FMI_search::load_index(int nthreads)
 #ifdef BWAOPT_EXPERIMENTAL
     if (const char *sidecar = getenv("BWAOPT_REPEAT_PREFIX"); sidecar && *sidecar) {
         struct stat identity;
-        auto *annotation = new repeat_prefix::Annotation;
-        if (!fstat(fileno(cpstream), &identity) &&
+        auto *annotation = new (std::nothrow) repeat_prefix::Annotation;
+        if (annotation && !fstat(fileno(cpstream), &identity) &&
             annotation->load(sidecar, reference_seq_len, sentinel_index, identity)) {
             repeat_annotation = annotation;
             fprintf(stderr, "[REPEAT-PREFIX] enabled %s\n", sidecar);

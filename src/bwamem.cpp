@@ -31,6 +31,8 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "bwamem.h"
 #include "p5_counters.h"
 #include "ksort_exact.h"
+#include <memory>
+#include <new>
 #include <vector>
 #include "FMI_search.h"
 #include "memcpy_bwamem.h"
@@ -1226,10 +1228,15 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
     // fprintf(stderr, "num_smem1: %d\n", num_smem1);
     int64_t mem_lim = 0;
 #ifdef BWAOPT_EXPERIMENTAL
-    static thread_local std::vector<int64_t> repeat_parents;
-    const bool repeat = !use_stock && fmi->repeat_reseed_enabled();
-    if (repeat) repeat_parents.clear();
     const uint64_t gather_start = __rdtsc();
+    constexpr int64_t max_repeat_parents = 16384;
+    static thread_local std::unique_ptr<int64_t[]> repeat_parents;
+    bool repeat = !use_stock && fmi->repeat_reseed_enabled() &&
+                  num_smem1 <= max_repeat_parents;
+    if (repeat && !repeat_parents) {
+        repeat_parents.reset(new (std::nothrow) int64_t[max_repeat_parents]);
+        repeat = bool(repeat_parents);
+    }
 #endif
     for (int64_t i=0; i<num_smem1; i++)
     {
@@ -1249,7 +1256,7 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
 
         min_intv_ar[pos] = p->s + 1;
 #ifdef BWAOPT_EXPERIMENTAL
-        if (repeat) repeat_parents.push_back(i);
+        if (repeat) repeat_parents[pos] = i;
 #endif
         pos ++;
         // mem_lim += seq_[p->rid].l_seq;
@@ -1305,7 +1312,7 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
         fmi->getSMEMsOnePosRepeat(enc_qdb, query_pos_ar, min_intv_ar, rid, pos,
                                   seq_, query_cum_len_ar, max_readlength,
                                   opt->min_seed_len, matchArray + num_smem1, &num_smem2,
-                                  matchArray, repeat_parents.data());
+                                  matchArray, repeat_parents.get());
 #endif
     else
         fmi->getSMEMsOnePosBatched(enc_qdb, query_pos_ar, min_intv_ar, rid, pos,

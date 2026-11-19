@@ -1,10 +1,12 @@
 #ifndef BWAOPT_REPEAT_PREFIX_H
 #define BWAOPT_REPEAT_PREFIX_H
 
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
 #include <immintrin.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -72,16 +74,63 @@ public:
 };
 
 class Annotation {
-    Mapping mapping_;
+    int fd_ = -1;
+    uint8_t *payload_ = nullptr;
+    size_t bytes_ = 0;
     const uint64_t *marks_ = nullptr;
     const uint8_t *directory_ = nullptr;
     uint64_t rows_ = 0;
 
+    bool read_exact(void *buffer, size_t count) const {
+        auto *data = static_cast<uint8_t *>(buffer);
+        while (count) {
+            const ssize_t size = read(fd_, data, count);
+            if (size < 0 && errno == EINTR) continue;
+            if (size <= 0) return false;
+            data += size;
+            count -= size;
+        }
+        return true;
+    }
+
+    bool valid_layout() const {
+        const uint64_t last = 2 * (rows_ - 1);
+        if ((marks_[last / 64] >> (last % 64)) != 1) return false;
+        uint64_t word = 0, rank_before = 0;
+        for (uint64_t pos = 0; pos < rows_; pos += step) {
+            const uint8_t length = directory_[pos / step];
+            const uint64_t bit = 2 * pos + length;
+            if (pos + length >= rows_ || bit / 64 < word) return false;
+            while (word < bit / 64)
+                rank_before += __builtin_popcountll(marks_[word++]);
+            const uint64_t selected = uint64_t(1) << (bit % 64);
+            if (!(marks_[word] & selected) ||
+                rank_before + __builtin_popcountll(marks_[word] & (selected - 1)) != pos)
+                return false;
+        }
+        const uint64_t end = words(rows_);
+        while (word < end) rank_before += __builtin_popcountll(marks_[word++]);
+        return rank_before == rows_;
+    }
+
 public:
+    Annotation() = default;
+    Annotation(const Annotation &) = delete;
+    Annotation &operator=(const Annotation &) = delete;
+    ~Annotation() {
+        if (payload_) munmap(payload_, bytes_);
+        if (fd_ >= 0) close(fd_);
+    }
+
     bool load(const char *path, uint64_t rows, uint64_t sentinel, const struct stat &s) {
-        if (!mapping_.open(path) || mapping_.size() < sizeof(Header)) return false;
+        if (!rows || rows > 0x7fffffffffULL || sentinel >= rows || fd_ != -1) return false;
+        fd_ = ::open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        if (fd_ < 0 || flock(fd_, LOCK_SH | LOCK_NB)) return false;
+        struct stat source;
         Header h;
-        memcpy(&h, mapping_.data(), sizeof(h));
+        if (fstat(fd_, &source) || !S_ISREG(source.st_mode) ||
+            source.st_size < int64_t(sizeof(h)) || !read_exact(&h, sizeof(h)))
+            return false;
         const auto identity = IndexIdentity::from(s);
         if (memcmp(h.format, magic, sizeof(h.format)) != 0 ||
             h.format_version != version || h.endian != 0x0807060504030201ULL ||
@@ -89,13 +138,23 @@ public:
             h.sample_step != step || memcmp(&h.index, &identity, sizeof(identity)) != 0)
             return false;
         const uint64_t payload_size = words(rows) * 8 + samples(rows);
-        if (mapping_.size() - sizeof(Header) != payload_size) return false;
-        const uint8_t *payload = mapping_.data() + sizeof(Header);
-        if (crc32_z(0, payload, payload_size) != h.payload_crc) return false;
-        marks_ = reinterpret_cast<const uint64_t *>(payload);
-        directory_ = payload + words(rows) * 8;
+        if (payload_size > SIZE_MAX || uint64_t(source.st_size) - sizeof(h) != payload_size)
+            return false;
+
+        // Seal a private snapshot so a subsequently replaced or truncated
+        // file cannot alter values or fault a live annotation reader.
+        void *memory = mmap(nullptr, payload_size, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (memory == MAP_FAILED) return false;
+        payload_ = static_cast<uint8_t *>(memory);
+        bytes_ = payload_size;
+        if (!read_exact(payload_, bytes_) || crc32_z(0, payload_, bytes_) != h.payload_crc ||
+            mprotect(payload_, bytes_, PROT_READ))
+            return false;
+        marks_ = reinterpret_cast<const uint64_t *>(payload_);
+        directory_ = payload_ + words(rows) * 8;
         rows_ = rows;
-        return true;
+        return valid_layout();
     }
 
     void prefetch(uint64_t pos) const {
@@ -113,15 +172,19 @@ public:
         uint64_t sampled = pos & ~(step - 1);
         unsigned remaining = pos - sampled;
         uint64_t bit = 2 * sampled + directory_[sampled / step];
-        if (!remaining) return bit;
+        if (bit >= 2 * rows_) return 2 * rows_;
         uint64_t word = bit >> 6;
         uint64_t candidates = marks_[word] & (~uint64_t(0) << (bit & 63));
+        if (!(candidates & (uint64_t(1) << (bit & 63)))) return 2 * rows_;
+        if (!remaining) return bit;
+        constexpr uint64_t select_words = 1 + (2 * (step - 1) + cap + 63) / 64;
+        const uint64_t beyond = word + select_words;
         for (;;) {
             unsigned in_word = __builtin_popcountll(candidates);
             if (remaining < in_word) break;
             remaining -= in_word;
             ++word;
-            if (word == words(rows_)) return 2 * rows_;
+            if (word == beyond || word == words(rows_)) return 2 * rows_;
             candidates = marks_[word];
         }
 #if defined(__BMI2__)
@@ -137,13 +200,15 @@ public:
         --bit;
         uint64_t word = bit >> 6;
         uint64_t candidates = marks_[word] & (~uint64_t(0) >> (63 - (bit & 63)));
-        while (!candidates && word)
+        const uint64_t word_limit = (cap + 1 + 63) / 64;
+        const uint64_t first = word >= word_limit ? word - word_limit : 0;
+        while (!candidates && word != first)
             candidates = marks_[--word];
         return candidates ? 64 * word + 63 - __builtin_clzll(candidates) : 2 * rows_;
     }
 
     int value(uint64_t pos, uint64_t bit) const {
-        return bit >= 2 * pos && bit - 2 * pos <= cap && bit < 2 * rows_
+        return bit >= 2 * pos && bit - 2 * pos <= cap && bit - pos < rows_
             ? int(bit - 2 * pos) : -1;
     }
 };
