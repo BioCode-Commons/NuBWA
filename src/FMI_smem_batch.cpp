@@ -56,6 +56,7 @@
 #include <algorithm>
 #include <atomic>
 #include <mutex>
+#include <type_traits>
 #include "FMI_search.h"
 
 // The SIMD occurrence count needs AVX-512BW (512-bit vpshufb/vpsadbw); other
@@ -287,6 +288,42 @@ static inline SMEM bwd_ext_simd(const CP_OCC *, const uint64_t *, const int64_t 
     return smem;
 }
 #endif
+
+static inline int64_t checkpoint_rank(const CP_OCC &line, uint64_t mask, int base)
+{
+    return line.cp_count[base] + _mm_countbits_64(line.one_hot_bwt_str[base] & mask);
+}
+
+template<int BASE>
+static inline SMEM bwd_ext_rank(const CP_OCC *cp_occ, const uint64_t *masks,
+                                const int64_t *count, int64_t sentinel_index, SMEM smem)
+{
+    const int64_t sp = smem.k;
+    const int64_t ep = sp + smem.s;
+    const CP_OCC &start = cp_occ[sp >> CP_SHIFT];
+    const CP_OCC &end = cp_occ[ep >> CP_SHIFT];
+    const uint64_t start_mask = masks[sp & CP_MASK];
+    const uint64_t end_mask = masks[ep & CP_MASK];
+    const int64_t start_rank = checkpoint_rank(start, start_mask, BASE);
+    const int64_t size = checkpoint_rank(end, end_mask, BASE) - start_rank;
+
+    // The four base counts plus the sentinel account for every row in [sp, ep).
+    // Use that identity for A and C to count the rows preceding the opposite interval.
+    if constexpr (BASE == 0) {
+        smem.l += smem.s - size;
+    } else if constexpr (BASE == 1) {
+        const int64_t a_size = checkpoint_rank(end, end_mask, 0) -
+                               checkpoint_rank(start, start_mask, 0);
+        smem.l += smem.s - size - a_size;
+    } else {
+        smem.l += sp <= sentinel_index && sentinel_index < ep;
+        if constexpr (BASE == 2)
+            smem.l += checkpoint_rank(end, end_mask, 3) - checkpoint_rank(start, start_mask, 3);
+    }
+    smem.k = count[BASE] + start_rank;
+    smem.s = size;
+    return smem;
+}
 
 /* Same arithmetic as FMI_search::backwardExt, inlined here. */
 #define BWD_EXT_INLINE(out_, in_, a_)                                         \
@@ -526,35 +563,55 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             SMEM *prev = t.prev;
             int numPrev = t.numPrev;
             int numCurr = 0;
-            int curr_s = -1;
-            int p;
             STAT(ST_BWDSTEP, 1);
             STAT(ST_BWDOPS, numPrev);
-            for (p = 0; p < numPrev; p++) {
-                SMEM smem = prev[p];
-                SMEM newSmem;
-                BWD_EXT_INLINE(newSmem, smem, a);
-                newSmem.m = j;
-                if ((newSmem.s < t.minIntv) && ((smem.n - smem.m + 1) >= minSeedLen)) {
-                    t.out->push_back(smem);
-                    break;
+            auto extendPrev = [&](auto base) SMEM_INLINE {
+                auto extend = [&](SMEM smem) SMEM_INLINE {
+                    if constexpr (KIND == KIND_ONEPOS) {
+                        return bwd_ext_rank<decltype(base)::value>(
+                            cp, one_hot_mask_array, count, sentinel_index, smem);
+                    } else {
+                        SMEM newSmem;
+                        BWD_EXT_INLINE(newSmem, smem, a);
+                        return newSmem;
+                    }
+                };
+                int curr_s = -1;
+                int p;
+                for (p = 0; p < numPrev; p++) {
+                    SMEM smem = prev[p];
+                    SMEM newSmem = extend(smem);
+                    newSmem.m = j;
+                    if ((newSmem.s < t.minIntv) && ((smem.n - smem.m + 1) >= minSeedLen)) {
+                        t.out->push_back(smem);
+                        break;
+                    }
+                    if ((newSmem.s >= t.minIntv) && (newSmem.s != curr_s)) {
+                        curr_s = newSmem.s;
+                        prev[numCurr++] = newSmem;
+                        break;
+                    }
                 }
-                if ((newSmem.s >= t.minIntv) && (newSmem.s != curr_s)) {
-                    curr_s = newSmem.s;
-                    prev[numCurr++] = newSmem;
-                    break;
+                p++;
+                for (; p < numPrev; p++) {
+                    SMEM newSmem = extend(prev[p]);
+                    newSmem.m = j;
+                    if ((newSmem.s >= t.minIntv) && (newSmem.s != curr_s)) {
+                        curr_s = newSmem.s;
+                        prev[numCurr++] = newSmem;
+                    }
                 }
-            }
-            p++;
-            for (; p < numPrev; p++) {
-                SMEM smem = prev[p];
-                SMEM newSmem;
-                BWD_EXT_INLINE(newSmem, smem, a);
-                newSmem.m = j;
-                if ((newSmem.s >= t.minIntv) && (newSmem.s != curr_s)) {
-                    curr_s = newSmem.s;
-                    prev[numCurr++] = newSmem;
+            };
+            if constexpr (KIND == KIND_ONEPOS) {
+                // All parents at this backward step use the same query base.
+                switch (a) {
+                    case 0: extendPrev(std::integral_constant<int, 0>{}); break;
+                    case 1: extendPrev(std::integral_constant<int, 1>{}); break;
+                    case 2: extendPrev(std::integral_constant<int, 2>{}); break;
+                    case 3: extendPrev(std::integral_constant<int, 3>{}); break;
                 }
+            } else {
+                extendPrev(std::integral_constant<int, 0>{});
             }
             t.numPrev = numCurr;
             if (numCurr == 0)
