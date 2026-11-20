@@ -69,6 +69,9 @@ struct Pair8Row {
     __m512i block_max, winning_block;
     int block_index;
 #endif
+#ifdef BWAOPT_BSW_ROW_RANGE_MASK
+    __m512i span;
+#endif
 };
 
 #ifdef BWAOPT_BSW_TAIL_STATS
@@ -287,8 +290,19 @@ static inline void pair8_cols(Pair8Row &r, uint8_t *h, uint8_t *f, const uint8_t
                              int beg, int end, __mmask64 active, __mmask64 trim = 0) {
     const __m512i one = _mm512_set1_epi8(1);
     __m512i jv = _mm512_set1_epi8(beg);
-    __mmask64 le = _mm512_cmple_epu8_mask(r.head, jv);
-    __mmask64 in = le & _mm512_cmple_epu8_mask(jv, r.tail);
+#ifdef BWAOPT_BSW_ROW_RANGE_MASK
+    constexpr bool range_mask = ROW_ENDPOINTS;
+#else
+    constexpr bool range_mask = false;
+#endif
+    __mmask64 le = 0, in;
+    if constexpr (range_mask) {
+        jv = _mm512_sub_epi8(jv, r.head);
+        in = _mm512_cmplt_epu8_mask(jv, r.span);
+    } else {
+        le = _mm512_cmple_epu8_mask(r.head, jv);
+        in = le & _mm512_cmple_epu8_mask(jv, r.tail);
+    }
 #ifdef BWAOPT_BSW_GEOMETRY_PILOT
     if constexpr (BLOCK_YY) {
         if (beg < end && r.block_index != beg / 8) {
@@ -300,9 +314,15 @@ static inline void pair8_cols(Pair8Row &r, uint8_t *h, uint8_t *f, const uint8_t
     const auto cell = [&](int j) __attribute__((always_inline)) {
         __m512i s2 = _mm512_load_si512(q+64*j);
         __m512i j1 = _mm512_add_epi8(jv, one);
-        __mmask64 len = _mm512_cmple_epu8_mask(r.head, j1);
-        __mmask64 inn = len & _mm512_cmple_epu8_mask(j1, r.tail);
-        __mmask64 inb = le & _mm512_cmple_epu8_mask(j1, r.tail);
+        __mmask64 len = 0, inn, inb;
+        if constexpr (range_mask) {
+            inn = _mm512_cmplt_epu8_mask(j1, r.span);
+            inb = in & inn;
+        } else {
+            len = _mm512_cmple_epu8_mask(r.head, j1);
+            inn = len & _mm512_cmple_epu8_mask(j1, r.tail);
+            inb = le & _mm512_cmple_epu8_mask(j1, r.tail);
+        }
         const __mmask64 old_state = inb | ~trim;
         __m512i h00 = TRIM ? _mm512_maskz_loadu_epi8(old_state, h + 64*j) : _mm512_load_si512(h + 64*j);
         __m512i f11 = TRIM ? _mm512_maskz_loadu_epi8(old_state, f + 64*j) : _mm512_load_si512(f + 64*j);
@@ -641,6 +661,13 @@ static void pair8_kernel(const int *par, SeqPair *p, const uint8_t *ref, const u
         pair8_tail_stats.half_rows += !s[0].done + !s[1].done;
 #endif
         r.head=pair8_pack(s[0].head,s[1].head); r.tail=pair8_pack(s[0].tail,s[1].tail);
+#ifdef BWAOPT_BSW_ROW_RANGE_MASK
+        if constexpr (ROW_ENDPOINTS) {
+            // Packed tails are at most 254. For columns below head, the
+            // unsigned wrapped distance is larger than this inclusive span.
+            r.span = _mm512_subs_epu8(_mm512_add_epi8(r.tail, _mm512_set1_epi8(1)), r.head);
+        }
+#endif
         r.s=_mm512_load_si512(rs+64*i);
         bool amb=qamb || _mm512_movepi8_mask(r.s);
         bool same=par[0]+par[1]==par[2]+par[3];
