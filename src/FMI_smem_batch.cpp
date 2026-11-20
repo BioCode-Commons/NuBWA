@@ -749,6 +749,43 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
     const int K = SMEM_BATCH_K_DEFAULT;
 #endif
     const CP_OCC *cp = cp_occ;
+#ifdef BWAOPT_P2_PIVOT_PILOT
+    constexpr bool pivot_build = SMEM_HAVE_SHORT_PARENT && KIND == KIND_ONEPOS && TABLE_K == 10;
+    struct PivotJob {
+        SMEM pivot;  // longest lazy suffix q[pivot.m..x] available numerically
+        int right_limit;
+        bool native_restart;
+    };
+    enum { PIVOT_LEFT = 12, PIVOT_CATCH_UP = 13, PIVOT_RIGHT = 14 };
+    PivotJob pivot_jobs[pivot_build ? SMEM_BATCH_K_MAX : 1];
+    static const bool pivot_enabled = [] {
+        const char *value = getenv("BWAOPT_P2_PIVOT");
+        return value && !strcmp(value, "1");
+    }();
+#ifdef BWAOPT_P2_PIVOT_AUDIT
+    static const bool force_pivot_restart = [] {
+        const char *value = getenv("BWAOPT_P2_PIVOT_FORCE_RESTART");
+        return value && !strcmp(value, "1");
+    }();
+    if constexpr (KIND == KIND_ONEPOS)
+        std::fprintf(stderr, "[P2-PIVOT-ITEMS] count=%d\n", numItems);
+#endif
+    auto pivot_transition = [&](const SmemSlot &t, bool right) SMEM_INLINE {
+        const int64_t bound = right ? t.smem.l : t.smem.k;
+        PF_LINE(cp, bound);
+        PF_LINE(cp, bound + t.smem.s);
+        return false;
+    };
+    auto pivot_prepare_left = [&](SmemSlot &t) SMEM_INLINE {
+        const uint8_t *q = enc_qdb + t.offset;
+        if (t.j < 0 || q[t.j] >= 4) {
+            if (t.smem.n - t.smem.m + 1 >= minSeedLen) t.out->push_back(t.smem);
+            return true;
+        }
+        t.phase = PIVOT_LEFT;
+        return pivot_transition(t, false);
+    };
+#endif
 #ifdef SMEM_STATS
     uint64_t st[ST_N] = {0};
     std::call_once(smem_stats_once, []() { atexit(smem_stats_print); });
@@ -873,6 +910,28 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         return false;
     };
     auto endFwd = [&](SmemSlot &t) SMEM_INLINE -> bool {
+#if defined(BWAOPT_P2_PIVOT_PILOT) && SMEM_HAVE_SHORT_PARENT
+        if constexpr (pivot_build) {
+            auto &job = pivot_jobs[t.sid];
+            // Keep the native forward frontier construction and nextX. Take
+            // over only with a live parent in the ordinary deferred route.
+            if (pivot_enabled && !job.native_restart && t.phase == PH_FWD_SHORT &&
+                minSeedLen >= short_word && t.minIntv >= 2 && t.smem.s >= t.minIntv &&
+                t.smem.n - t.x + 1 >= short_word) {
+                const int a = enc_qdb[t.offset + t.x];
+                job.pivot = t.smem;
+                job.pivot.n = t.x;
+                job.pivot.k = count[a];
+                job.pivot.l = count[3 - a];
+                job.pivot.s = count[a + 1] - count[a];
+                t.j = t.x - 1;
+#ifdef BWAOPT_P2_PIVOT_AUDIT
+                std::fprintf(stderr, "[P2-PIVOT] admitted read=%d item=%d pivot=%d\n", t.rid, t.item, t.x);
+#endif
+                return pivot_prepare_left(t);
+            }
+        }
+#endif
         bool keep = true;
 #if SMEM_HAVE_SHORT_PARENT
         bool deferred = false;
@@ -1138,7 +1197,87 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             return bwdPrepare(t);
         }
     };
+#ifdef BWAOPT_P2_PIVOT_PILOT
+    auto pivot_step = [&](SmemSlot &t) SMEM_INLINE -> bool {
+        auto &job = pivot_jobs[t.sid];
+        const uint8_t *q = enc_qdb + t.offset;
+        const auto restart = [&]() SMEM_INLINE {
+#ifdef BWAOPT_P2_PIVOT_AUDIT
+            std::fprintf(stderr, "[P2-PIVOT] restart read=%d item=%d pivot=%d rollback=%zu\n",
+                         t.rid, t.item, t.x, t.out->size());
+#endif
+            job.native_restart = true;
+            t.out->clear();  // Uncommitted, private output for this item only.
+            return startOnePos(t);
+        };
+        const auto prepend = [&](const SMEM &value, int a) SMEM_INLINE {
+            switch (a) {
+                case 0: return bwd_ext_rank<0>(cp, one_hot_mask_array, count, sentinel_index, value);
+                case 1: return bwd_ext_rank<1>(cp, one_hot_mask_array, count, sentinel_index, value);
+                case 2: return bwd_ext_rank<2>(cp, one_hot_mask_array, count, sentinel_index, value);
+                default: return bwd_ext_rank<3>(cp, one_hot_mask_array, count, sentinel_index, value);
+            }
+        };
+        if (t.phase == PIVOT_LEFT) {
+            SMEM next = prepend(t.smem, q[t.j]);
+            if (next.s >= t.minIntv) {
+                next.m = t.j--;
+                t.smem = next;
+                return pivot_prepare_left(t);
+            }
+            if (t.smem.n - t.smem.m + 1 >= minSeedLen) t.out->push_back(t.smem);
+#ifdef BWAOPT_P2_PIVOT_AUDIT
+            if (force_pivot_restart && !t.out->empty()) return restart();
+#endif
+            if (t.smem.n == t.x) return true;
+            job.right_limit = t.smem.n - 1;
+            t.phase = PIVOT_CATCH_UP;
+            PF_LINE(cp, job.pivot.k);
+            PF_LINE(cp, job.pivot.k + job.pivot.s);
+            return false;
+        }
+        if (t.phase == PIVOT_CATCH_UP) {
+            const int j = job.pivot.m - 1;
+            if (j < t.j || q[j] >= 4) return restart();
+            SMEM next = prepend(job.pivot, q[j]);
+            if (next.s < t.minIntv) return true;
+            next.m = j;
+            job.pivot = next;
+            if (j > t.j) {
+                PF_LINE(cp, next.k);
+                PF_LINE(cp, next.k + next.s);
+                return false;
+            }
+            t.smem = next;
+            if (job.right_limit == t.x) {
+                --t.j;
+                return pivot_prepare_left(t);
+            }
+            t.phase = PIVOT_RIGHT;
+            return pivot_transition(t, true);
+        }
+
+        const int j = t.smem.n + 1;
+        if (j > job.right_limit || j >= t.len || q[j] >= 4) return restart();
+        SMEM reverse = t.smem;
+        std::swap(reverse.k, reverse.l);
+        SMEM next = fwdExtend(reverse, 3 - q[j]);
+        if (next.s >= t.minIntv) {
+            std::swap(next.k, next.l);
+            next.n = j;
+            t.smem = next;
+            if (j < job.right_limit) return pivot_transition(t, true);
+        }
+        --t.j;
+        return pivot_prepare_left(t);
+    };
+#endif
     auto stepOnePos = [&](SmemSlot &t) SMEM_INLINE -> bool {
+#ifdef BWAOPT_P2_PIVOT_PILOT
+        if constexpr (pivot_build) {
+            if (t.phase >= PIVOT_LEFT && t.phase <= PIVOT_RIGHT) return pivot_step(t);
+        }
+#endif
 #if BWAOPT_HAVE_CROSS_WITNESS
         if constexpr (KIND == KIND_ALLPOS) {
             if (t.phase == PH_FULL_LOCATE || t.phase == PH_FULL_TEXT) {
@@ -1570,14 +1709,22 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             S.itemNumRounds[it] = (int32_t)t.rounds->size();
             S.roundArena.insert(S.roundArena.end(), t.rounds->begin(), t.rounds->end());
         }
-        if (KIND == KIND_ONEPOS)
+        if (KIND == KIND_ONEPOS) {
             query_pos_array[it] = t.nextX;
+#ifdef BWAOPT_P2_PIVOT_AUDIT
+            std::fprintf(stderr, "[P2-PIVOT-NEXT] item=%d rid=%d pivot=%d next=%d count=%zu\n",
+                         t.item, t.rid, t.x, t.nextX, t.out->size());
+#endif
+        }
     };
     // Begin item `it` in slot t; returns true if it completed immediately.
     auto begin = [&](SmemSlot &t, int32_t it) -> bool {
         t.item = it;
         t.out->clear();
         if (KIND == KIND_ONEPOS) {
+#ifdef BWAOPT_P2_PIVOT_PILOT
+            if constexpr (pivot_build) pivot_jobs[t.sid].native_restart = false;
+#endif
             int32_t rid = rid_array[it];
             t.rid = rid;
             t.len = seq_[rid].l_seq;
