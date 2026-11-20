@@ -90,6 +90,20 @@ static const char *reverse_band_route(ReverseBandStatus status)
 #define KSWV_LINKED_REVERSE_BAND 0
 #endif
 
+
+#if KSWV_LINKED_REVERSE_BAND && !MATE_SORT
+#include "rescue_orientation_scan.h"
+
+static bool rescue_orientation_requested()
+{
+    static const bool on = [] {
+        const char *value = getenv("BWAOPT_RESCUE_ORIENTATION_SCAN");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return on;
+}
+#endif
+
 /* Per-thread mate-rescue scratch state (valid within one read pair).
  * rev[k]  : reverse complement of s[k].seq, built once per pair instead of once
  *           per rescue window (same bytes as the per-window loop).
@@ -238,6 +252,37 @@ static inline int mem_infer_dir(int64_t l_pac, int64_t b1, int64_t b2, int64_t *
     *dist = p2 > b1? p2 - b1 : b1 - p2;
     return (r1 == r2? 0 : 1) ^ (p2 > b1? 0 : 3);
 }
+
+
+#if KSWV_LINKED_REVERSE_BAND && !MATE_SORT && defined(BWAOPT_RESCUE_ORIENTATION_AUDIT)
+static void rescue_orientation_audit(int phase, int64_t l_pac, int64_t anchor,
+                                     const mem_pestat_t pes[4], const mem_alnreg_v *ma,
+                                     const int observed[4], bool handled)
+{
+    int expected[4];
+    unsigned active = 0;
+    for (int r = 0; r < 4; ++r) {
+        expected[r] = pes[r].failed ? 1 : 0;
+        active += !expected[r];
+    }
+    for (size_t i = 0; i < ma->n; ++i) {
+        int64_t dist;
+        const int r = mem_infer_dir(l_pac, anchor, ma->a[i].rb, &dist);
+        if (dist >= pes[r].low && dist <= pes[r].high) expected[r] = 1;
+    }
+    for (int r = 0; r < 4; ++r) assert(expected[r] == observed[r]);
+
+    const bool all_skip = observed[0] + observed[1] + observed[2] + observed[3] == 4;
+    const unsigned route = !handled ? 0 : active == 0 ? 1 : all_skip ? 2 : 3;
+    static thread_local unsigned reported[2] = {};
+    if (!(reported[phase] & (1u << route))) {
+        reported[phase] |= 1u << route;
+        static const char *const names[] = {"native", "all_failed", "hit", "miss"};
+        fprintf(stderr, "[RESCUE-ORIENTATION] phase=%s route=%s\n",
+                phase == 0 ? "pre" : "post", names[route]);
+    }
+}
+#endif
 
 static int cal_sub(const mem_opt_t *opt, mem_alnreg_v *r)
 {
@@ -1275,6 +1320,11 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
     for (r = 0; r < 4; ++r)
         skip[r] = pes[r].failed? 1 : 0;
 
+#if KSWV_LINKED_REVERSE_BAND && !MATE_SORT
+    const bool orientation_on = rescue_orientation_requested();
+    const bool orientation_handled = orientation_on && rescue_orientation_scan(l_pac, a->rb, pes, ma, skip);
+    if (!orientation_handled)
+#endif
     for (i = 0; i < ma->n; ++i) { // check which orinentation has been found        
         int64_t dist;
         r = mem_infer_dir(l_pac, a->rb, ma->a[i].rb, &dist);
@@ -1282,6 +1332,9 @@ int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
             skip[r] = 1;
         }
     }
+#if KSWV_LINKED_REVERSE_BAND && !MATE_SORT && defined(BWAOPT_RESCUE_ORIENTATION_AUDIT)
+    if (orientation_on) rescue_orientation_audit(0, l_pac, a->rb, pes, ma, skip, orientation_handled);
+#endif
 
     
     if (skip[0] + skip[1] + skip[2] + skip[3] == 4) //return pcnt; // consistent pair exist; no need to perform SW
@@ -1425,12 +1478,20 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
     }
     P5C_TICK(p5sk);
 
+#if KSWV_LINKED_REVERSE_BAND && !MATE_SORT
+    const bool orientation_on = rescue_orientation_requested();
+    const bool orientation_handled = orientation_on && rescue_orientation_scan(l_pac, a->rb, pes, ma, skip);
+    if (!orientation_handled)
+#endif
     for (i = 0; i < ma->n; ++i) { // check which orinentation has been found
         int64_t dist;
         r = mem_infer_dir(l_pac, a->rb, ma->a[i].rb, &dist);
         if (dist >= pes[r].low && dist <= pes[r].high) 
             skip[r] = 1;        
     }
+#if KSWV_LINKED_REVERSE_BAND && !MATE_SORT && defined(BWAOPT_RESCUE_ORIENTATION_AUDIT)
+    if (orientation_on) rescue_orientation_audit(1, l_pac, a->rb, pes, ma, skip, orientation_handled);
+#endif
 
     
 #if P5_COUNTERS
