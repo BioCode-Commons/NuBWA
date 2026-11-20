@@ -51,6 +51,7 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
 #ifdef BWAOPT_REPEAT_PREFIX
 #include <new>
 #include "repeat_prefix.h"
+#include "expanded_reference_map.h"
 #endif
 
 #ifdef __cplusplus
@@ -614,8 +615,20 @@ void FMI_search::load_index(int nthreads)
     if (const char *sidecar = getenv("BWAOPT_REPEAT_PREFIX"); sidecar && *sidecar) {
         struct stat identity;
         auto *annotation = new (std::nothrow) repeat_prefix::Annotation;
-        if (annotation && !fstat(fileno(cpstream), &identity) &&
-            annotation->load(sidecar, reference_seq_len, sentinel_index, identity, nthreads)) {
+        bool mapped = false;
+        if (const char *proof = getenv("BWAOPT_REPEAT_PREFIX_MMAP"); proof && *proof && annotation) {
+            const char *reason = "unsupported";
+#if defined(__linux__) && defined(MADV_POPULATE_READ)
+            mapped = annotation->load_mapped(sidecar, proof, reference_seq_len, sentinel_index,
+                                             fileno(cpstream), nthreads, expanded_reference::populate, reason);
+#endif
+            if (mapped)
+                fprintf(stderr, "[REPEAT-PREFIX-MAP] storage=mmap\n");
+            else
+                fprintf(stderr, "[REPEAT-PREFIX-MAP] storage=copy reason=%s\n", reason);
+        }
+        if (annotation && (mapped || (!fstat(fileno(cpstream), &identity) &&
+            annotation->load(sidecar, reference_seq_len, sentinel_index, identity, nthreads)))) {
             repeat_annotation = annotation;
 #ifdef BWAOPT_TEXT_SA_INDEX
             if (text_samples_)

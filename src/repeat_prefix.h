@@ -41,6 +41,55 @@ struct Header {
 };
 
 static_assert(sizeof(Header) == 120, "repeat-prefix sidecar header layout");
+static_assert(sizeof(Header) % alignof(uint64_t) == 0);
+static_assert(sizeof(IndexIdentity) == 56);
+
+constexpr char receipt_magic[8] = {'B','W','R','E','P','M','A','P'};
+constexpr uint64_t receipt_version = 1;
+constexpr uint64_t receipt_endian = 0x0807060504030201ULL;
+
+struct Receipt {
+    char magic[8];
+    uint64_t version, endian, rows, sentinel, payload_crc;
+    IndexIdentity index, annotation;
+};
+
+static_assert(sizeof(Receipt) == 160);
+
+inline bool same_identity(const IndexIdentity &a, const IndexIdentity &b) {
+    return std::memcmp(&a, &b, sizeof(a)) == 0;
+}
+
+inline bool trusted_readonly(const struct stat &s) {
+    return S_ISREG(s.st_mode) && s.st_size > 0 && !(s.st_mode & 0222) &&
+           (s.st_uid == 0 || s.st_uid == geteuid());
+}
+
+inline bool read_at(int fd, void *buffer, size_t count, off_t offset) {
+    auto *data = static_cast<uint8_t *>(buffer);
+    while (count) {
+        const ssize_t size = pread(fd, data, count, offset);
+        if (size < 0 && errno == EINTR) continue;
+        if (size <= 0) return false;
+        data += size;
+        count -= size;
+        offset += size;
+    }
+    return true;
+}
+
+inline bool load_receipt(const char *path, Receipt &proof) {
+    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+    if (fd < 0) return false;
+    struct stat before, after;
+    const bool ok = !fstat(fd, &before) && trusted_readonly(before) &&
+        before.st_size == sizeof(proof) && read_at(fd, &proof, sizeof(proof), 0) &&
+        !fstat(fd, &after) && trusted_readonly(after) &&
+        same_identity(IndexIdentity::from(before), IndexIdentity::from(after));
+    close(fd);
+    return ok && !memcmp(proof.magic, receipt_magic, sizeof(proof.magic)) &&
+           proof.version == receipt_version && proof.endian == receipt_endian;
+}
 
 inline uint64_t words(uint64_t rows) { return (2 * rows + 63) / 64; }
 inline uint64_t samples(uint64_t rows) { return (rows + step - 1) / step; }
@@ -88,7 +137,7 @@ class Annotation {
     using Clock = std::chrono::steady_clock;
 
     int fd_ = -1;
-    uint8_t *payload_ = nullptr;
+    uint8_t *mapping_ = nullptr;
     size_t bytes_ = 0;
     const uint64_t *marks_ = nullptr;
     const uint8_t *directory_ = nullptr;
@@ -99,27 +148,14 @@ class Annotation {
     }
 
     void release() {
-        if (payload_) munmap(payload_, bytes_);
+        if (mapping_) munmap(mapping_, bytes_);
         if (fd_ >= 0) close(fd_);
         fd_ = -1;
-        payload_ = nullptr;
+        mapping_ = nullptr;
         bytes_ = 0;
         marks_ = nullptr;
         directory_ = nullptr;
         rows_ = 0;
-    }
-
-    bool pread_exact(void *buffer, size_t count, off_t offset) const {
-        auto *data = static_cast<uint8_t *>(buffer);
-        while (count) {
-            const ssize_t size = pread(fd_, data, count, offset);
-            if (size < 0 && errno == EINTR) continue;
-            if (size <= 0) return false;
-            data += size;
-            count -= size;
-            offset += size;
-        }
-        return true;
     }
 
     template<class Task>
@@ -146,7 +182,9 @@ class Annotation {
         return started;
     }
 
-    bool copy_and_check(uint64_t expected, unsigned workers, size_t chunks, LoadTimes *times) {
+    template<bool Copy>
+    bool check_payload(uint8_t *payload, size_t bytes, uint64_t expected, unsigned workers,
+                       size_t chunks, LoadTimes *times) {
         struct Part {
             uLong crc = 0;
             size_t bytes = 0;
@@ -157,13 +195,14 @@ class Annotation {
         auto copy = [&](unsigned part) {
             auto &result = parts[part];
             const size_t start = chunk_bytes * (part * chunks / workers);
-            const size_t end = std::min(bytes_, chunk_bytes * ((part + 1) * chunks / workers));
+            const size_t end = std::min(bytes, chunk_bytes * ((part + 1) * chunks / workers));
             for (size_t from = start; from < end; from += chunk_bytes) {
                 const size_t length = std::min(chunk_bytes, end - from);
                 const auto began = times ? Clock::now() : Clock::time_point{};
-                if (!pread_exact(payload_ + from, length, sizeof(Header) + from)) return;
+                if constexpr (Copy)
+                    if (!read_at(fd_, payload + from, length, sizeof(Header) + from)) return;
                 const auto copied = times ? Clock::now() : Clock::time_point{};
-                result.crc = crc32_z(result.crc, payload_ + from, length);
+                result.crc = crc32_z(result.crc, payload + from, length);
                 if (times) {
                     result.copy_ms += ms(began, copied);
                     result.crc_ms += ms(copied, Clock::now());
@@ -245,14 +284,18 @@ class Annotation {
         return std::all_of(part_ok, part_ok + workers, [](bool ok) { return ok; });
     }
 
+    using Prefault = bool (*)(uint8_t *, size_t, int);
+    template<bool Mapped>
     bool load_candidate(const char *path, uint64_t rows, uint64_t sentinel, const struct stat &s,
-                        int nthreads, LoadTimes *times) {
-        fd_ = ::open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+                        int nthreads, LoadTimes *times, const Receipt *proof = nullptr,
+                        int index_fd = -1, Prefault prefault = nullptr, const char **reason = nullptr) {
+        if constexpr (Mapped) *reason = "annotation";
+        fd_ = ::open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | (Mapped ? O_NOFOLLOW : 0));
         if (fd_ < 0 || flock(fd_, LOCK_SH | LOCK_NB)) return false;
         struct stat source;
         Header h;
         if (fstat(fd_, &source) || !S_ISREG(source.st_mode) ||
-            source.st_size < int64_t(sizeof(h)) || !pread_exact(&h, sizeof(h), 0))
+            source.st_size < int64_t(sizeof(h)) || !read_at(fd_, &h, sizeof(h), 0))
             return false;
         const auto identity = IndexIdentity::from(s);
         if (memcmp(h.format, magic, sizeof(h.format)) != 0 ||
@@ -264,29 +307,60 @@ class Annotation {
         if (payload_size > SIZE_MAX || uint64_t(source.st_size) - sizeof(h) != payload_size)
             return false;
 
-        // Read directly into one owned mapping. An external change after
-        // validation cannot change this snapshot or fault a later lookup.
-        void *memory = mmap(nullptr, payload_size, PROT_READ | PROT_WRITE,
-                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        const auto before = IndexIdentity::from(source);
+        if constexpr (Mapped) {
+            *reason = "identity";
+            if (!trusted_readonly(source) || !same_identity(before, proof->annotation) ||
+                !same_identity(identity, proof->index) || h.payload_crc != proof->payload_crc)
+                return false;
+            *reason = "map";
+        }
+
+        // The copy remains an owned snapshot even if its source later changes.
+        // A mapped source has the trusted publisher's stable inode contract.
+        const size_t mapped_size = Mapped ? size_t(source.st_size) : size_t(payload_size);
+        if (Mapped && uint64_t(source.st_size) > SIZE_MAX) return false;
+        void *memory = mmap(nullptr, mapped_size, Mapped ? PROT_READ : PROT_READ | PROT_WRITE,
+                            Mapped ? MAP_PRIVATE : MAP_PRIVATE | MAP_ANONYMOUS, Mapped ? fd_ : -1, 0);
         if (memory == MAP_FAILED) return false;
-        payload_ = static_cast<uint8_t *>(memory);
-        bytes_ = payload_size;
-        const size_t chunks = (bytes_ - 1) / chunk_bytes + 1;
+        mapping_ = static_cast<uint8_t *>(memory);
+        bytes_ = mapped_size;
+        uint8_t *payload = mapping_ + (Mapped ? sizeof(Header) : 0);
+        const size_t chunks = (payload_size - 1) / chunk_bytes + 1;
         const unsigned workers = std::min(chunks, size_t(std::clamp(nthreads, 1, int(max_workers))));
         if (times) times->workers = workers;
-        if (!copy_and_check(h.payload_crc, workers, chunks, times) ||
-            mprotect(payload_, bytes_, PROT_READ))
-            return false;
         struct stat current;
-        if (fstat(fd_, &current)) return false;
-        const auto before = IndexIdentity::from(source);
-        const auto after = IndexIdentity::from(current);
-        if (memcmp(&before, &after, sizeof(before))) return false;
+        if constexpr (Mapped) {
+            *reason = "prefault";
+            if (!prefault(mapping_, bytes_, nthreads)) return false;
+            *reason = "during-prefault";
+            if (fstat(fd_, &current) || !same_identity(before, IndexIdentity::from(current)) ||
+                memcmp(mapping_, &h, sizeof(h)))
+                return false;
+            *reason = "crc";
+        }
+        if (!check_payload<!Mapped>(payload, payload_size, h.payload_crc, workers, chunks, times))
+            return false;
+        if constexpr (!Mapped)
+            if (mprotect(mapping_, bytes_, PROT_READ)) return false;
+        if (fstat(fd_, &current) || !same_identity(before, IndexIdentity::from(current))) return false;
 
-        marks_ = reinterpret_cast<const uint64_t *>(payload_);
-        directory_ = payload_ + words(rows) * 8;
+        marks_ = reinterpret_cast<const uint64_t *>(payload);
+        directory_ = payload + words(rows) * 8;
         rows_ = rows;
-        return valid_layout(workers, times);
+        if constexpr (Mapped) *reason = "layout";
+        if (!valid_layout(workers, times)) return false;
+        if constexpr (Mapped) {
+            *reason = "after-validation";
+            struct stat last_index;
+            if (fstat(fd_, &current) || !trusted_readonly(current) ||
+                !same_identity(before, IndexIdentity::from(current)) ||
+                fstat(index_fd, &last_index) || !S_ISREG(last_index.st_mode) ||
+                !same_identity(identity, IndexIdentity::from(last_index)))
+                return false;
+            *reason = nullptr;
+        }
+        return true;
     }
 
 public:
@@ -299,7 +373,30 @@ public:
               int nthreads = 1, LoadTimes *times = nullptr) {
         if (!rows || rows > 0x7fffffffffULL || sentinel >= rows || fd_ != -1) return false;
         if (times) *times = {};
-        if (load_candidate(path, rows, sentinel, s, nthreads, times)) return true;
+        if (load_candidate<false>(path, rows, sentinel, s, nthreads, times)) return true;
+        release();
+        return false;
+    }
+
+    bool load_mapped(const char *path, const char *proof_path, uint64_t rows, uint64_t sentinel,
+                     int index_fd, int nthreads, Prefault prefault, const char *&reason,
+                     LoadTimes *times = nullptr) {
+        reason = "geometry";
+        if (!rows || rows > 0x7fffffffffULL || sentinel >= rows || fd_ != -1 || !prefault)
+            return false;
+        if (times) *times = {};
+        Receipt proof{};
+        reason = "receipt";
+        if (!load_receipt(proof_path, proof) || proof.rows != rows || proof.sentinel != sentinel)
+            return false;
+        struct stat index;
+        reason = "source";
+        if (fstat(index_fd, &index) || !S_ISREG(index.st_mode) ||
+            !same_identity(proof.index, IndexIdentity::from(index)))
+            return false;
+        if (load_candidate<true>(path, rows, sentinel, index, nthreads, times,
+                                 &proof, index_fd, prefault, &reason))
+            return true;
         release();
         return false;
     }
