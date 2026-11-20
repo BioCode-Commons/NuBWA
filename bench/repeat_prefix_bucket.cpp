@@ -1,4 +1,5 @@
 #include "repeat_prefix.h"
+#include "cross_witness_binding.h"
 
 #include <algorithm>
 #include <array>
@@ -387,10 +388,62 @@ static void encode(const Input &in, const Buckets &buckets, File &out)
     out.write_all(&h, sizeof(h));
 }
 
+// This proof-only mode reuses the builder's actual BWT/text LF check.
+// A single complete walk from the empty suffix visits every text coordinate.
+static void publish_binding(const char *prefix, const char *target)
+{
+    Input in(prefix);
+    uint64_t totals[4]{};
+    for (uint64_t start = 0; start < in.rows; start += 64) {
+        const auto *tile = in.tiles + start;
+        const unsigned used = std::min<uint64_t>(64, in.rows - start);
+        const uint64_t valid = UINT64_MAX << (64 - used);
+        uint64_t seen = (start <= in.sentinel && in.sentinel - start < used)
+            ? uint64_t(1) << (63 - (in.sentinel - start)) : 0;
+        for (unsigned base = 0; base < 4; ++base) {
+            const auto bits = get_bytes(tile + 8 * (4 + base), 8);
+            require(!(bits & ~valid) && !(seen & bits), "invalid BWT symbol planes");
+            require(get_bytes(tile + 8 * base, 8) == totals[base], "invalid BWT cumulative rank");
+            seen |= bits;
+            totals[base] += __builtin_popcountll(bits);
+        }
+        require(seen == valid, "missing BWT symbol");
+    }
+    for (unsigned base = 0; base < 4; ++base)
+        require(totals[base] == in.first[base+1] - in.first[base], "incorrect BWT column totals");
+    uint64_t row = 0;
+    for (uint64_t position = in.rows; position-- > 0;) {
+        if (row % 8 == 0)
+            require(in.sample(row) == position, "LF walk disagrees with stored sample");
+        row = in.prev_row(row, position);
+    }
+    require(row == 0, "LF walk failed to close");
+    in.check_unchanged();
+    const cross_witness::Manifest proof{
+        cross_witness::binding_magic, cross_witness::binding_version, cross_witness::binding_endian,
+        in.rows, in.sentinel, cross_witness::identity(in.fm_stat), cross_witness::identity(in.text_stat)
+    };
+    Publication output(target);
+    output.output().write_all(&proof, sizeof(proof));
+    in.check_unchanged();
+    output.publish();
+    printf("verified_rows=%lu binding_bytes=%zu\n", in.rows, sizeof(proof));
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 4 && std::strcmp(argv[1], "--witness-binding") == 0) {
+        try {
+            publish_binding(argv[2], argv[3]);
+            return 0;
+        } catch (const std::exception &e) {
+            fprintf(stderr, "%s\n", e.what());
+            return 1;
+        }
+    }
     if (argc != 7) {
-        fprintf(stderr, "usage: %s index-prefix output scratch-dir bucket-bits workers scratch-limit-bytes\n", argv[0]);
+        fprintf(stderr, "usage: %s index-prefix output scratch-dir bucket-bits workers scratch-limit-bytes\n"
+                        "       %s --witness-binding index-prefix output\n", argv[0], argv[0]);
         return 2;
     }
     try {
