@@ -59,6 +59,15 @@ extern tprof_row tprof[LIM_R];
 #define chain_cmp(a, b) (((b).pos < (a).pos) - ((a).pos < (b).pos))
 KBTREE_INIT(chn, mem_chain_t, chain_cmp)
 
+#if defined(BWAOPT_COMPACT_CHAIN_PILOT) && defined(__AVX512BW__)
+// Keep the stock hot operations inlined when the compact fallback adds a
+// second use of the native tree. GCC otherwise outlines both operations.
+static inline __attribute__((always_inline))
+void kb_intervalp_chn(kbtree_t(chn) *, const mem_chain_t *, mem_chain_t **, mem_chain_t **);
+static inline __attribute__((always_inline))
+void kb_putp_chn(kbtree_t(chn) *, const mem_chain_t *);
+#endif
+
 #define intv_lt(a, b) ((a).info < (b).info)
 KSORT_INIT(mem_intv, bwtintv_t, intv_lt)
 #define intv_lt1(a, b) ((((uint64_t)(a).m) <<32 | ((uint64_t)(a).n)) < (((uint64_t)(b).m) <<32 | ((uint64_t)(b).n)))  // trial
@@ -756,7 +765,14 @@ void mem_sort_dedup_cache_reset()
 
 
 // return 1 if the seed is merged into the chain
-static int test_and_merge(const mem_opt_t *opt, int64_t l_pac, mem_chain_t *c,
+#if defined(BWAOPT_COMPACT_CHAIN_PILOT) && defined(__AVX512BW__)
+// The two builder instances share this predicate. Preserve its original
+// inlining into the seed loop to avoid calls on the ordinary path.
+static inline __attribute__((always_inline))
+#else
+static
+#endif
+int test_and_merge(const mem_opt_t *opt, int64_t l_pac, mem_chain_t *c,
                           const mem_seed_t *p, int seed_rid, int tid)
 {
     int64_t qend, rend, x, y;
@@ -1554,6 +1570,30 @@ static int64_t sa_window_end(const SMEM *matches, int64_t end, int64_t num_smem,
 }
 #endif
 
+#if defined(BWAOPT_COMPACT_CHAIN_PILOT) && defined(__AVX512BW__)
+#include "compact_chain_tree.h"
+
+static bool compact_chain_enabled()
+{
+    static const bool enabled = [] {
+        const char *value = getenv("BWAOPT_COMPACT_CHAIN");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+
+template<bool TryCompact>
+static void mem_chain_seeds_impl(FMI_search *fmi, const mem_opt_t *opt,
+                     const bntseq_t *bns,
+                     const bseq1_t *seq_,
+                     int nseq,
+                     int tid,
+                     mem_chain_v *chain_ar,
+                     mem_seed_t *seedBuf,
+                     int64_t seedBufSize,
+                     SMEM *matchArray,
+                     int64_t num_smem, mech_scratch &scratch)
+#else
 void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
                      const bntseq_t *bns,
                      const bseq1_t *seq_,
@@ -1564,6 +1604,7 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
                      int64_t seedBufSize,
                      SMEM *matchArray,
                      int64_t num_smem, mech_scratch &scratch)
+#endif
 {
     int b, e, l_rep, size = 0;
     int64_t i, pos = 0;
@@ -1602,9 +1643,18 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
             ~chn_tree_holder() { if (t) kb_destroy(chn, t); }
         };
         static thread_local chn_tree_holder tls_tree;
+#if defined(BWAOPT_COMPACT_CHAIN_PILOT) && defined(__AVX512BW__)
+        kbtree_t(chn) *tree = nullptr;
+        if constexpr (!TryCompact) {
+#endif
         if (tls_tree.t == NULL) tls_tree.t = kb_init(chn, KB_DEFAULT_SIZE + 8); // +8, due to addition of counters in chain
         else tls_tree.t = kb_reset(chn, tls_tree.t, KB_DEFAULT_SIZE + 8);
+#if defined(BWAOPT_COMPACT_CHAIN_PILOT) && defined(__AVX512BW__)
+            tree = tls_tree.t;
+        }
+#else
         kbtree_t(chn) *tree = tls_tree.t;
+#endif
         mem_chain_v *chain = &chain_ar[l];
         size = 0;
 
@@ -1623,6 +1673,22 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
             else e = e > se? e : se;
         } while (pos < num_smem - 1 && matchArray[pos].rid == matchArray[pos + 1].rid);
         l_rep += e - b;
+
+#if defined(BWAOPT_COMPACT_CHAIN_PILOT) && defined(__AVX512BW__)
+        compact_chain::Tree *compact = nullptr;
+        if constexpr (TryCompact) {
+            // sa_slots counts only this read. Select and reserve before the
+            // SA window can add neighboring reads or any seed is consumed.
+            static thread_local compact_chain::Tree tls_compact;
+            if (tls_compact.reset(sa_slots)) {
+                compact = &tls_compact;
+            } else {
+                if (tls_tree.t == NULL) tls_tree.t = kb_init(chn, KB_DEFAULT_SIZE + 8);
+                else tls_tree.t = kb_reset(chn, tls_tree.t, KB_DEFAULT_SIZE + 8);
+                tree = tls_tree.t;
+            }
+        }
+#endif
 
         mech_buffer oversized_sa;
         #if SA_COMPRESSION
@@ -1684,6 +1750,13 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
                 // forward-reverse boundary; TODO: split the seed;
                 // don't discard it!!!
                 if (rid < 0) continue;
+#if defined(BWAOPT_COMPACT_CHAIN_PILOT) && defined(__AVX512BW__)
+                compact_chain::Tree::Lookup lookup;
+                if (compact) {
+                    lookup = compact->find(tmp);
+                    to_add = !lookup.lower || !test_and_merge(opt, l_pac, lookup.lower, &s, rid, tid);
+                } else
+#endif
                 if (kb_size(tree))
                 {
                     kb_intervalp(chn, tree, &tmp, &lower, &upper); // find the closest chain
@@ -1713,6 +1786,10 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
                     tmp.rid = rid;
                     tmp.seqid = l;
                     tmp.is_alt = !!bns->anns[rid].is_alt;
+#if defined(BWAOPT_COMPACT_CHAIN_PILOT) && defined(__AVX512BW__)
+                    if (compact) compact->put(tmp, lookup);
+                    else
+#endif
                     kb_putp(chn, tree, &tmp);
                     num[l]++;
                 }
@@ -1720,11 +1797,20 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
         } // seeds
 
         smem_ptr = pos + 1;
+#if defined(BWAOPT_COMPACT_CHAIN_PILOT) && defined(__AVX512BW__)
+        if (compact) size = compact->size();
+        else
+#endif
         size = kb_size(tree);
         // tprof[PE21][0] += kb_size(tree) * sizeof(mem_chain_t);
 
         kv_resize(mem_chain_t, *chain, size);
 
+#if defined(BWAOPT_COMPACT_CHAIN_PILOT) && defined(__AVX512BW__)
+        if (compact) {
+            compact->materialize(*chain);
+        } else
+#endif
 #define traverse_func(p_) (chain->a[chain->n++] = *(p_))
         __kb_traverse(mem_chain_t, tree, traverse_func);
 #undef traverse_func
@@ -1737,6 +1823,27 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
 
     // sa_coord is retained by this worker.
 }
+
+#if defined(BWAOPT_COMPACT_CHAIN_PILOT) && defined(__AVX512BW__)
+void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
+                     const bntseq_t *bns,
+                     const bseq1_t *seq_,
+                     int nseq,
+                     int tid,
+                     mem_chain_v *chain_ar,
+                     mem_seed_t *seedBuf,
+                     int64_t seedBufSize,
+                     SMEM *matchArray,
+                     int64_t num_smem, mech_scratch &scratch)
+{
+    if (compact_chain_enabled())
+        mem_chain_seeds_impl<true>(fmi, opt, bns, seq_, nseq, tid, chain_ar,
+                                  seedBuf, seedBufSize, matchArray, num_smem, scratch);
+    else
+        mem_chain_seeds_impl<false>(fmi, opt, bns, seq_, nseq, tid, chain_ar,
+                                   seedBuf, seedBufSize, matchArray, num_smem, scratch);
+}
+#endif
 
 #ifdef BWAOPT_CHAIN_DUMP
 // Test-only (compile with -DBWAOPT_CHAIN_DUMP; output path in $BWAOPT_CHAIN_DUMP_FILE):
