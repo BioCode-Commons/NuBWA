@@ -35,6 +35,18 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #ifdef BWAOPT_CIGAR_BAND_PILOT
 #include <cstdlib>
 #include "cigar_band.h"
+#if defined(BWAOPT_CIGAR_ANTIDIAGONAL_PILOT) && defined(__AVX512BW__)
+#include "cigar_antidiagonal.h"
+
+static bool cigar_antidiagonal_enabled()
+{
+    static const bool enabled = [] {
+        const char *value = std::getenv("BWAOPT_CIGAR_ANTIDIAGONAL");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+#endif
 
 static bool cigar_band_enabled()
 {
@@ -331,12 +343,22 @@ uint32_t *bwa_gen_cigar2(const int8_t mat[25], int o_del, int e_del, int o_ins, 
             fprintf(stderr, "* Global ref:   "); for (i = 0; i < rlen; ++i) fputc("ACGTN"[(int)rseq[i]], stderr); fputc('\n', stderr);
             fprintf(stderr, "* Global query: "); for (i = 0; i < l_query; ++i) fputc("ACGTN"[(int)query[i]], stderr); fputc('\n', stderr);
         }
+#if defined(BWAOPT_CIGAR_BAND_PILOT) && defined(BWAOPT_CIGAR_ANTIDIAGONAL_PILOT) && defined(__AVX512BW__)
+        cigar_band::Width certificate{w, false};
+        if (n_cigar && cigar_band_enabled())
+            certificate = cigar_band::narrow(mat, o_del, e_del, o_ins, e_ins, l_query, query,
+                                             rlen, rseq, w, true);
+        *score = cigar_antidiagonal::dispatch(certificate.eligible && cigar_antidiagonal_enabled(),
+                                             certificate.eligible, l_query, query, rlen, rseq, 5, mat,
+                                             o_del, e_del, o_ins, e_ins, certificate.band, n_cigar, &cigar);
+#else
 #ifdef BWAOPT_CIGAR_BAND_PILOT
         if (n_cigar && cigar_band_enabled())
             w = cigar_band::narrow(mat, o_del, e_del, o_ins, e_ins, l_query, query,
                                    rlen, rseq, w, true).band;
 #endif
         *score = ksw_global2(l_query, query, rlen, rseq, 5, mat, o_del, e_del, o_ins, e_ins, w, n_cigar, &cigar);
+#endif
     }
     if (NM && n_cigar) {// compute NM and MD
         int k, x, y, u, n_mm = 0, n_gap = 0;

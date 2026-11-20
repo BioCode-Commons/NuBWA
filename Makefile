@@ -97,6 +97,13 @@ else
 myall:multi
 endif
 
+ifeq ($(arch),avx512)
+ifeq ($(BWAOPT_CIGAR_ANTIDIAGONAL),1)
+OBJS += src/cigar_antidiagonal.o
+src/bwa.o: CPPFLAGS += -DBWAOPT_CIGAR_BAND_PILOT -DBWAOPT_CIGAR_ANTIDIAGONAL_PILOT
+endif
+endif
+
 CXXFLAGS+=	-std=c++17 -g -O3 -fpermissive $(ARCH_FLAGS) #-Wall ##-xSSE2
 
 .PHONY:all clean depend multi
@@ -147,6 +154,13 @@ src/bandedSWA.o: src/bandedSWA.h src/macro.h
 src/bntseq.o: src/bntseq.h src/utils.h src/macro.h src/kseq.h src/khash.h
 src/bwa.o: src/bntseq.h src/bwa.h src/bwt.h src/macro.h src/ksw.h src/utils.h
 src/bwa.o: src/kstring.h src/kvec.h src/kseq.h
+ifeq ($(arch),avx512)
+ifeq ($(BWAOPT_CIGAR_ANTIDIAGONAL),1)
+src/bwa.o: src/cigar_antidiagonal.h
+src/cigar_antidiagonal.o: src/cigar_antidiagonal.h src/ksw.h
+src/cigar_antidiagonal.o: src/stock_push.inc src/stock_antidiagonal_traceback.inc
+endif
+endif
 src/bwamem.o: src/bwamem.h src/bwt.h src/bntseq.h src/bwa.h src/macro.h
 src/bwamem.o: src/kthread.h src/bandedSWA.h src/kstring.h src/ksw.h
 src/bwamem.o: src/kvec.h src/ksort.h src/utils.h src/profiling.h
