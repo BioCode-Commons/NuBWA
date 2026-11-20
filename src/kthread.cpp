@@ -30,7 +30,14 @@
 *****************************************************************************************/
 
 #include "kthread.h"
+#ifdef BWAOPT_FIRST_BWT_PILOT
+#include "first_bwt.h"
+#endif
 #include <stdio.h>
+
+#ifdef BWAOPT_FIRST_BWT_MARKERS
+struct MeasuredFor : kt_for_t { uint64_t *worker_cpu_ns; };
+#endif
 
 #if AFF && (__linux__)
 extern int affy[256];
@@ -55,6 +62,11 @@ static void *ktf_worker(void *data)
 	ktf_worker_t *w = (ktf_worker_t*)data;
 	long i;
 	int tid = w->i;
+#ifdef BWAOPT_FIRST_BWT_MARKERS
+    auto &launch = *static_cast<MeasuredFor *>(w->t);
+    auto *samples = launch.worker_cpu_ns;
+    const uint64_t cpu_start = samples ? first_bwt::thread_cpu_ns() : 0;
+#endif
 
 #if AFF && (__linux__)
 	fprintf(stderr, "i: %d, CPU: %d\n", tid , sched_getcpu());
@@ -74,17 +86,38 @@ static void *ktf_worker(void *data)
 		int ed = (i + 1) * BATCH_SIZE < w->t->n? (i + 1) * BATCH_SIZE : w->t->n;
 		w->t->func(w->t->data, st, ed-st, w - w->t->w);
 	}
+#ifdef BWAOPT_FIRST_BWT_MARKERS
+    if (samples) samples[w - w->t->w] = first_bwt::thread_cpu_ns() - cpu_start;
+#endif
 	return 0;
 }
 
+#ifdef BWAOPT_FIRST_BWT_PILOT
+bool first_bwt::launch(int threads, void (*func)(void*, int, int, int), void *data, int n,
+                       void (*after_launch)(void*), void *action, uint64_t *worker_cpu_ns)
+#else
 bool kt_for(void (*func)(void*, int, int, int), void *data, int n,
             void (*after_launch)(void*), void *action)
+#endif
 {
 	int i;
-	kt_for_t t;
+#ifdef BWAOPT_FIRST_BWT_MARKERS
+    MeasuredFor t;
+#else
+    kt_for_t t;
+#endif
 	pthread_t *tid;
+#ifdef BWAOPT_FIRST_BWT_PILOT
+    t.func = func, t.data = data, t.n_threads = threads, t.n = n;
+#else
 	worker_t *w = (worker_t*) data;
 	t.func = func, t.data = data, t.n_threads = w->nthreads, t.n = n;
+#endif
+#ifdef BWAOPT_FIRST_BWT_MARKERS
+    uint64_t worker_samples[MAX_THREADS]{};
+    assert(t.n_threads <= MAX_THREADS);
+    t.worker_cpu_ns = worker_cpu_ns ? worker_samples : nullptr;
+#endif
 	t.w = (ktf_worker_t*) malloc (t.n_threads * sizeof(ktf_worker_t));
     assert(t.w != NULL);
 	tid = (pthread_t*) malloc (t.n_threads * sizeof(pthread_t));
@@ -117,12 +150,26 @@ bool kt_for(void (*func)(void*, int, int, int), void *data, int n,
 	if (full_launch && after_launch) after_launch(action);
 	if (started == 0) ktf_worker(&t.w[0]);
 	for (i = 0; i < started; ++i) pthread_join(tid[i], 0);
+#ifdef BWAOPT_FIRST_BWT_MARKERS
+    if (worker_cpu_ns) {
+        *worker_cpu_ns = 0;
+        for (i = 0; i < t.n_threads; ++i) *worker_cpu_ns += worker_samples[i];
+    }
+#endif
 
     pthread_attr_destroy(&attr);
     free(t.w);
 	free(tid);
     return full_launch;
 }
+
+#ifdef BWAOPT_FIRST_BWT_PILOT
+bool kt_for(void (*func)(void*, int, int, int), void *data, int n,
+            void (*after_launch)(void*), void *action)
+{
+    return first_bwt::launch(static_cast<worker_t *>(data)->nthreads, func, data, n, after_launch, action);
+}
+#endif
 
 void kt_for(void (*func)(void*, int, int, int), void *data, int n)
 {

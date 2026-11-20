@@ -37,6 +37,9 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <vector>
 #include "FMI_search.h"
 #include "teardown_overlap.h"
+#ifdef BWAOPT_FIRST_BWT_PILOT
+#include "first_bwt.h"
+#endif
 #include "memcpy_bwamem.h"
 #include "kstring.h"
 #include <pthread.h>
@@ -2118,15 +2121,14 @@ static void worker_aln(void *data, int seq_id, int batch_size, int tid)
 }
 
 /* Kernel, called by threads */
-static void worker_bwt(void *data, int seq_id, int batch_size, int tid)
+static inline void seed_block(worker_t *w, bseq1_t *seqs, int seq_id, int batch_size, int tid)
 {
-    worker_t *w = (worker_t*) data;
     printf_(VER, "4. Calling mem_kernel1_core..%d %d\n", seq_id, tid);
-    int seedBufSz = w->seedBufSize;
+    int64_t seedBufSz = w->seedBufSize;
 
     int memSize = w->nreads;
     if (batch_size < BATCH_SIZE) {
-        seedBufSz = (memSize - seq_id) * AVG_SEEDS_PER_READ;
+        seedBufSz = int64_t(memSize - seq_id) * AVG_SEEDS_PER_READ;
         // fprintf(stderr, "[%0.4d] Info: adjusted seedBufSz %d\n", tid, seedBufSz);
     }
 
@@ -2134,15 +2136,76 @@ static void worker_bwt(void *data, int seq_id, int batch_size, int tid)
     smem_dump_base = w->n_processed;  // for BWAOPT_SMEM_DUMP read ids
 #endif
     mem_kernel1_core(w->fmi, w->opt,
-                     w->seqs + seq_id,
+                     seqs,
                      batch_size,
                      w->chain_ar + seq_id,
-                     w->seedBuf + seq_id * AVG_SEEDS_PER_READ,
+                     w->seedBuf + int64_t(seq_id) * AVG_SEEDS_PER_READ,
                      seedBufSz,
                      &(w->mmc),
                      tid);
     printf_(VER, "4. Done mem_kernel1_core....\n");
 }
+
+static void worker_bwt(void *data, int seq_id, int batch_size, int tid)
+{
+    auto *w = static_cast<worker_t *>(data);
+    seed_block(w, w->seqs + seq_id, seq_id, batch_size, tid);
+}
+
+#ifdef BWAOPT_FIRST_BWT_PILOT
+namespace {
+struct SeedRange {
+    worker_t *worker;
+    bseq1_t *seqs;
+    int begin;
+};
+
+void seed_range(void *data, int start, int count, int tid)
+{
+    auto &r = *static_cast<SeedRange *>(data);
+    seed_block(r.worker, r.seqs + start, r.begin + start, count, tid);
+}
+
+void aln_range(void *data, int start, int count, int tid)
+{
+    auto &r = *static_cast<SeedRange *>(data);
+    worker_aln(r.worker, r.begin + start, count, tid);
+}
+}
+
+void first_bwt::seed_prefix(worker_t &w, const mem_opt_t *opt, int64_t processed,
+                            bseq1_t *descriptors, int begin, int count, Progress &progress)
+{
+    assert(begin == progress.reads && count > 0 && count % BATCH_SIZE == 0 &&
+           begin <= w.nreads && count <= w.nreads - begin);
+    w.opt = opt;
+    w.n_processed = processed;
+    SeedRange range{&w, descriptors, begin};
+    uint64_t cpu_ns = 0;
+    if (progress.trace) mark("prefix_begin", begin, begin + count, -1);
+    const uint64_t start = __rdtsc();
+    const bool full = launch(w.nthreads, seed_range, &range, count, nullptr, nullptr,
+                             progress.trace ? &cpu_ns : nullptr);
+    progress.early_ticks += __rdtsc() - start;
+    progress.reads += count;
+    progress.bwt_full &= full;
+    if (progress.trace) mark("prefix_join", begin, progress.reads, full, cpu_ns);
+}
+
+void first_bwt::align_before_growth(worker_t &w, bseq1_t *seqs, Progress &progress)
+{
+    assert(progress.reads > 0 && progress.reads <= w.nreads && !progress.prefix_aln);
+    w.seqs = seqs;
+    uint64_t cpu_ns = 0;
+    if (progress.trace) mark("prefix_aln_begin", 0, progress.reads, -1);
+    const uint64_t start = __rdtsc();
+    progress.aln_full = launch(w.nthreads, worker_aln, &w, progress.reads, nullptr, nullptr,
+                               progress.trace ? &cpu_ns : nullptr);
+    progress.early_ticks += __rdtsc() - start;
+    progress.prefix_aln = true;
+    if (progress.trace) mark("prefix_aln_join", 0, progress.reads, progress.aln_full, cpu_ns);
+}
+#endif
 
 int64_t sort_classify(mem_cache *mmc, int64_t pcnt, int tid)
 {
@@ -2279,7 +2342,11 @@ void mem_process_seqs(mem_opt_t *opt,
                       int n,
                       bseq1_t *seqs,
                       const mem_pestat_t *pes0,
-                      worker_t &w, uint8_t **final_reference_owner)
+                      worker_t &w, uint8_t **final_reference_owner
+#ifdef BWAOPT_FIRST_BWT_PILOT
+                      , first_bwt::Progress *prefix
+#endif
+                      )
 {
     mem_pestat_t pes[4];
     double ctime, rtime;
@@ -2295,19 +2362,67 @@ void mem_process_seqs(mem_opt_t *opt,
     uint64_t tim = __rdtsc();
     fprintf(stderr, "[0000] 1. Calling kt_for - worker_bwt\n");
 
+#ifdef BWAOPT_FIRST_BWT_PILOT
+    const int seeded = prefix ? prefix->reads : 0;
+    const bool trace = prefix && prefix->trace;
+    assert(seeded >= 0 && seeded <= n_ && seeded % BATCH_SIZE == 0);
+    bool bwt_full = !prefix || prefix->bwt_full;
+    uint64_t cpu_ns = 0;
+    if (trace) first_bwt::mark("bwt_begin", seeded, n_, -1);
+    if (seeded) {
+        if (seeded < n_) {
+            SeedRange range{&w, seqs + seeded, seeded};
+            bwt_full &= first_bwt::launch(w.nthreads, seed_range, &range, n_ - seeded,
+                                         nullptr, nullptr, trace ? &cpu_ns : nullptr);
+        }
+    } else if (trace) {
+        bwt_full = first_bwt::launch(w.nthreads, worker_bwt, &w, n_, nullptr, nullptr, &cpu_ns);
+    } else {
+        bwt_full = kt_for(worker_bwt, &w, n_, nullptr, nullptr);
+    }
+    if (trace) first_bwt::mark("bwt_join", seeded, n_, bwt_full, cpu_ns);
+#else
     const bool bwt_full = kt_for(worker_bwt, &w, n_, nullptr, nullptr); // SMEMs (+SAL)
+#endif
     teardown::joined("bwt", bwt_full);
 
     fprintf(stderr, "[0000] 2. Calling kt_for - worker_aln\n");
 
     // The joined BWT pool ended checkpoint reads. ALN still needs BNS/PAC.
-    const bool allow_release = final_reference_owner && bwt_full;
+    const bool allow_release = final_reference_owner && bwt_full
+#ifdef BWAOPT_FIRST_BWT_PILOT
+        && seeded < n_ && (!prefix || prefix->aln_full)
+#endif
+        ;
     auto free_checkpoints = [](void *arg) {
         static_cast<FMI_search *>(arg)->release_checkpoints(true);
     };
+#ifdef BWAOPT_FIRST_BWT_PILOT
+    const int aligned = prefix && prefix->prefix_aln ? seeded : 0;
+    bool aln_full = !prefix || prefix->aln_full;
+    auto checkpoint_action = allow_release ? +free_checkpoints : nullptr;
+    cpu_ns = 0;
+    if (trace) first_bwt::mark("aln_begin", aligned, n_, -1);
+    if (aligned) {
+        if (aligned < n_) {
+            SeedRange range{&w, seqs + aligned, aligned};
+            aln_full &= first_bwt::launch(w.nthreads, aln_range, &range, n_ - aligned,
+                                         checkpoint_action, w.fmi, trace ? &cpu_ns : nullptr);
+        }
+    } else if (trace) {
+        aln_full = first_bwt::launch(w.nthreads, worker_aln, &w, n_, checkpoint_action, w.fmi, &cpu_ns);
+    } else {
+        aln_full = kt_for(worker_aln, &w, n_, checkpoint_action, w.fmi);
+    }
+    if (trace) first_bwt::mark("aln_join", aligned, n_, aln_full, cpu_ns);
+#else
     const bool aln_full = kt_for(worker_aln, &w, n_, allow_release ? +free_checkpoints : nullptr, w.fmi);
+#endif
     teardown::joined("aln", aln_full);
     tprof[WORKER10][0] += __rdtsc() - tim;
+#ifdef BWAOPT_FIRST_BWT_PILOT
+    if (prefix) tprof[WORKER10][0] += prefix->early_ticks;
+#endif
 
 
     // PAIRED_END
@@ -2340,8 +2455,17 @@ void mem_process_seqs(mem_opt_t *opt,
     };
     // The preceding ALN join ended expanded-reference reads. An incomplete
     // launch leaves this allocation on the ordinary cleanup path.
-    const bool sam_full = kt_for(worker_sam, &w, n_,
-        allow_release && aln_full ? +free_reference : nullptr, &reference);
+    auto reference_action = allow_release && aln_full ? +free_reference : nullptr;
+#ifdef BWAOPT_FIRST_BWT_PILOT
+    if (trace) first_bwt::mark("sam_begin", 0, n_, -1);
+    cpu_ns = 0;
+    const bool sam_full = trace
+        ? first_bwt::launch(w.nthreads, worker_sam, &w, n_, reference_action, &reference, &cpu_ns)
+        : kt_for(worker_sam, &w, n_, reference_action, &reference);
+    if (trace) first_bwt::mark("sam_join", 0, n_, sam_full, cpu_ns);
+#else
+    const bool sam_full = kt_for(worker_sam, &w, n_, reference_action, &reference);
+#endif
     teardown::joined("sam", sam_full);
     tprof[WORKER20][0] += __rdtsc() - tim;
 
@@ -2350,6 +2474,14 @@ void mem_process_seqs(mem_opt_t *opt,
             __func__, n, cputime() - ctime, realtime() - rtime);
 
 }
+
+#ifdef BWAOPT_FIRST_BWT_PILOT
+void mem_process_seqs(mem_opt_t *opt, int64_t n_processed, int n, bseq1_t *seqs,
+                      const mem_pestat_t *pes0, worker_t &w, uint8_t **final_reference_owner)
+{
+    mem_process_seqs(opt, n_processed, n, seqs, pes0, w, final_reference_owner, nullptr);
+}
+#endif
 
 void mem_process_seqs(mem_opt_t *opt, int64_t n_processed,
                       int n, bseq1_t *seqs, const mem_pestat_t *pes0,

@@ -41,6 +41,9 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "FMI_search.h"
 #include "index_memory.h"
 #include "teardown_overlap.h"
+#ifdef BWAOPT_FIRST_BWT_PILOT
+#include "first_bwt.h"
+#endif
 #include <cerrno>
 #include "mech_scratch.h"
 
@@ -211,7 +214,11 @@ void memoryAlloc(ktp_aux_t *aux, worker_t &w, int32_t nreads, int32_t nthreads)
 }
 
 ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt,
-                        worker_t &w, uint8_t **final_reference_owner)
+                        worker_t &w, uint8_t **final_reference_owner
+#ifdef BWAOPT_FIRST_BWT_PILOT
+                        , first_bwt::Progress *prefix
+#endif
+                        )
 {
     ktp_aux_t *aux = (ktp_aux_t*) shared;
     ktp_data_t *ret = (ktp_data_t*) data;
@@ -260,11 +267,33 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt,
         if (w.nreads < ret->n_seqs)
         {
             fprintf(stderr, "[0000] Reallocating initial memory allocations!!\n");
-            free(w.regs); free(w.chain_ar); free(w.seedBuf);
+#ifdef BWAOPT_FIRST_BWT_PILOT
+            mem_alnreg_v *saved = nullptr;
+            if (prefix && prefix->reads) {
+                // ALN owns and frees the prefix chains and spilled seeds.
+                first_bwt::align_before_growth(w, ret->seqs, *prefix);
+                saved = w.regs;
+            } else
+#endif
+            free(w.regs);
+            free(w.chain_ar); free(w.seedBuf);
             w.nreads = ret->n_seqs;
             w.regs = (mem_alnreg_v *) calloc(w.nreads, sizeof(mem_alnreg_v));
+#ifdef BWAOPT_FIRST_BWT_PILOT
+            if (saved) {
+                assert(w.regs != nullptr);
+                memcpy(w.regs, saved, size_t(prefix->reads) * sizeof(mem_alnreg_v));
+                free(saved);
+                if (prefix->trace) first_bwt::mark("resize", prefix->reads, w.nreads, prefix->aln_full);
+            }
+#endif
             w.chain_ar = (mem_chain_v*) malloc (w.nreads * sizeof(mem_chain_v));
-            w.seedBuf = (mem_seed_t *) calloc(sizeof(mem_seed_t), w.nreads * AVG_SEEDS_PER_READ);
+#ifdef BWAOPT_FIRST_BWT_PILOT
+            const size_t seed_count = size_t(w.nreads) * AVG_SEEDS_PER_READ;
+#else
+            const size_t seed_count = w.nreads * AVG_SEEDS_PER_READ;
+#endif
+            w.seedBuf = (mem_seed_t *) calloc(sizeof(mem_seed_t), seed_count);
             assert(w.regs != NULL); assert(w.chain_ar != NULL); assert(w.seedBuf != NULL);
         }
 
@@ -317,9 +346,16 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt,
                              ret->n_seqs,
                              ret->seqs,
                              aux->pes0,
-                             w, final_reference_owner);
+                             w, final_reference_owner
+#ifdef BWAOPT_FIRST_BWT_PILOT
+                             , prefix
+#endif
+                             );
         }
         tprof[MEM_PROCESS2][0] += __rdtsc() - tim;
+#ifdef BWAOPT_FIRST_BWT_PILOT
+        if (prefix) tprof[MEM_PROCESS2][0] += prefix->early_ticks;
+#endif
                 
         aux->n_processed += ret->n_seqs;
         return ret;
@@ -348,6 +384,15 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt,
 
     return 0;
 }
+
+
+#ifdef BWAOPT_FIRST_BWT_PILOT
+ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, worker_t &w,
+                         uint8_t **final_reference_owner)
+{
+    return kt_pipeline(shared, step, data, opt, w, final_reference_owner, nullptr);
+}
+#endif
 
 static void *ktp_worker(void *data)
 {
@@ -390,10 +435,18 @@ static void *ktp_worker(void *data)
     pthread_exit(0);
 }
 
-extern int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w);
+extern int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w
+#ifdef BWAOPT_FIRST_BWT_PILOT
+                      , bool named_inputs
+#endif
+                      );
 extern int pipeio_enabled(int no_mt_io, int nfds, int *fds);
 
-static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads, int use_pipeio)
+static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads, int use_pipeio
+#ifdef BWAOPT_FIRST_BWT_PILOT
+                   , bool named_inputs
+#endif
+                   )
 {
     ktp_aux_t   *aux = (ktp_aux_t*) shared;
     worker_t     w;
@@ -503,7 +556,11 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads, int 
     int pio_rc = 1;
     if (use_pipeio) {
         fprintf(stderr, "* Pipelined I/O: parser per input file + batcher + writer\n\n");
-        pio_rc = pipeio_run(aux, opt, w);   // non-zero: not started, input untouched
+        pio_rc = pipeio_run(aux, opt, w
+#ifdef BWAOPT_FIRST_BWT_PILOT
+                            , named_inputs
+#endif
+                            );   // non-zero: not started, input untouched
     }
     if (pio_rc != 0) {
     aux_.n_workers = p_nt;
@@ -1006,7 +1063,19 @@ int main_mem(int argc, char *argv[])
     /* Relay process function */
     {
         int in_fds[2] = { fd, aux.ks2 ? fd2 : -1 };
-        process(&aux, fp, fp2, no_mt_io? 1:2, pipeio_enabled(no_mt_io, aux.ks2 ? 2 : 1, in_fds));
+#ifdef BWAOPT_FIRST_BWT_PILOT
+        const auto ordinary_file = [](const char *name, int file) {
+            return file != STDIN_FILENO && strcmp(name, "/dev/stdin") != 0 &&
+                strcmp(name, "/dev/fd/0") != 0 && strcmp(name, "/proc/self/fd/0") != 0;
+        };
+        const bool named_inputs = aux.ks2 && ordinary_file(argv[optind + 1], fd) &&
+            ordinary_file(argv[optind + 2], fd2);
+#endif
+        process(&aux, fp, fp2, no_mt_io? 1:2, pipeio_enabled(no_mt_io, aux.ks2 ? 2 : 1, in_fds)
+#ifdef BWAOPT_FIRST_BWT_PILOT
+                , named_inputs
+#endif
+                );
     }
 
     tprof[PROCESS][0] += __rdtsc() - tim;

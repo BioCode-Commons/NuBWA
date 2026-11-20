@@ -26,6 +26,14 @@
 #include "fastmap.h"
 #include "profiling.h"
 #include "teardown_overlap.h"
+#ifdef BWAOPT_FIRST_BWT_PILOT
+#include "first_bwt.h"
+#include <algorithm>
+#include <new>
+#endif
+#ifdef BWAOPT_FIRST_BWT_MARKERS
+#include <atomic>
+#endif
 
 #define PIPEIO_MAX_LIVE 3
 #define PIPEIO_BLOCK    2048                 // events per block
@@ -54,6 +62,29 @@ namespace {
 
 struct Ev { bseq1_t r; int rc; bool clean_eof; }; // rc >= 0: record; rc < 0: kseq_read result
 struct Block { std::vector<Ev> v; size_t bytes; Block() : bytes(0) {} };
+
+#ifdef BWAOPT_FIRST_BWT_PILOT
+struct ComputeEvent {
+    union { ktp_data_t *packet; bseq1_t *snapshot; };
+    int begin = 0, count = 0;
+    ComputeEvent(ktp_data_t *p = nullptr) : packet(p) {}
+    ComputeEvent(bseq1_t *p, int first, int n) : snapshot(p), begin(first), count(n) {}
+};
+constexpr size_t prefix_budget = 60ull << 20;
+constexpr int prefix_stripes = 4;
+#else
+using ComputeEvent = ktp_data_t *;
+#endif
+
+#ifdef BWAOPT_FIRST_BWT_MARKERS
+struct FirstIoTrace {
+    bool enabled;
+    std::atomic<bool> done{false};
+};
+struct ParserSample {
+    std::atomic<uint64_t> cpu{0}, push_wait{0};
+};
+#endif
 
 static void free_rec(bseq1_t &r)
 {
@@ -97,11 +128,21 @@ template <class T> struct BQ {
     ~BQ() { pthread_cond_destroy(&not_empty); pthread_cond_destroy(&not_full); pthread_mutex_destroy(&mu); }
     bool full(size_t add) { return q.size() >= cap || (!q.empty() && curw + add > maxw); }
     /* false: cancelled, the item was NOT queued (caller keeps ownership) */
-    bool push(const T &v, size_t wt = 0) {
+    bool push(const T &v, size_t wt = 0
+#ifdef BWAOPT_FIRST_BWT_MARKERS
+              , uint64_t *first_wait_ns = nullptr
+#endif
+              ) {
         pthread_mutex_lock(&mu);
         if (!cancelled && full(wt)) {
     P4_MEASURE(double t = now_s();)
+#ifdef BWAOPT_FIRST_BWT_MARKERS
+            const uint64_t begin = first_wait_ns ? teardown::monotonic_ns() : 0;
+#endif
             while (!cancelled && full(wt)) pthread_cond_wait(&not_full, &mu);
+#ifdef BWAOPT_FIRST_BWT_MARKERS
+            if (first_wait_ns) *first_wait_ns += teardown::monotonic_ns() - begin;
+#endif
     P4_MEASURE(wait_push += now_s() - t;)
         }
         if (cancelled) { pthread_mutex_unlock(&mu); return false; }
@@ -110,6 +151,25 @@ template <class T> struct BQ {
         pthread_mutex_unlock(&mu);
         return true;
     }
+#ifdef BWAOPT_FIRST_BWT_PILOT
+    // A prefix is optional. Roll back a partial enqueue without moving
+    // descriptor ownership or blocking the ordinary batch producer.
+    bool offer_prefix(const T &v) {
+        pthread_mutex_lock(&mu);
+        if (closed || full(0)) { pthread_mutex_unlock(&mu); return false; }
+        try {
+            w.push_back(0);
+            try { q.push_back(v); }
+            catch (const std::bad_alloc &) { w.pop_back(); throw; }
+        } catch (const std::bad_alloc &) {
+            pthread_mutex_unlock(&mu);
+            return false;
+        }
+        pthread_cond_signal(&not_empty);
+        pthread_mutex_unlock(&mu);
+        return true;
+    }
+#endif
     void close(bool clean = false) {
         pthread_mutex_lock(&mu); closed = true; clean_close = clean;
         pthread_cond_broadcast(&not_empty); pthread_cond_broadcast(&not_full); pthread_mutex_unlock(&mu);
@@ -146,6 +206,10 @@ struct Stream {
     Gate *gate;
     BQ<Block*> q;
     pthread_t th; bool started;
+#ifdef BWAOPT_FIRST_BWT_MARKERS
+    FirstIoTrace *first_trace = nullptr;
+    ParserSample first_sample;
+#endif
     P4_MEASURE(double busy;)           // total thread wall time (inflate+parse), s
     // consumer side
     Block *cur; size_t idx; bool ended, clean_end;
@@ -184,6 +248,11 @@ void *stream_thread(void *arg)
 {
     Stream *s = (Stream*) arg;
     if (s->gate->wait() < 0) return 0;
+#ifdef BWAOPT_FIRST_BWT_MARKERS
+    const bool trace = s->first_trace && s->first_trace->enabled;
+    const uint64_t cpu_start = trace ? first_bwt::thread_cpu_ns() : 0;
+    uint64_t wait_ns = 0;
+#endif
     P4_MEASURE(double t0 = now_s();)
     Block *b = new Block(); b->v.reserve(PIPEIO_BLOCK);
     Ev e;
@@ -205,7 +274,16 @@ void *stream_thread(void *arg)
         if (!run || b->v.size() >= PIPEIO_BLOCK || b->bytes >= PIPEIO_BLOCK_BYTES) {
     P4_MEASURE(s->busy = now_s() - t0 - s->q.wait_push;)
             size_t wt = b->bytes;
-            if (!s->q.push(b, wt)) { free_block(b); b = 0; break; }   // cancelled
+#ifdef BWAOPT_FIRST_BWT_MARKERS
+            const bool sample = trace && !s->first_trace->done.load(std::memory_order_relaxed);
+            if (sample)
+                s->first_sample.cpu.store(first_bwt::thread_cpu_ns() - cpu_start, std::memory_order_relaxed);
+            const bool queued = s->q.push(b, wt, sample ? &wait_ns : nullptr);
+            if (sample) s->first_sample.push_wait.store(wait_ns, std::memory_order_relaxed);
+#else
+            const bool queued = s->q.push(b, wt);
+#endif
+            if (!queued) { free_block(b); b = 0; break; }   // cancelled
             b = 0;
             if (!run) break;
             b = new Block(); b->v.reserve(PIPEIO_BLOCK);
@@ -233,7 +311,14 @@ struct Tokens {
 struct Ctx {
     ktp_aux_t *aux;
     Stream *s1, *s2;
-    BQ<ktp_data_t*> *to_compute, *to_write;
+    BQ<ComputeEvent> *to_compute;
+    BQ<ktp_data_t*> *to_write;
+#ifdef BWAOPT_FIRST_BWT_PILOT
+    int prefix_limit;
+#endif
+#ifdef BWAOPT_FIRST_BWT_MARKERS
+    FirstIoTrace *first_trace;
+#endif
     Tokens *tokens;
     Gate *gate;
     P4_MEASURE(double batcher_busy, batcher_wait;)   // service time / blocked on parsers+tokens
@@ -251,6 +336,51 @@ static bool valid_final_pairs(const ktp_data_t &batch)
     return true;
 }
 
+#ifdef BWAOPT_FIRST_BWT_PILOT
+static bool option_enabled()
+{
+#if defined(BWAOPT_EXPERIMENTAL) || defined(BWAOPT_CHAIN_DUMP) || defined(BWAOPT_MEASURE)
+    return false;
+#else
+    const char *value = getenv("BWAOPT_FIRST_BWT");
+    if (!value || strcmp(value, "1") != 0 || bwa_verbose >= 4) return false;
+    for (const char *key : {"BWAOPT_SMEM_DUMP", "BWAOPT_CHAIN_DUMP_FILE", "BWAOPT_BSW_DUMP", "BWAOPT_B6_SIM",
+                            "BWAOPT_BSW_TICKS", "BWAOPT_TEST_SMEM_CAP", "BWAOPT_TEST_SMEM_REALLOC"}) {
+        const char *diagnostic = getenv(key);
+        if (diagnostic && *diagnostic) return false;
+    }
+    return true;
+#endif
+}
+
+static bool allow_snapshot(int published)
+{
+#ifdef BWAOPT_FIRST_BWT_VERIFY
+    const char *limit = getenv("BWAOPT_FIRST_BWT_TEST_ALLOC_FAIL_AFTER");
+    if (limit && published >= atoi(limit)) return false;
+#endif
+    return true;
+}
+#endif
+
+#ifdef BWAOPT_FIRST_BWT_MARKERS
+static void trace_publication(const Ctx &c, const char *phase, int begin, int end, int64_t bases,
+                              uint64_t copied_ns, uint64_t batcher_start)
+{
+    const auto &a = c.s1->first_sample;
+    const auto &b = c.s2->first_sample;
+    fprintf(stderr, "[FIRST-BWT] event=%s begin=%d end=%d bases=%lld copy_ns=%llu batcher_cpu_ns=%llu "
+                    "parser1_cpu_ns=%llu parser2_cpu_ns=%llu parser1_push_wait_ns=%llu parser2_push_wait_ns=%llu time_ns=%llu\n",
+            phase, begin, end, (long long)bases, (unsigned long long)copied_ns,
+            (unsigned long long)(first_bwt::thread_cpu_ns() - batcher_start),
+            (unsigned long long)a.cpu.load(std::memory_order_relaxed),
+            (unsigned long long)b.cpu.load(std::memory_order_relaxed),
+            (unsigned long long)a.push_wait.load(std::memory_order_relaxed),
+            (unsigned long long)b.push_wait.load(std::memory_order_relaxed),
+            (unsigned long long)teardown::monotonic_ns());
+}
+#endif
+
 void *batcher_thread(void *arg)
 {
     Ctx *c = (Ctx*) arg;
@@ -262,6 +392,15 @@ void *batcher_thread(void *arg)
     // empty results, keep reading after fewer.
     int empties = 0;
     bool input_ok = true;
+#ifdef BWAOPT_FIRST_BWT_PILOT
+    int divisor = c->prefix_limit ? 16 : 1;
+    int published = 0;
+    int offers = 0;
+#endif
+#ifdef BWAOPT_FIRST_BWT_MARKERS
+    bool trace_first = c->first_trace->enabled;
+    const uint64_t batcher_start = trace_first ? first_bwt::thread_cpu_ns() : 0;
+#endif
     for (;;) {
     P4_MEASURE(double tw = now_s();)
         c->tokens->acquire();
@@ -292,6 +431,41 @@ void *batcher_thread(void *arg)
             e1.r.id = n; seqs[n++] = e1.r; size += e1.r.l_seq;
             if (c->s2) { e2.r.id = n; seqs[n++] = e2.r; size += e2.r.l_seq; }
             if (size >= aux->task_size && (n & 1) == 0) break;
+#ifdef BWAOPT_FIRST_BWT_PILOT
+            if (divisor >= 2 && n % BATCH_SIZE == 0) {
+                const int old_divisor = divisor;
+                while (divisor >= 2 && size >= aux->task_size / divisor + (aux->task_size % divisor != 0))
+                    divisor /= 2;
+                if (old_divisor != divisor) {
+                    // The limit bounds both the shared backing slab and the
+                    // cumulative snapshot bytes. Each event owns only headers.
+                    const auto count = n - published;
+                    bseq1_t *copy = nullptr;
+                    if (n <= c->prefix_limit && allow_snapshot(offers))
+                        copy = static_cast<bseq1_t *>(malloc(size_t(count) * sizeof(*copy)));
+                    if (copy) {
+#ifdef BWAOPT_FIRST_BWT_MARKERS
+                        const uint64_t copy_start = trace_first ? teardown::monotonic_ns() : 0;
+#endif
+                        memcpy(copy, seqs + published, size_t(count) * sizeof(*copy));
+                        if (c->to_compute->offer_prefix(ComputeEvent(copy, published, int(count)))) {
+#ifdef BWAOPT_FIRST_BWT_MARKERS
+                            if (trace_first)
+                                trace_publication(*c, "publish", published, int(n), size,
+                                                  teardown::monotonic_ns() - copy_start, batcher_start);
+#endif
+                            published = int(n);
+                            ++offers;
+                        } else {
+                            free(copy);
+                            divisor = 1;
+                        }
+                    } else {
+                        divisor = 1;
+                    }
+                }
+            }
+#endif
         }
         if (size == 0) {
             if (n != 0) input_ok = false;
@@ -321,7 +495,17 @@ void *batcher_thread(void *arg)
         }
         ktp_data_t *d = (ktp_data_t*) calloc(1, sizeof(ktp_data_t));
         d->n_seqs = (int) n; d->seqs = seqs;
-        c->to_compute->push(d);
+#ifdef BWAOPT_FIRST_BWT_PILOT
+        divisor = 1;
+#endif
+#ifdef BWAOPT_FIRST_BWT_MARKERS
+        if (trace_first) {
+            trace_publication(*c, "packet_ready", 0, int(n), size, 0, batcher_start);
+            c->first_trace->done.store(true, std::memory_order_relaxed);
+            trace_first = false;
+        }
+#endif
+        c->to_compute->push(ComputeEvent(d));
     }
     // release parsers that may be blocked on full queues (e.g. unequal mate counts)
     c->s1->q.cancel();
@@ -409,7 +593,11 @@ int pipeio_enabled(int no_mt_io, int nfds, int *fds)
 
 /* Returns 0 on success. Returns non-zero if the pipeline could not be started;
    in that case no input has been consumed and the caller falls back to the stock pipeline. */
-int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w)
+int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w
+#ifdef BWAOPT_FIRST_BWT_PILOT
+               , bool named_inputs
+#endif
+               )
 {
 #ifdef BWAOPT_MEASURE
     const char *sk = getenv("BWAOPT_SKIP_COMPUTE");
@@ -418,10 +606,32 @@ int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w)
     Gate gate;
     Stream s1(aux->ks, aux->copy_comment, &gate);
     Stream *s2 = aux->ks2 ? new Stream(aux->ks2, aux->copy_comment, &gate) : 0;
-    BQ<ktp_data_t*> toc(PIPEIO_MAX_LIVE), tow(PIPEIO_MAX_LIVE + 1);
+    const bool paired = s2 && (opt->flag & MEM_F_PE) && !(opt->flag & MEM_F_SMARTPE);
+#ifdef BWAOPT_FIRST_BWT_PILOT
+    const bool enabled = paired && named_inputs && aux->task_size > 0 && w.nreads >= BATCH_SIZE && option_enabled();
+    const size_t capacity = enabled ? std::min(size_t(w.nreads), prefix_budget / sizeof(bseq1_t)) : 0;
+    const int prefix_limit = int((capacity / BATCH_SIZE) * BATCH_SIZE);
+    // Preserve the whole-packet live limit. At most four extra notices fit
+    // before the first packet and do not consume a packet token.
+    BQ<ComputeEvent> toc(PIPEIO_MAX_LIVE + (prefix_limit ? prefix_stripes : 0));
+#else
+    BQ<ComputeEvent> toc(PIPEIO_MAX_LIVE);
+#endif
+    BQ<ktp_data_t*> tow(PIPEIO_MAX_LIVE + 1);
     Tokens tokens(PIPEIO_MAX_LIVE);
     Ctx c; memset((void*)&c, 0, sizeof(c));
     c.aux = aux; c.s1 = &s1; c.s2 = s2; c.to_compute = &toc; c.to_write = &tow; c.tokens = &tokens; c.gate = &gate;
+#ifdef BWAOPT_FIRST_BWT_PILOT
+    c.prefix_limit = prefix_limit;
+    first_bwt::Progress prefix;
+#endif
+#ifdef BWAOPT_FIRST_BWT_MARKERS
+    FirstIoTrace first_trace{paired && named_inputs && first_bwt::trace_enabled()};
+    c.first_trace = &first_trace;
+    s1.first_trace = &first_trace;
+    if (s2) s2->first_trace = &first_trace;
+    prefix.trace = first_trace.enabled;
+#endif
 
     P4_MEASURE(double tstart = now_s();)
     pthread_t tb, tw;
@@ -441,17 +651,40 @@ int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w)
         delete s2;
         return 1;
     }
+#ifdef BWAOPT_FIRST_BWT_MARKERS
+    if (prefix.trace) first_bwt::mark("gate_open", 0, prefix_limit, -1);
+#endif
     gate.set(1);
 
-    const bool paired = s2 && (opt->flag & MEM_F_PE) && !(opt->flag & MEM_F_SMARTPE);
     const bool overlap = paired && teardown::overlap_enabled();
     const bool report = teardown::report_enabled();
     P4_MEASURE(double pool_wait = 0, compute_busy = 0;)
-    ktp_data_t *d;
+    ComputeEvent event;
     for (;;) {
     P4_MEASURE(double t0 = now_s();)
         AfterPop ready{};
-        if (!toc.pop(d, overlap || report ? &ready : nullptr)) break;
+#ifdef BWAOPT_FIRST_BWT_MARKERS
+        const bool trace_pop = prefix.trace && c.nbatches == 0;
+        const uint64_t wait_start = trace_pop ? teardown::monotonic_ns() : 0;
+#endif
+        if (!toc.pop(event, overlap || report ? &ready : nullptr)) break;
+#ifdef BWAOPT_FIRST_BWT_MARKERS
+        if (trace_pop)
+            fprintf(stderr, "[FIRST-BWT] event=queue_pop prefix=%d wait_ns=%llu time_ns=%llu\n", event.count != 0,
+                    (unsigned long long)(teardown::monotonic_ns() - wait_start),
+                    (unsigned long long)teardown::monotonic_ns());
+#endif
+#ifdef BWAOPT_FIRST_BWT_PILOT
+        if (event.count) {
+            assert(c.nbatches == 0);
+            first_bwt::seed_prefix(w, opt, aux->n_processed, event.snapshot, event.begin, event.count, prefix);
+            free(event.snapshot);
+            continue;
+        }
+        ktp_data_t *d = event.packet;
+#else
+        ktp_data_t *d = event;
+#endif
         const bool final = paired && d->n_seqs > 0 && (d->n_seqs & 1) == 0 && ready.final();
         const bool valid_pairs = final && valid_final_pairs(*d);
         const bool armed = valid_pairs && overlap;
@@ -468,7 +701,13 @@ int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w)
         } else
 #endif
         {
+#ifdef BWAOPT_FIRST_BWT_PILOT
+            auto *first = c.nbatches == 0 && (prefix.reads || prefix.trace) ? &prefix : nullptr;
+            if (first && first->trace) first_bwt::mark("packet_arrival", 0, d->n_seqs, armed);
+            d = kt_pipeline(aux, 1, d, opt, w, armed ? &aux->ref_string : nullptr, first);
+#else
             d = kt_pipeline(aux, 1, d, opt, w, armed ? &aux->ref_string : nullptr);
+#endif
         }
     P4_MEASURE(compute_busy += now_s() - t1;)
         c.nbatches++;
