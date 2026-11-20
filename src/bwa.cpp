@@ -32,6 +32,19 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <stdio.h>
 #include <zlib.h>
 #include <assert.h>
+#ifdef BWAOPT_CIGAR_BAND_PILOT
+#include <cstdlib>
+#include "cigar_band.h"
+
+static bool cigar_band_enabled()
+{
+    static const bool enabled = [] {
+        const char *value = std::getenv("BWAOPT_CIGAR_BAND");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+#endif
 #include "bntseq.h"
 #include "bwa.h"
 #include "ksw.h"
@@ -318,6 +331,11 @@ uint32_t *bwa_gen_cigar2(const int8_t mat[25], int o_del, int e_del, int o_ins, 
             fprintf(stderr, "* Global ref:   "); for (i = 0; i < rlen; ++i) fputc("ACGTN"[(int)rseq[i]], stderr); fputc('\n', stderr);
             fprintf(stderr, "* Global query: "); for (i = 0; i < l_query; ++i) fputc("ACGTN"[(int)query[i]], stderr); fputc('\n', stderr);
         }
+#ifdef BWAOPT_CIGAR_BAND_PILOT
+        if (n_cigar && cigar_band_enabled())
+            w = cigar_band::narrow(mat, o_del, e_del, o_ins, e_ins, l_query, query,
+                                   rlen, rseq, w, true).band;
+#endif
         *score = ksw_global2(l_query, query, rlen, rseq, 5, mat, o_del, e_del, o_ins, e_ins, w, n_cigar, &cigar);
     }
     if (NM && n_cigar) {// compute NM and MD
