@@ -50,6 +50,46 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <algorithm>
 #endif
 
+#if __AVX512BW__ && !MAINY && !SORT_PAIRS && !P5_COUNTERS && !RDT && !defined(BWAOPT_SCALAR_ORACLE)
+#include <new>
+#define KSWV_LINKED_REVERSE_BAND 1
+
+struct RescueReverseByteProducer {
+    static ReverseBandResult run(kswv &sw, SeqPair *pairs, int count,
+        const SeqPair *original, int result_count, uint8_t *ref, size_t ref_size,
+        uint8_t *query, size_t query_size, kswr_t *aln)
+    {
+        return sw.getScores8ReverseLinked(pairs, count, original, result_count, ref, ref_size,
+                                          query, query_size, aln);
+    }
+};
+
+static bool rescue_reverse_band_requested()
+{
+    static const bool on = [] {
+        const char *value = getenv("BWAOPT_RESCUE_REVERSE_BAND");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return on;
+}
+
+#ifdef BWAOPT_RESCUE_REVERSE_BAND_AUDIT
+static const char *reverse_band_route(ReverseBandStatus status)
+{
+    switch (status) {
+        case ReverseBandStatus::empty: return "empty";
+        case ReverseBandStatus::applied: return "applied";
+        case ReverseBandStatus::guard_fallback: return "native_guard";
+        case ReverseBandStatus::stop_fallback: return "native_stop";
+        case ReverseBandStatus::invalid_input: return "invalid_input";
+    }
+    return "unknown";
+}
+#endif
+#else
+#define KSWV_LINKED_REVERSE_BAND 0
+#endif
+
 /* Per-thread mate-rescue scratch state (valid within one read pair).
  * rev[k]  : reverse complement of s[k].seq, built once per pair instead of once
  *           per rescue window (same bytes as the per-window loop).
@@ -873,16 +913,36 @@ int mem_sam_pe_batch(const mem_opt_t *opt, mem_cache *mmc,
     exit(EXIT_FAILURE);
 #endif
 
+#if KSWV_LINKED_REVERSE_BAND
+    // The reverse compaction overwrites the forward array. Capture each
+    // submitted original byte descriptor by the same immutable result ID.
+    const bool reverse_requested = rescue_reverse_band_requested();
+    const int64_t ref_capacity = mmc->wsize_buf_ref[tid*CACHE_LINE];
+    const int64_t query_capacity = mmc->wsize_buf_qer[tid*CACHE_LINE];
+    std::unique_ptr<SeqPair[]> reverse_originals;
+    if (reverse_requested && pcnt8 > 0 && pcnt8 <= pcnt && pcnt <= INT32_MAX - SIMD_WIDTH8 &&
+        opt->a == 1 && opt->b == 4 && opt->o_del == 6 && opt->e_del == 1 &&
+        opt->o_ins == 6 && opt->e_ins == 1 && ref_capacity > 0 && query_capacity > 0)
+        reverse_originals.reset(new (std::nothrow) SeqPair[pcnt]());
+#endif
+
     // Post-processing
     int pos = 0, pos8 = 0, pos16 = 0;
     for (int i=0; i<pcnt8; i++)
     {
         SeqPair sp = seqPairArray[i];
         int ind = sp.regid;
+#if KSWV_LINKED_REVERSE_BAND
+        if (reverse_originals && (ind < 0 || ind >= pcnt))
+            err_fatal(__func__, "invalid forward byte result ID %d", ind);
+#endif
         kswr_t r = aln[ind];
         int xtra = sp.h0;
         if ((xtra & KSW_XSTART) == 0 || ((xtra & KSW_XSUBO) && r.score < (xtra & 0xffff))) continue; 
         
+#if KSWV_LINKED_REVERSE_BAND
+        if (reverse_originals) reverse_originals[ind] = sp;
+#endif
         sp.h0 = KSW_XSTOP | r.score;
         sp.len2 = r.qe + 1;
         uint8_t *qs = seqBufQer + sp.idq;
@@ -915,7 +975,47 @@ int mem_sam_pe_batch(const mem_opt_t *opt, mem_cache *mmc,
 
 #if __AVX512BW__
     pwsw->getScores16(seqPairArray + pos8, seqBufRef, seqBufQer, aln, pos16, nthreads, 1);
-    pwsw->getScores8(seqPairArray, seqBufRef, seqBufQer, aln, pos8, nthreads, 1);
+#if KSWV_LINKED_REVERSE_BAND
+    if (reverse_originals && pos8 > 0) {
+#ifdef BWAOPT_RESCUE_REVERSE_BAND_AUDIT
+        std::vector<kswr_t> native_results(pcnt);
+        memcpy(native_results.data(), aln, size_t(pcnt) * sizeof(kswr_t));
+#endif
+        const auto evidence = RescueReverseByteProducer::run(*pwsw, seqPairArray, pos8,
+            reverse_originals.get(), int(pcnt), seqBufRef, size_t(ref_capacity),
+            seqBufQer, size_t(query_capacity), aln);
+        if (evidence.status == ReverseBandStatus::invalid_input)
+            err_fatal(__func__, "invalid storage for a linked reverse byte batch of %d lanes", pos8);
+#ifdef BWAOPT_RESCUE_REVERSE_BAND_AUDIT
+        int matched = 0;
+        if (evidence.status == ReverseBandStatus::applied) {
+            const int rounded = (pos8 + SIMD_WIDTH8 - 1) / SIMD_WIDTH8 * SIMD_WIDTH8;
+            std::vector<SeqPair> native_pairs(rounded);
+            for (int i = 0; i < pos8; ++i) native_pairs[i] = seqPairArray[i];
+            pwsw->getScores8(native_pairs.data(), seqBufRef, seqBufQer, native_results.data(), pos8, nthreads, 1);
+            for (int i = 0; i < pos8; ++i) {
+                const int id = seqPairArray[i].regid;
+                const auto &a = aln[id], &b = native_results[id];
+                if (a.score != b.score || a.te != b.te || a.qe != b.qe || a.score2 != b.score2 ||
+                    a.te2 != b.te2 || a.tb != b.tb || a.qb != b.qb)
+                    err_fatal(__func__, "linked reverse output differs at result ID %d", id);
+                ++matched;
+            }
+        }
+        fprintf(stderr, "[RESCUE-REVERSE-BAND] route=%s byte=%d word=%d groups=%d cells=%llu exact_fields=%d\n",
+                reverse_band_route(evidence.status), pos8, pos16, evidence.packed_groups,
+                (unsigned long long)evidence.vector_cells, matched);
+#endif
+    } else
+#endif
+    {
+        pwsw->getScores8(seqPairArray, seqBufRef, seqBufQer, aln, pos8, nthreads, 1);
+#if KSWV_LINKED_REVERSE_BAND && defined(BWAOPT_RESCUE_REVERSE_BAND_AUDIT)
+        if (reverse_requested && (pos8 || pos16))
+            fprintf(stderr, "[RESCUE-REVERSE-BAND] route=%s byte=%d word=%d groups=0 cells=0 exact_fields=0\n",
+                    pos8 ? "native_producer" : "native_word_only", pos8, pos16);
+#endif
+    }
 #else
     fprintf(stderr, "Error: This should not have happened!! \nPlease look in to AVX512 macros\n");
     exit(EXIT_FAILURE);
@@ -1353,6 +1453,11 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
 #if !MATE_SORT
         bool committed = false;
 #endif
+#if KSWV_LINKED_REVERSE_BAND && defined(BWAOPT_RESCUE_REVERSE_BAND_AUDIT)
+        int observed_id = -2, observed_score = -1, observed_tb = -1, observed_qb = -1;
+        bool observed_insert = false;
+#endif
+
 #ifdef BWAOPT_RESCUE_INSERT_DIAGNOSTIC
         rescue_insert_metrics metrics;
         rescue_insert_result route = rescue_insert_result::disabled;
@@ -1410,6 +1515,13 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                 _mm_lfence();
                 insert_start = __rdtsc();
             }
+#endif
+#if KSWV_LINKED_REVERSE_BAND && defined(BWAOPT_RESCUE_REVERSE_BAND_AUDIT)
+            observed_id = index;
+            observed_score = aln.score;
+            observed_tb = aln.tb;
+            observed_qb = aln.qb;
+            observed_insert = aln.score >= opt->min_seed_len && aln.qb >= 0;
 #endif
             memset(&b, 0, sizeof(mem_alnreg_t));
             if (aln.score >= opt->min_seed_len && aln.qb >= 0) { // something goes wrong if aln.qb < 0
@@ -1505,6 +1617,25 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
         #else
         if (n) ma->n = mem_dedup_patch(opt, 0, 0, 0, ma->n, ma->a);
         #endif
+#if KSWV_LINKED_REVERSE_BAND && defined(BWAOPT_RESCUE_REVERSE_BAND_AUDIT)
+#if !MATE_SORT
+        const bool observed_dedup = n && !committed;
+#else
+        const bool observed_dedup = n != 0;
+#endif
+        fprintf(stderr, "[RESCUE-REVERSE-POST] base=%d orientation=%d regid=%d score=%d tb=%d qb=%d "
+                        "insert=%d attempts=%d dedup=%d regions=%zu\n",
+                gcnt, r, observed_id, observed_score, observed_tb, observed_qb,
+                int(observed_insert), n, int(observed_dedup), ma->n);
+        for (size_t i = 0; i < ma->n; ++i) {
+            const auto &region = ma->a[i];
+            fprintf(stderr, "[RESCUE-REVERSE-POST] i=%zu rid=%d rb=%lld re=%lld qb=%d qe=%d "
+                            "score=%d csub=%d secondary=%d flags=%d\n",
+                    i, region.rid, (long long)region.rb, (long long)region.re,
+                    region.qb, region.qe, region.score, region.csub, region.secondary, region.flg);
+        }
+#endif
+
         
 #ifdef BWAOPT_RESCUE_INSERT_DIAGNOSTIC
         if (insert_start) {

@@ -188,6 +188,10 @@ static inline void fill64(uint8_t *dst, int nrows, const uint8_t *const src[64],
 }  // namespace kswv_soa
 #endif
 
+#if __AVX512BW__ && !MAINY && !SORT_PAIRS
+#include "rescue_reverse_band_types.h"
+#endif
+
 class kswv {
 public:
 
@@ -233,6 +237,13 @@ public:
 	bool fast8;            // fast 8-bit DP usable with these penalties
 	
 private:
+#if __AVX512BW__ && !MAINY && !SORT_PAIRS
+    friend struct RescueReverseByteProducer;
+    // Only the producer that performed the native prefix reversals calls this.
+    ReverseBandResult getScores8ReverseLinked(SeqPair *pairs, int count,
+        const SeqPair *original, int result_count, uint8_t *ref, size_t ref_size,
+        uint8_t *query, size_t query_size, kswr_t *results);
+#endif
 #if __AVX512BW__
 	void kswvBatchWrapper8(SeqPair *pairArray,
 						   uint8_t *seqBufRef,

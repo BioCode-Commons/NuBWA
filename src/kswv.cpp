@@ -507,6 +507,10 @@ struct RescueFamily8 {
     }
 #endif
 
+#if !MAINY && !SORT_PAIRS
+#include "rescue_reverse_band.h"
+#endif
+
 #define MAIN_SAM_CODE16_OPT(s1, s2, h00, h11, e11, f11, f21, max512)    \
     {                                                                   \
         __m512i sbt11, xor11, or11;                                     \
