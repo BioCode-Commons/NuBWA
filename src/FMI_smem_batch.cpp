@@ -85,6 +85,13 @@
 #define SMEM_HAVE_VPOPCNTDQ 0
 #endif
 
+#if defined(BWAOPT_SHORT_PARENT_PILOT) && defined(BWAOPT_PASS3_TABLE) && \
+    !defined(BWAOPT_EXPERIMENTAL) && !defined(SMEM_STATS)
+#define SMEM_HAVE_SHORT_PARENT 1
+#else
+#define SMEM_HAVE_SHORT_PARENT 0
+#endif
+
 #define SMEM_BATCH_K_DEFAULT 16
 #define SMEM_BATCH_K_MAX 256
 
@@ -140,6 +147,25 @@ namespace {
 
 enum { KIND_ALLPOS = 0, KIND_ONEPOS = 1, KIND_SEED = 2 };
 enum { PH_FWD = 0, PH_BWD = 1, PH_SEED_TABLE = 2, PH_REPEAT = 3, PH_WITNESS = 4, PH_ANNOTATION = 5 };
+
+#if SMEM_HAVE_SHORT_PARENT
+constexpr int short_word = 10;
+enum { PH_FWD_SHORT = 6, PH_SHORT_TABLE = 7, PH_BWD_SHORT = 8 };
+
+static bool short_parent_enabled(const int64_t *count, int table_k, int min_seed, int max_read)
+{
+    static const bool enabled = [] {
+        const char *value = getenv("BWAOPT_SHORT_PARENT");
+        return value && strcmp(value, "1") == 0;
+    }();
+    if (!enabled || table_k != short_word || min_seed <= short_word || max_read > 255)
+        return false;
+    // Stock remembers the preceding width in an int during coalescing.
+    for (int b = 0; b < 4; ++b)
+        if (count[b + 1] - count[b] > INT32_MAX) return false;
+    return true;
+}
+#endif
 
 #if SMEM_HAVE_VPOPCNTDQ
 constexpr int RANK_VPOPCNTDQ = 2;
@@ -743,9 +769,54 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             t.numPrev = 0;
         }
     };
+#if SMEM_HAVE_SHORT_PARENT
+    constexpr bool defer = KIND != KIND_SEED && TABLE_K == short_word;
+    auto shortInterval = [&](int code, int rid, int begin) SMEM_INLINE {
+        const Pass3Entry &entry = pass3_table[code];
+        SMEM interval{};
+        interval.rid = rid;
+        interval.m = begin;
+        interval.n = begin + short_word - 1;
+        interval.k = entry.start_low_width & pass3_mask;
+        interval.l = entry.opposite_high_width & pass3_mask;
+        interval.s = (entry.start_low_width >> 40) |
+            ((entry.opposite_high_width >> 40) << 24);
+        return interval;
+    };
+#endif
     auto bwdPrepare = [&](SmemSlot &t) SMEM_INLINE -> bool {
         const uint8_t *q = enc_qdb + t.offset;
-        if (t.j < 0 || q[t.j] > 3 || t.numPrev == 0) {
+        bool pending = false;
+#if SMEM_HAVE_SHORT_PARENT
+        if constexpr (defer) {
+            if (t.phase == PH_BWD_SHORT) {
+                // Current x and final forward end delimit the pending ends.
+                const int first = t.x - (short_word - 1);
+                const int last = int(t.smem.n) - (short_word - 1);
+                if (t.numPrev == 0) {
+                    // Empty steps above the first possible activation do no work.
+                    while (t.j > last && t.j >= 0 && q[t.j] < 4) --t.j;
+                }
+                pending = t.j >= first;
+                int code = -1;
+                if (t.j >= 0 && q[t.j] < 4 && pending && t.j <= last) {
+                    uint32_t word;
+                    if (t.smem.k >= 0) {
+                        // Adjacent activation starts shift one base to the left.
+                        word = (uint32_t(t.smem.k) >> 2) | (uint32_t(q[t.j]) << (2 * (short_word - 1)));
+                        code = word;
+                    } else if (pass3_code<short_word>(q + t.j, word)) {
+                        code = word;
+                    }
+                    if (code >= 0)
+                        _mm_prefetch(reinterpret_cast<const char *>(pass3_table + code), _MM_HINT_T0);
+                }
+                // Forward state is dead. Keep the lookup code and last viable end here.
+                t.smem.k = code;
+            }
+        }
+#endif
+        if (t.j < 0 || q[t.j] > 3 || (t.numPrev == 0 && !pending)) {
             finishOnePos(t);
             return true;
         }
@@ -771,7 +842,15 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         return false;
     };
     auto endFwd = [&](SmemSlot &t) SMEM_INLINE -> bool {
-        if (t.smem.s >= t.minIntv) {
+        bool keep = true;
+#if SMEM_HAVE_SHORT_PARENT
+        bool deferred = false;
+        if constexpr (defer) {
+            deferred = t.phase == PH_FWD_SHORT;
+            keep = !deferred || int(t.smem.n) - t.x + 1 >= short_word;
+        }
+#endif
+        if (t.smem.s >= t.minIntv && keep) {
             t.prev[t.numPrev] = t.smem;
             t.numPrev++;
         }
@@ -783,6 +862,14 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             prev[numPrev - p - 1] = temp;
         }
         t.phase = PH_BWD;
+#if SMEM_HAVE_SHORT_PARENT
+        if constexpr (defer) {
+            if (deferred) {
+                t.phase = PH_BWD_SHORT;
+                t.smem.k = -1;
+            }
+        }
+#endif
         t.j = t.x - 1;
         return bwdPrepare(t);
     };
@@ -815,6 +902,20 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             t.numPrev = 0;
             t.phase = PH_FWD;
             t.j = x + 1;
+#if SMEM_HAVE_SHORT_PARENT
+            if constexpr (defer) {
+                if (t.minIntv > 0 && t.smem.s >= t.minIntv) {
+                    t.phase = PH_FWD_SHORT;
+                    uint32_t code;
+                    if (t.len - x >= short_word && pass3_code<short_word>(q + x, code)) {
+                        t.phase = PH_SHORT_TABLE;
+                        t.j = code;
+                        _mm_prefetch(reinterpret_cast<const char *>(pass3_table + code), _MM_HINT_T0);
+                        return false;
+                    }
+                }
+            }
+#endif
             return fwdPrepare(t);
         }
         return true;
@@ -857,8 +958,18 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             newSmem.n = j;
 
             int32_t s_neq_mask = newSmem.s != t.smem.s;
-            t.prev[t.numPrev] = t.smem;
-            t.numPrev += s_neq_mask;
+#if SMEM_HAVE_SHORT_PARENT
+            if constexpr (defer) {
+                if (t.phase != PH_FWD_SHORT || j - t.x >= short_word) {
+                    t.prev[t.numPrev] = t.smem;
+                    t.numPrev += s_neq_mask;
+                }
+            } else
+#endif
+            {
+                t.prev[t.numPrev] = t.smem;
+                t.numPrev += s_neq_mask;
+            }
             if (newSmem.s < t.minIntv) {
                 t.nextX = j;
                 return endFwd(t);
@@ -926,6 +1037,20 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             } else {
                 extendPrev(std::integral_constant<int, 0>{});
             }
+#if SMEM_HAVE_SHORT_PARENT
+            if constexpr (defer) {
+                if (t.phase == PH_BWD_SHORT) {
+                    if (t.smem.k >= 0) {
+                        const SMEM candidate = shortInterval(t.smem.k, t.rid, j);
+                        if (candidate.s >= t.minIntv && (numCurr == 0 || candidate.s != prev[numCurr - 1].s))
+                            prev[numCurr++] = candidate;
+                    }
+                    t.numPrev = numCurr;
+                    t.j = j - 1;
+                    return bwdPrepare(t);
+                }
+            }
+#endif
             t.numPrev = numCurr;
             if (numCurr == 0)
                 return true;  // finishOnePos would be a no-op
@@ -934,6 +1059,21 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         }
     };
     auto stepOnePos = [&](SmemSlot &t) SMEM_INLINE -> bool {
+#if SMEM_HAVE_SHORT_PARENT
+        if constexpr (defer) {
+            if (t.phase == PH_SHORT_TABLE) {
+                const SMEM candidate = shortInterval(t.j, t.rid, t.x);
+                t.phase = PH_FWD_SHORT;
+                t.j = t.x + 1;
+                if (candidate.s >= t.minIntv) {
+                    t.smem = candidate;
+                    t.j = t.nextX = t.x + short_word;
+                }
+                return fwdPrepare(t);
+            }
+            if (t.phase == PH_FWD_SHORT) return fwdStep(t);
+        }
+#endif
         if (t.phase == PH_FWD) return fwdStep(t);
         return bwdStep(t);
     };
@@ -1172,6 +1312,20 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         job.end = out.back().n;
         job.forward = true;
         t.phase = PH_REPEAT;
+#if SMEM_HAVE_SHORT_PARENT
+        if constexpr (defer) {
+            const int begin = out[0].m;
+            uint32_t code;
+            if (job.end - begin + 1 >= short_word &&
+                pass3_code<short_word>(enc_qdb + t.offset + begin, code)) {
+                const SMEM candidate = shortInterval(code, t.rid, begin);
+                if (candidate.s > 0) {
+                    job.node.interval = candidate;
+                    job.next = begin + short_word;
+                }
+            }
+        }
+#endif
         if (job.next > job.end) return scheduleRepeatChild(t, job);
         std::swap(job.node.interval.k, job.node.interval.l);
         prefetchRepeat(job);
@@ -1431,7 +1585,7 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
 #define SMEM_VPOPCNTDQ_DISPATCH(KIND_, TABLE_, REPEAT_, ...)
 #endif
 
-#define SMEM_DISPATCH(KIND_, TABLE_, REPEAT_, ...)                   \
+#define SMEM_RANK_DISPATCH(KIND_, TABLE_, REPEAT_, ...)              \
     do {                                                            \
         if (SMEM_HAVE_SIMD && smem_simd()) {                        \
             SMEM_VPOPCNTDQ_DISPATCH(KIND_, TABLE_, REPEAT_, __VA_ARGS__) \
@@ -1439,6 +1593,24 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         } else {                                                    \
             smemBatchedDriver<KIND_, 0, TABLE_, REPEAT_>(__VA_ARGS__); \
         }                                                           \
+    } while (0)
+
+#if SMEM_HAVE_SHORT_PARENT
+#define SMEM_SHORT_PARENT_DISPATCH(KIND_, TABLE_, REPEAT_, ...)     \
+    if constexpr (KIND_ != KIND_SEED) {                             \
+        if (pass3_table && short_parent_enabled(count, pass3_k, minSeedLen, max_readlength)) { \
+            SMEM_RANK_DISPATCH(KIND_, short_word, REPEAT_, __VA_ARGS__); \
+            break;                                                  \
+        }                                                           \
+    }
+#else
+#define SMEM_SHORT_PARENT_DISPATCH(KIND_, TABLE_, REPEAT_, ...)
+#endif
+
+#define SMEM_DISPATCH(KIND_, TABLE_, REPEAT_, ...)                   \
+    do {                                                            \
+        SMEM_SHORT_PARENT_DISPATCH(KIND_, TABLE_, REPEAT_, __VA_ARGS__) \
+        SMEM_RANK_DISPATCH(KIND_, TABLE_, REPEAT_, __VA_ARGS__);       \
     } while (0)
 
 void FMI_search::getSMEMsAllPosBatched(const uint8_t *enc_qdb,
@@ -1527,6 +1699,8 @@ int64_t FMI_search::bwtSeedStrategyBatched(const uint8_t *enc_qdb,
 }
 
 #undef SMEM_DISPATCH
+#undef SMEM_SHORT_PARENT_DISPATCH
+#undef SMEM_RANK_DISPATCH
 #undef SMEM_VPOPCNTDQ_DISPATCH
 
 /* Replacement for sortSMEMs (qsort with compare_smem: rid asc, m asc, n desc)
