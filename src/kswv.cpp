@@ -79,6 +79,9 @@ static constexpr int KSWV8_NR = 4;
 #include <algorithm>
 #include <cstdlib>
 #include <type_traits>
+#if defined(BWAOPT_RESCUE_QUERY_FAMILY)
+#include <array>
+#endif
 #define KSWV8_GAPFREE 1
 
 static bool rescue_gapfree_enabled()
@@ -96,6 +99,12 @@ static inline bool rescue_gap_is_zero(__m512i value, __m512i floor)
 }
 #else
 #define KSWV8_GAPFREE 0
+#endif
+
+#if KSWV8_GAPFREE && defined(BWAOPT_RESCUE_QUERY_FAMILY)
+#define KSWV8_QUERY_FAMILY 1
+#else
+#define KSWV8_QUERY_FAMILY 0
 #endif
 
 #if KSWV8_LAZY_QE
@@ -155,6 +164,9 @@ struct RescueCheckpoint8 {
 struct alignas(64) RescueScratch8 {
     uint8_t *planes = nullptr;
     bool triedAllocation = false;
+#if KSWV8_QUERY_FAMILY
+    bool family_ready = false;
+#endif
 
     static RescueScratch8 *from_slots(uint64_t *slots) {
         return reinterpret_cast<RescueScratch8 *>(reinterpret_cast<uint8_t *>(slots) -
@@ -169,6 +181,98 @@ struct alignas(64) RescueScratch8 {
         return planes;
     }
 };
+
+#if KSWV8_QUERY_FAMILY
+static_assert(sizeof(RescueScratch8) == 64);
+
+struct RescueFamily8 {
+    static constexpr unsigned width = SIMD_WIDTH8;
+    static constexpr unsigned quarter = 16;
+    static constexpr unsigned families = 3;
+    static constexpr unsigned slots = 5;
+    static constexpr unsigned headers = 2;
+    static_assert(width == 64 && families * slots < quarter);
+
+    static bool enabled()
+    {
+        static const bool on = [] {
+            const char *value = std::getenv("BWAOPT_RESCUE_QUERY_FAMILY");
+            return value && value[0] == '1' && value[1] == '\0';
+        }();
+        return on;
+    }
+
+    // Header vectors are lane biases and table-construction shuffle indices.
+    // The reserved lazy-QE mask area can be borrowed because forward Family
+    // only runs with UseQueryMasks false. The native fallback and reverse
+    // fill their ordinary masks before using them.
+    static bool prepare(uint8_t *workspace, size_t bytes, const SeqPair *pairs,
+                        int real, const uint8_t *query, const uint8_t *reference,
+                        int rows, int cols)
+    {
+        if (bytes < (size_t(cols) + headers) * width) return false;
+        alignas(64) uint8_t bias[width], selector[width];
+        memset(selector, 0x80, sizeof(selector));
+        for (unsigned offset = 0; offset < width; offset += quarter) {
+            const uint8_t *representative[families];
+            unsigned lengths[families];
+            unsigned count = 0;
+            for (unsigned l = 0; l < quarter; ++l) {
+                const unsigned lane = offset + l;
+                const int len = lane < unsigned(real) ? pairs[lane].len2 : 0;
+                if (len < 0 || len > 249) return false;
+                const uint8_t *bases = len ? query + pairs[lane].idq : nullptr;
+                unsigned id = 0;
+                for (; id < count; ++id) {
+                    if (unsigned(len) == lengths[id] &&
+                        (bases == representative[id] || !len ||
+                         memcmp(bases, representative[id], len) == 0))
+                        break;
+                }
+                if (id == count) {
+                    if (count == families) return false;
+                    representative[id] = bases;
+                    lengths[id] = len;
+                    memset(selector + offset + slots*id, l, slots);
+                    ++count;
+                }
+                bias[lane] = slots*id;
+            }
+        }
+
+        // Values with the high bit set remain masked in the signed DP.
+        // Values 5..127 do not have a target slot in this profile.
+        __m512i max_ref = _mm512_set1_epi8(-128);
+        for (int row = 0; row < rows; ++row)
+            max_ref = _mm512_max_epi8(max_ref, _mm512_load_si512(reference + size_t(row)*width));
+        if (_mm512_cmpgt_epi8_mask(max_ref, _mm512_set1_epi8(AMBR))) return false;
+
+        _mm512_store_si512(workspace, _mm512_load_si512(bias));
+        _mm512_store_si512(workspace + width, _mm512_load_si512(selector));
+        return true;
+    }
+
+    static void fill(uint8_t *workspace, const uint8_t *raw_query, int cols, __m512i native_scores)
+    {
+        alignas(64) static constexpr auto target = [] {
+            std::array<uint8_t, width> symbols{};
+            for (unsigned l = 0; l < width; ++l) symbols[l] = (l % quarter) % slots;
+            return symbols;
+        }();
+        const __m512i symbols = _mm512_load_si512(target.data());
+        const __m512i selector = _mm512_load_si512(workspace + width);
+        uint8_t *const scores = workspace + headers * width;
+        for (int col = 0; col < cols; ++col) {
+            const __m512i query = _mm512_load_si512(raw_query + size_t(col)*width);
+            const __m512i reps = _mm512_shuffle_epi8(query, selector);
+            const __m512i index = _mm512_xor_si512(reps, symbols);
+            const __mmask64 non_dummy = _mm512_cmpneq_epi8_mask(reps, _mm512_set1_epi8(DUMMY5));
+            _mm512_store_si512(scores + size_t(col)*width,
+                               _mm512_maskz_shuffle_epi8(non_dummy, native_scores, index));
+        }
+    }
+};
+#endif
 
 } // namespace
 #endif
@@ -285,18 +389,53 @@ struct alignas(64) RescueScratch8 {
  * H0/F are loaded and stored once per pass. The per-lane operations and their
  * order are those of the row-by-row loop. */
 /* KSWV8_NR, KSWV8_NSLOT: see the top of this file */
-#define KSWV8G_SUB(s1, h00, nzrow, MODE, SAME_GAP, CHEAP, e11, fin, imax, qmask, hout, fout) \
+#if KSWV8_QUERY_FAMILY && defined(BWAOPT_RESCUE_QUERY_FAMILY_AUDIT)
+#define KSWV8G_VERIFY(PROFILE, MODE, S1, HDIAG, NZROW, M, CHEAP, E, FIN, MAX) \
+            __m512i check_h, check_e, check_f, check_max;                     \
+            if constexpr (PROFILE) {                                       \
+                assert(!UseQueryMasks);                                    \
+                const __m512i raw_t = _mm512_sub_epi8(S1, family_bias);      \
+                const __m512i raw_q = _mm512_load_si512(seq2SoA + j*SIMD_WIDTH8); \
+                const __m512i index = _mm512_xor_si512(raw_t, raw_q);         \
+                const __mmask64 non_dummy = _mm512_cmpneq_epi8_mask(raw_q, five512); \
+                const __m512i raw_score = _mm512_maskz_shuffle_epi8(non_dummy, perm512, index); \
+                const __mmask64 active = _mm512_movepi8_mask(raw_t) | _mm512_movepi8_mask(raw_q); \
+                const __m512i old_m = _mm512_mask_adds_epi8(neg128, ~active, HDIAG, raw_score); \
+                assert(_mm512_cmpeq_epi8_mask(old_m, M) == ~__mmask64(0));    \
+                check_h = CHEAP ? old_m : _mm512_max_epi8(_mm512_max_epi8(old_m, E), FIN); \
+                check_e = CHEAP ? E : _mm512_max_epi8(_mm512_subs_epi8(check_h, oe_ins512), \
+                                                      _mm512_subs_epi8(E,e_ins512)); \
+                check_f = CHEAP ? neg128 : _mm512_max_epi8(_mm512_subs_epi8(check_h, oe_del512), \
+                                                          _mm512_subs_epi8(FIN,e_del512)); \
+                check_max = _mm512_max_epi8(MAX, check_h);                  \
+            }
+#define KSWV8G_VERIFY_OUTPUT(PROFILE, E, H, F, MAX)                           \
+            if constexpr (PROFILE) {                                       \
+                assert(_mm512_cmpeq_epi8_mask(E, check_e) == ~__mmask64(0)); \
+                assert(_mm512_cmpeq_epi8_mask(H, check_h) == ~__mmask64(0)); \
+                assert(_mm512_cmpeq_epi8_mask(F, check_f) == ~__mmask64(0)); \
+                assert(_mm512_cmpeq_epi8_mask(MAX, check_max) == ~__mmask64(0)); \
+            }
+#else
+#define KSWV8G_VERIFY(PROFILE, MODE, S1, HDIAG, NZROW, M, CHEAP, E, FIN, MAX)
+#define KSWV8G_VERIFY_OUTPUT(PROFILE, E, H, F, MAX)
+#endif
+
+#define KSWV8G_SUB(s1, h00, nzrow, MODE, SAME_GAP, CHEAP, PROFILE, e11, fin, imax, qmask, hout, fout) \
         {                                                                   \
-            __m512i xor11 = _mm512_xor_si512(s1, s2);                       \
-            __m512i m11;                                                    \
-            if (MODE == 2) {                                                \
-                __m512i sc = _mm512_maskz_shuffle_epi8(ndm, perm512, xor11); \
-                m11 = _mm512_mask_adds_epi8(neg128, (nzrow) & nhi, h00, sc); \
-            } else {                                                        \
-                __m512i sc = _mm512_shuffle_epi8(perm512, xor11);           \
-                if (MODE == 1) m11 = _mm512_mask_adds_epi8(neg128, nzrow, h00, sc); \
-                else m11 = _mm512_adds_epi8(h00, sc);                       \
-            }                                                               \
+            __m512i sc;                                                                             \
+            if (PROFILE) {                                                                          \
+                sc = _mm512_shuffle_epi8(s2, s1);                                                   \
+            } else {                                                                                \
+                const __m512i xor11 = _mm512_xor_si512(s1, s2);                                     \
+                if (MODE == 2) sc = _mm512_maskz_shuffle_epi8(ndm, perm512, xor11);                 \
+                else sc = _mm512_shuffle_epi8(perm512, xor11);                                      \
+            }                                                                                       \
+            __m512i m11;                                                                            \
+            if (MODE == 2) m11 = _mm512_mask_adds_epi8(neg128, (nzrow) & nhi, h00, sc);             \
+            else if (MODE == 1) m11 = _mm512_mask_adds_epi8(neg128, nzrow, h00, sc);                \
+            else m11 = _mm512_adds_epi8(h00, sc);                                                   \
+            KSWV8G_VERIFY(PROFILE, MODE, s1, h00, nzrow, m11, CHEAP, e11, fin, imax)                \
             if (CHEAP) {                                                    \
                 hout = m11;                                                \
                 imax = _mm512_max_epi8(imax, hout);                         \
@@ -316,21 +455,22 @@ struct alignas(64) RescueScratch8 {
                 fout = _mm512_subs_epi8(fin, e_del512);                     \
                 fout = _mm512_max_epi8(gapD512, fout);                      \
             }                                                              \
+            KSWV8G_VERIFY_OUTPUT(PROFILE, e11, hout, fout, imax)                            \
         }
 
-#define KSWV8G_CELL(SAME_GAP, MODE, CHEAP, FINISH)                                  \
+#define KSWV8G_CELL(SAME_GAP, MODE, CHEAP, PROFILE, QUERY, FINISH)                                  \
         {                                                                   \
             __m512i hnext = _mm512_load_si512((__m512i *)(H0 + (j + 1) * SIMD_WIDTH8)); \
-            __m512i s2  = _mm512_load_si512((__m512i *)(seq2SoA + (j) * SIMD_WIDTH8)); \
+            __m512i s2 = _mm512_load_si512((QUERY) + j * SIMD_WIDTH8);                  \
             __m512i f11 = _mm512_load_si512((__m512i *)(F + (j+1) * SIMD_WIDTH8)); \
             __mmask64 ndm = 0, nhi = 0;                                     \
             if (MODE == 2) { ndm = colNdm[j]; nhi = colNhi[j]; }            \
             __m512i ha, fa, hb, fb, hc, fc, hd, fd;                         \
-            KSWV8G_SUB(s1a, h00a, rowNhiA, MODE, SAME_GAP, CHEAP, ea, f11, imaxa, qma, ha, fa) \
-            KSWV8G_SUB(s1b, h00b, rowNhiB, MODE, SAME_GAP, CHEAP, eb, fa, imaxb, qmb, hb, fb) \
-            if (KSWV8_NR >= 3) KSWV8G_SUB(s1c, h00c, rowNhiC, MODE, SAME_GAP, CHEAP, ec, fb, imaxc, qmc, hc, fc) \
+            KSWV8G_SUB(s1a, h00a, rowNhiA, MODE, SAME_GAP, CHEAP, PROFILE, ea, f11, imaxa, qma, ha, fa) \
+            KSWV8G_SUB(s1b, h00b, rowNhiB, MODE, SAME_GAP, CHEAP, PROFILE, eb, fa, imaxb, qmb, hb, fb) \
+            if (KSWV8_NR >= 3) KSWV8G_SUB(s1c, h00c, rowNhiC, MODE, SAME_GAP, CHEAP, PROFILE, ec, fb, imaxc, qmc, hc, fc) \
             else { hc = hb; fc = fb; }                                      \
-            if (KSWV8_NR >= 4) KSWV8G_SUB(s1d, h00d, rowNhiD, MODE, SAME_GAP, CHEAP, ed, fc, imaxd, qmd, hd, fd) \
+            if (KSWV8_NR >= 4) KSWV8G_SUB(s1d, h00d, rowNhiD, MODE, SAME_GAP, CHEAP, PROFILE, ed, fc, imaxd, qmd, hd, fd) \
             else { hd = hc; fd = fc; }                                      \
             FINISH                                                            \
             h00a = hnext; h00b = ha; h00c = hb; h00d = hc;                  \
@@ -343,11 +483,11 @@ struct alignas(64) RescueScratch8 {
 #define KSWV8G_PASS(SAME_GAP, FULL_ROWS)                                    \
     {                                                                       \
         if (FULL_ROWS) {                                                    \
-            for (j=0; j<jfast; j++) KSWV8G_CELL(SAME_GAP, 0, 0, KSWV8G_SAVE)                \
+            for (j=0; j<jfast; j++) KSWV8G_CELL(SAME_GAP, 0, 0, 0, seq2SoA, KSWV8G_SAVE)                \
         } else {                                                            \
-            for (j=0; j<jfast; j++) KSWV8G_CELL(SAME_GAP, 1, 0, KSWV8G_SAVE)                \
+            for (j=0; j<jfast; j++) KSWV8G_CELL(SAME_GAP, 1, 0, 0, seq2SoA, KSWV8G_SAVE)                \
         }                                                                   \
-        for (; j<ncol; j++) KSWV8G_CELL(SAME_GAP, 2, 0, KSWV8G_SAVE)                        \
+        for (; j<ncol; j++) KSWV8G_CELL(SAME_GAP, 2, 0, 0, seq2SoA, KSWV8G_SAVE)                        \
     }
 
 #if KSWV8_GAPFREE
@@ -359,11 +499,11 @@ struct alignas(64) RescueScratch8 {
     {                                                                     \
         const int end_fast = std::min(tile_end,jfast);                     \
         if (FULL_ROWS) {                                                  \
-            for (; j<end_fast; ++j) KSWV8G_CELL(1, 0, CHEAP, SAVE)         \
+            for (; j<end_fast; ++j) KSWV8G_CELL(1, 0, CHEAP, Family, score_input, SAVE)         \
         } else {                                                          \
-            for (; j<end_fast; ++j) KSWV8G_CELL(1, 1, CHEAP, SAVE)         \
+            for (; j<end_fast; ++j) KSWV8G_CELL(1, 1, CHEAP, Family, score_input, SAVE)         \
         }                                                                 \
-        for (; j<tile_end; ++j) KSWV8G_CELL(1, 2, CHEAP, SAVE)             \
+        for (; j<tile_end; ++j) KSWV8G_CELL(1, 2, CHEAP, Family, score_input, SAVE)             \
     }
 #endif
 
@@ -695,11 +835,23 @@ void kswv::kswvBatchWrapper8(SeqPair *pairArray,
                         threshold > 0 && threshold < 250;
                 }
             }
-            uint8_t *planes = eligible ? RescueScratch8::from_slots(qslot8)->get_planes() : nullptr;
-            if (planes)
+            auto *scratch = RescueScratch8::from_slots(qslot8);
+            uint8_t *planes = eligible ? scratch->get_planes() : nullptr;
+            if (planes) {
+#if KSWV8_QUERY_FAMILY
+                scratch->family_ready = RescueFamily8::enabled() && rescue_gapfree_enabled() &&
+                    RescueFamily8::prepare(reinterpret_cast<uint8_t *>(qslot8),
+                        size_t(KSWV8_NSLOT) * this->maxQerLen * sizeof(*qslot8),
+                        pairArray+i, std::min(numPairs-i, SIMD_WIDTH8), seqBufQer, mySeq1SoA,
+                        maxLen1, maxLen2);
+#ifdef BWAOPT_RESCUE_QUERY_FAMILY_AUDIT
+                fprintf(stderr, "[QUERY-FAMILY] ready=%d count=%d rows=%d cols=%d\n",
+                        int(scratch->family_ready), std::min(numPairs-i, SIMD_WIDTH8), maxLen1, maxLen2);
+#endif
+#endif
                 kswv512_u8_with_endpoint<false, false>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2,
                                                      pairArray + i, aln, i, tid, numPairs, phase, planes);
-            else
+            } else
                 kswv512_u8_with_endpoint<true, false>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2,
                                                     pairArray + i, aln, i, tid, numPairs, phase, nullptr);
 #else
@@ -781,7 +933,8 @@ int kswv::kswv512_u8(uint8_t seq1SoA[],
         __attribute__((noipa))
 #endif
         -> int {
-    constexpr bool GapFree = decltype(gap_mode)::value;
+    constexpr bool GapFree = decltype(gap_mode)::value != 0;
+    constexpr bool Family = decltype(gap_mode)::value == 2;
 #endif
 #if !KSWV8_LAZY_QE
     constexpr bool UseQueryMasks = true;
@@ -1019,6 +1172,14 @@ int kswv::kswv512_u8(uint8_t seq1SoA[],
         uint8_t top_zero[(RescueCheckpoint8::maxCols+tile_width-1)/tile_width];
         if constexpr (GapFree)
             memset(top_zero, 1, sizeof(top_zero));
+        const uint8_t *score_input = seq2SoA;
+#if KSWV8_QUERY_FAMILY
+        auto *workspace = reinterpret_cast<uint8_t *>(qslot8);
+        if constexpr (Family) {
+            RescueFamily8::fill(workspace, seq2SoA, ncol, perm512);
+            score_input = workspace + RescueFamily8::headers * SIMD_WIDTH8;
+        }
+#endif
 #endif
         while (i < nrow)
         {
@@ -1030,6 +1191,15 @@ int kswv::kswv512_u8(uint8_t seq1SoA[],
             __mmask64 rowNhiB = ~_mm512_movepi8_mask(s1b);
             __mmask64 rowNhiC = ~_mm512_movepi8_mask(s1c);
             __mmask64 rowNhiD = ~_mm512_movepi8_mask(s1d);
+#if KSWV8_QUERY_FAMILY
+            const __m512i family_bias = Family ? _mm512_load_si512(qslot8) : neg128;
+            if constexpr (Family) {
+                s1a = _mm512_add_epi8(s1a, family_bias);
+                s1b = _mm512_add_epi8(s1b, family_bias);
+                s1c = _mm512_add_epi8(s1c, family_bias);
+                s1d = _mm512_add_epi8(s1d, family_bias);
+            }
+#endif
             __m512i ea = neg128, eb = neg128, ec = neg128, ed = neg128;
             __m512i imaxa = neg128, imaxb = neg128, imaxc = neg128, imaxd = neg128;
             // mask slots of rows a..d (at most 64 slots are referenced by lanes)
@@ -1196,6 +1366,9 @@ int kswv::kswv512_u8(uint8_t seq1SoA[],
                     __m512i imaxa = neg128, imaxb = neg128, imaxc = neg128, imaxd = neg128;
                     uint64_t *qma = nullptr, *qmb = nullptr, *qmc = nullptr, *qmd = nullptr;
                     __m512i h00a = neg128, h00b = neg128, h00c = neg128, h00d = neg128;
+#if KSWV8_QUERY_FAMILY && defined(BWAOPT_RESCUE_QUERY_FAMILY_AUDIT)
+                    const __m512i family_bias = neg128;
+#endif
                     const __m512i best = _mm512_xor_si512(gmax512, neg128);
 #define KSWV8G_FIND                                                        \
     const uint64_t found = pending & (                                      \
@@ -1206,7 +1379,7 @@ int kswv::kswv512_u8(uint8_t seq1SoA[],
     qe512 = _mm512_mask_set1_epi8(qe512, found, (uint8_t)j);                 \
     pending &= ~found;
                     for (int j = 0; j < ncol && pending; ++j)
-                        KSWV8G_CELL(1, 2, 0, KSWV8G_FIND)
+                        KSWV8G_CELL(1, 2, 0, 0, seq2SoA, KSWV8G_FIND)
 #undef KSWV8G_FIND
                     assert(!pending);
                 }
@@ -1432,7 +1605,14 @@ dp_done:
             const int real = std::min(numPairs-po_ind, SIMD_WIDTH8);
             for (int lane = 0; lane < real; ++lane)
                 tile_eligible &= p[lane].len2 <= 249;
-            if (tile_eligible) return run(std::true_type{});
+            if (tile_eligible) {
+#if KSWV8_QUERY_FAMILY
+                if (RescueScratch8::from_slots(qslot8)->family_ready) {
+                    return run(std::integral_constant<int, 2>{});
+                }
+#endif
+                return run(std::true_type{});
+            }
         }
     }
     return run(std::false_type{});
