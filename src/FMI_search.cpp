@@ -31,6 +31,10 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
 #include <memory>
 #include "sais.h"
 #include "FMI_search.h"
+#ifdef BWAOPT_CROSS_WITNESS_PILOT
+#include "cross_witness.h"
+#include "cross_witness_binding.h"
+#endif
 #include "teardown_overlap.h"
 #include "memcpy_bwamem.h"
 #include "profiling.h"
@@ -530,6 +534,10 @@ void FMI_search::load_index(int nthreads)
         fprintf(stderr, "* Index file found. Loading index from %s\n", cp_file_name);
     }
 
+#if BWAOPT_HAVE_CROSS_WITNESS
+    auto *witness_binding = cross_witness::loading_reference;
+    if (witness_binding) witness_binding->begin_bwt(this, fileno(cpstream));
+#endif
     err_fread_noeof(&reference_seq_len, sizeof(int64_t), 1, cpstream);
     assert(reference_seq_len > 0);
     assert(reference_seq_len <= 0x7fffffffffL);
@@ -614,6 +622,11 @@ void FMI_search::load_index(int nthreads)
             fprintf(stderr, "[REPEAT-PREFIX] using native reseeding, invalid or missing %s\n", sidecar);
         }
     }
+#endif
+#if BWAOPT_HAVE_CROSS_WITNESS
+    if (witness_binding)
+        witness_binding->finish_bwt(this, fileno(cpstream), reference_seq_len, sentinel_index,
+                                    text_samples_ && text_samples_->stride() == 8 && repeat_annotation);
 #endif
     fclose(cpstream);
 
@@ -1425,13 +1438,51 @@ void FMI_search::get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray,
         exit(EXIT_FAILURE);
     }
     id_ += static_cast<int64_t>(requested);
+#ifdef BWAOPT_CROSS_WITNESS_TRACE
+    struct CoordinateTrace {
+        const SMEM *seeds;
+        int64_t count;
+        const int64_t *coordinates;
+        size_t slots;
+        const char *path;
+        ~CoordinateTrace()
+        {
+            if (!path || !*path) return;
+            static FILE *fp = std::fopen(path, "w");
+            if (!fp) std::abort();
+            flockfile(fp);
+            std::fprintf(fp, "window %ld %zu %u %u\n", static_cast<long>(count), slots,
+                         seeds[0].rid, seeds[count-1].rid);
+            for (size_t i = 0; i < slots; ++i)
+                std::fprintf(fp, "%ld\n", static_cast<long>(coordinates[i]));
+            std::fflush(fp);
+            funlockfile(fp);
+        }
+    } trace{smemArray, count, coordArray, requested, std::getenv("BWAOPT_CROSS_WITNESS_COORDS")};
+    const bool force_scalar = std::getenv("BWAOPT_CROSS_WITNESS_TEST_SA_FALLBACK") != nullptr;
+#else
+    constexpr bool force_scalar = false;
+#endif
 
+#if BWAOPT_HAVE_CROSS_WITNESS
+    const bool reuse = cross_witness::block && cross_witness::block->owner == this && text_samples;
+#endif
     auto enumerate = [&](auto begin_read, auto emit) {
         size_t slot = 0;
         for (int64_t i = 0; i < count; ++i) {
             const SMEM &smem = smemArray[i];
             if (i != 0 && smem.rid != smemArray[i - 1].rid) begin_read();
             const int32_t n = sa_lookup::emitted_count(smem.s, max_occ);
+#if BWAOPT_HAVE_CROSS_WITNESS
+            if (reuse && n == 1 && smem.s == 1) {
+                const int64_t p = cross_witness::known(smem);
+                if (p >= 0) {
+                    coordArray[slot++] = uint64_t(p) < text_samples->legacy_cutoff() ? 0 : p;
+                    CROSS_WITNESS_COUNT(cross_witness::block, sal_direct);
+                    continue;
+                }
+            }
+#endif
             const int64_t step = smem.s > max_occ ? smem.s / max_occ : 1;
             for (int32_t j = 0; j < n; ++j)
                 emit(smem.k + j * step, slot++);
@@ -1440,7 +1491,7 @@ void FMI_search::get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray,
 
     std::unique_ptr<void, decltype(&_mm_free)> oversized(nullptr, _mm_free);
     int64_t *pos_ar = nullptr;
-    if (requested <= INT32_MAX && requested <= SIZE_MAX / (2 * sizeof(int64_t))) {
+    if (!force_scalar && requested <= INT32_MAX && requested <= SIZE_MAX / (2 * sizeof(int64_t))) {
         const size_t bytes = requested * (2 * sizeof(int64_t));
         if (requested <= sa_lookup::retained_slots) {
             if (cache.requests.try_reserve(bytes))

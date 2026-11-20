@@ -36,6 +36,9 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <new>
 #include <vector>
 #include "FMI_search.h"
+#ifdef BWAOPT_CROSS_WITNESS_PILOT
+#include "cross_witness.h"
+#endif
 #include "teardown_overlap.h"
 #include "expanded_reference.h"
 #ifdef BWAOPT_FIRST_BWT_PILOT
@@ -1223,6 +1226,13 @@ static void smem_print_config()
     }
 }
 
+#else
+static constexpr int smem_use_stock_impl() { return 0; }
+static constexpr int smem_test_force_realloc() { return 0; }
+static constexpr int smem_fast_sort() { return 1; }
+#endif
+
+#if defined(BWAOPT_EXPERIMENTAL) || defined(BWAOPT_CROSS_WITNESS_TRACE)
 static FILE *smem_dump_fp()
 {
     static FILE *fp = []() -> FILE * {
@@ -1259,9 +1269,14 @@ static void smem_dump(const mem_opt_t *opt, const bseq1_t *seq_, int nseq,
     for (int64_t i = 0; i < n; i++) {
         int64_t g = smem_dump_base + seq_[a[i].rid].id;
         cnt[a[i].rid]++;
+#if BWAOPT_HAVE_CROSS_WITNESS
+        const SMEM value = cross_witness::numeric(a[i]);
+#else
+        const SMEM &value = a[i];
+#endif
         ksprintf(&ks, "R\t%ld\t%d\t%ld\t%ld\t%d\t%s\t%u\t%u\t%ld\t%ld\t%ld\n",
                  (long)block, pass, (long)i, (long)g, pe ? (int)(g & 1) : 0,
-                 seq_[a[i].rid].name, a[i].m, a[i].n, (long)a[i].k, (long)a[i].l, (long)a[i].s);
+                 seq_[a[i].rid].name, value.m, value.n, (long)value.k, (long)value.l, (long)value.s);
     }
     for (int r = 0; r < nseq; r++) {
         int64_t g = smem_dump_base + seq_[r].id;
@@ -1276,9 +1291,6 @@ static void smem_dump(const mem_opt_t *opt, const bseq1_t *seq_, int nseq,
 }
 
 #else
-static constexpr int smem_use_stock_impl() { return 0; }
-static constexpr int smem_test_force_realloc() { return 0; }
-static constexpr int smem_fast_sort() { return 1; }
 #define smem_dump(...) ((void)0)
 #endif
 
@@ -1406,6 +1418,11 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
         min_intv_ar[pos] = p->s + 1;
 #ifdef BWAOPT_REPEAT_PREFIX
         if (repeat) repeat_parents[pos] = i;
+#ifdef BWAOPT_CROSS_WITNESS_TRACE
+        if (repeat) std::fprintf(stderr, "[CROSS-WITNESS-PARENT] block=%ld ordinal=%ld seed=%ld read=%u span=%d,%d width=%ld\n",
+            static_cast<long>(smem_dump_base + seq_[0].id), static_cast<long>(pos), static_cast<long>(i),
+            p->rid, start, end, static_cast<long>(p->s));
+#endif
 #endif
         pos ++;
         // mem_lim += seq_[p->rid].l_seq;
@@ -1527,6 +1544,9 @@ SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt,
             fprintf(stderr, "[SMEM] note: fast SMEM sort fell back to the stock sort for a block\n");
     }
     if (!fast_sorted) {
+#if BWAOPT_HAVE_CROSS_WITNESS
+    if (cross_witness::block) cross_witness::materialize(matchArray, tot_smem);
+#endif
     fmi->sortSMEMs(matchArray, &tot_smem, nseq, seq_[0].l_seq, 1); // seq_[0].l_seq - only used for blocking when using nthreads
 
     pos = 0;
@@ -1958,6 +1978,10 @@ int mem_kernel1_core(FMI_search *fmi,
     tim = __rdtsc();
     /********************** Kernel 1: FM+SMEMs *************************/
     printf_(VER, "6. Calling mem_collect_smem.., tid: %d\n", tid);
+#if BWAOPT_HAVE_CROSS_WITNESS
+    cross_witness::Scope witness_scope(fmi, seq_, nseq,
+        opt->min_seed_len == 19 && opt->max_mem_intv == 20 && opt->split_factor == 1.5);
+#endif
     matchArray = mem_collect_smem(fmi, opt,
                                   seq_,
                                   nseq,
@@ -1988,6 +2012,9 @@ int mem_kernel1_core(FMI_search *fmi,
                     seedBufSize,
                     matchArray,
                     num_smem, *mmc->scratch[tid]);
+#if BWAOPT_HAVE_CROSS_WITNESS
+    witness_scope.finish();
+#endif
 
     printf_(VER, "5. Done mem_chain..\n");
     // tprof[MEM_CHAIN][tid] += __rdtsc() - tim;
@@ -2108,6 +2135,10 @@ static void worker_aln(void *data, int seq_id, int batch_size, int tid)
 {
     worker_t *w = (worker_t*) data;
 
+#ifdef BWAOPT_CROSS_WITNESS_TRACE
+    std::fprintf(stderr, "[CROSS-WITNESS-ALN] begin=%ld size=%d\n",
+                 static_cast<long>(w->n_processed + seq_id), batch_size);
+#endif
     printf_(VER, "11. Calling mem_kernel2_core..\n");
     mem_kernel2_core(w->fmi, w->opt,
                      w->seqs + seq_id,
@@ -2133,7 +2164,7 @@ static inline void seed_block(worker_t *w, bseq1_t *seqs, int seq_id, int batch_
         // fprintf(stderr, "[%0.4d] Info: adjusted seedBufSz %d\n", tid, seedBufSz);
     }
 
-#ifdef BWAOPT_EXPERIMENTAL
+#if defined(BWAOPT_EXPERIMENTAL) || defined(BWAOPT_CROSS_WITNESS_TRACE)
     smem_dump_base = w->n_processed;  // for BWAOPT_SMEM_DUMP read ids
 #endif
     mem_kernel1_core(w->fmi, w->opt,

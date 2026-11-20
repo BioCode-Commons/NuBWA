@@ -63,6 +63,9 @@
 #include <thread>
 #endif
 #include "FMI_search.h"
+#ifdef BWAOPT_CROSS_WITNESS_PILOT
+#include "cross_witness.h"
+#endif
 #ifdef BWAOPT_REPEAT_PREFIX
 #include "macro.h"
 #include "repeat_prefix.h"
@@ -146,7 +149,7 @@ void FMI_search::smem_set_variant(int v)
 namespace {
 
 enum { KIND_ALLPOS = 0, KIND_ONEPOS = 1, KIND_SEED = 2 };
-enum { PH_FWD = 0, PH_BWD = 1, PH_SEED_TABLE = 2, PH_REPEAT = 3, PH_WITNESS = 4, PH_ANNOTATION = 5 };
+enum { PH_FWD = 0, PH_BWD = 1, PH_SEED_TABLE = 2, PH_REPEAT = 3, PH_WITNESS = 4, PH_ANNOTATION = 5, PH_FULL_LOCATE = 10, PH_FULL_TEXT = 11 };
 
 #if SMEM_HAVE_SHORT_PARENT
 constexpr int short_word = 10;
@@ -873,7 +876,50 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         t.j = t.x - 1;
         return bwdPrepare(t);
     };
+#if BWAOPT_HAVE_CROSS_WITNESS
+    auto *reuse = cross_witness::block;
+    if (reuse && !reuse->reconstruct) {
+        reuse->reconstruct = +[](FMI_search *owner, const uint8_t *query, SMEM seed) {
+            const unsigned base = query[seed.n];
+            SMEM result = seed;
+            result.k = owner->count[base];
+            result.l = owner->count[3 - base];
+            result.s = owner->count[base + 1] - owner->count[base];
+            for (int j = int(seed.n) - 1; j >= int(seed.m); --j)
+                result = owner->backwardExt(result, query[j]);
+            if (result.s != 1 || (seed.k >= 0 && seed.k != result.k)) std::abort();
+            return result;
+        };
+    }
+    const bool full_enabled = KIND == KIND_ALLPOS && TABLE_K == 10 && reuse &&
+        K == SMEM_BATCH_K_DEFAULT && minSeedLen == 19 && max_readlength <= 255 &&
+        pass3_k == 10 && text_samples_ && text_samples_->stride() == 8 && repeat_annotation;
+    struct FullJob {
+        repeat_prefix::TruePositionWalk walk;
+        uint64_t coordinate;
+        int resume;
+        bool used;
+    };
+    FullJob full_jobs[KIND == KIND_ALLPOS ? SMEM_BATCH_K_DEFAULT : 1];
+    const RepeatLocator full_locator(*this, full_enabled);
+#endif
     auto fwdPrepare = [&](SmemSlot &t) SMEM_INLINE -> bool {
+#if BWAOPT_HAVE_CROSS_WITNESS
+        if constexpr (KIND == KIND_ALLPOS) {
+            if (full_enabled && t.x == 0 && t.smem.s == 1 && t.len >= 64 && t.len - t.j >= 32) {
+                auto &job = full_jobs[t.sid];
+                if (!job.used) {
+                    job.used = true;
+                    CROSS_WITNESS_COUNT(reuse, p1_tries);
+                    if (full_locator.start(job.walk, t.smem.k)) {
+                        job.resume = t.phase;
+                        t.phase = PH_FULL_LOCATE;
+                        return false;
+                    }
+                }
+            }
+        }
+#endif
         if (t.j < t.len) {
             const uint8_t *q = enc_qdb + t.offset;
             t.nextX = t.j + 1;
@@ -1059,6 +1105,39 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         }
     };
     auto stepOnePos = [&](SmemSlot &t) SMEM_INLINE -> bool {
+#if BWAOPT_HAVE_CROSS_WITNESS
+        if constexpr (KIND == KIND_ALLPOS) {
+            if (t.phase == PH_FULL_LOCATE || t.phase == PH_FULL_TEXT) {
+                auto &job = full_jobs[t.sid];
+                if (t.phase == PH_FULL_LOCATE) {
+                    using Result = repeat_prefix::LocateResult;
+                    const auto result = full_locator.step(job.walk, job.coordinate);
+                    if (result == Result::Pending) return false;
+                    if (result == Result::Found && job.coordinate < reuse->reference->length &&
+                        uint64_t(t.len) <= reuse->reference->length - job.coordinate) {
+                        const auto *start = reuse->reference->text + job.coordinate;
+                        _mm_prefetch(start, _MM_HINT_T0);
+                        if (t.len > 64) _mm_prefetch(start + 64, _MM_HINT_T0);
+                        if (t.len > 128) _mm_prefetch(start + 128, _MM_HINT_T0);
+                        if (t.len > 192) _mm_prefetch(start + 192, _MM_HINT_T0);
+                        t.phase = PH_FULL_TEXT;
+                        return false;
+                    }
+                } else if (cross_witness::exact_read(enc_qdb + t.offset,
+                                                      reuse->reference->text + job.coordinate, t.len)) {
+                    t.smem.n = t.len - 1;
+                    t.smem.l = -int64_t(job.coordinate) - 1;
+                    t.out->push_back(t.smem);
+                    reuse->remember(t.smem, job.coordinate);
+                    CROSS_WITNESS_COUNT(reuse, p1_full);
+                    t.nextX = t.len;
+                    return true;
+                }
+                t.phase = job.resume;
+                return fwdPrepare(t);
+            }
+        }
+#endif
 #if SMEM_HAVE_SHORT_PARENT
         if constexpr (defer) {
             if (t.phase == PH_SHORT_TABLE) {
@@ -1097,6 +1176,29 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             t.x = t.nextX;
             for (;;) {
                 if (t.x >= t.len) return true;
+#if BWAOPT_HAVE_CROSS_WITNESS
+                if constexpr (KIND == KIND_SEED && TABLE_K == 10) {
+                    if (reuse && repeat_annotation && minSeedLen == 20 && t.minIntv == 20 &&
+                        t.len - t.x >= 20) {
+                        const auto p = reuse->certify(t.rid, t.x, [&](uint64_t g) {
+                            return repeat_annotation->unique_twenty(g);
+                        });
+                        if (p >= 0) {
+                            SMEM hit{};
+                            hit.rid = t.rid;
+                            hit.m = t.x;
+                            hit.n = t.x + 19;
+                            hit.k = -p - 1;
+                            hit.l = -1;
+                            hit.s = 1;
+                            t.out->push_back(hit);
+                            CROSS_WITNESS_COUNT(reuse, p3_tags);
+                            t.x += 20;
+                            continue;
+                        }
+                    }
+                }
+#endif
                 t.nextX = t.x + 1;
                 uint8_t a = q[t.x];
                 if (a < 4) {
@@ -1373,6 +1475,9 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             ensurePrev(t, t.len - t.x + 1);
             return startOnePos(t);
         }
+#if BWAOPT_HAVE_CROSS_WITNESS
+        if (TABLE_K == 10 && reuse) reuse->remember(parent, pos);
+#endif
         job.text = pos + t.x - parent.m;
         repeat_annotation->prefetch(job.text);
         t.phase = PH_ANNOTATION;
@@ -1427,8 +1532,20 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
 #ifdef BWAOPT_REPEAT_PREFIX
             if constexpr (REPEAT) {
                 const SMEM &parent = parents[parent_indices[it]];
-                if (canTryRepeat(t, parent) && beginWitness(t, parent))
-                    return false;
+                if (canTryRepeat(t, parent)) {
+#if BWAOPT_HAVE_CROSS_WITNESS
+                    if (reuse && cross_witness::tagged(parent)) {
+                        const auto p = cross_witness::position(parent);
+                        auto &job = repeat_builds[t.sid];
+                        job.text = p + t.x - parent.m;
+                        repeat_annotation->prefetch(job.text);
+                        t.phase = PH_ANNOTATION;
+                        CROSS_WITNESS_COUNT(reuse, p2_reused);
+                        return false;
+                    }
+#endif
+                    if (beginWitness(t, parent)) return false;
+                }
             }
 #endif
             ensurePrev(t, (t.len > t.x ? t.len - t.x : 0) + 1);
@@ -1439,6 +1556,9 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             t.offset = query_cum_len_ar[it];
             t.minIntv = (KIND == KIND_ALLPOS) ? 1 : intv_array[it];
             if (KIND == KIND_ALLPOS) {
+#if BWAOPT_HAVE_CROSS_WITNESS
+                if (full_enabled) full_jobs[t.sid].used = false;
+#endif
                 t.rounds->clear();
                 t.roundStart = 0;
                 t.round = 0;
@@ -1759,6 +1879,12 @@ bool FMI_search::sortSMEMsFast(SMEM *a, int64_t n, int32_t numReads)
             std::sort(g, g + m, lt);
         }
         for (int64_t i = 1; i < m; i++) {
+#if BWAOPT_HAVE_CROSS_WITNESS
+            if (cross_witness::block && smem_key(g[i]) == smem_key(g[i - 1])) {
+                if (cross_witness::tagged(g[i])) g[i] = cross_witness::numeric(g[i]);
+                if (cross_witness::tagged(g[i - 1])) g[i - 1] = cross_witness::numeric(g[i - 1]);
+            }
+#endif
             if (smem_key(g[i]) == smem_key(g[i - 1]) &&
                 (g[i].k != g[i - 1].k || g[i].l != g[i - 1].l || g[i].s != g[i - 1].s))
                 return false;

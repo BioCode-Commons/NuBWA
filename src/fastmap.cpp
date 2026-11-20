@@ -39,6 +39,10 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <sstream>
 #include "fastmap.h"
 #include "FMI_search.h"
+#ifdef BWAOPT_CROSS_WITNESS_PILOT
+#include "cross_witness.h"
+#include "cross_witness_binding.h"
+#endif
 #include "index_memory.h"
 #include "teardown_overlap.h"
 #include "expanded_reference.h"
@@ -962,6 +966,9 @@ int main_mem(int argc, char *argv[])
 
     fprintf(stderr, "* Ref file: %s\n", argv[optind]);
     aux.fmi = new FMI_search(argv[optind]);
+#if BWAOPT_HAVE_CROSS_WITNESS
+    cross_witness::Binding witness_binding(aux.fmi);
+#endif
     aux.fmi->load_index(opt->n_threads);
 #ifdef BWAOPT_PASS3_TABLE
     const char *smem_impl = getenv("BWAOPT_SMEM_IMPL");
@@ -988,6 +995,9 @@ int main_mem(int argc, char *argv[])
     }
 
     int64_t rlen = 0;
+#if BWAOPT_HAVE_CROSS_WITNESS
+    witness_binding.begin_text(fileno(fr));
+#endif
     fseek(fr, 0, SEEK_END);
     rlen = ftell(fr);
 
@@ -1008,6 +1018,9 @@ int main_mem(int argc, char *argv[])
     uint64_t timer  = __rdtsc();
     tprof[REF_IO][0] += timer - tim;
 
+#if BWAOPT_HAVE_CROSS_WITNESS
+    witness_binding.publish(fileno(fr), aux.ref_string, rlen);
+#endif
     fclose(fr);
 #ifdef BWAOPT_REF0123_MMAP
     if (map_requested) {

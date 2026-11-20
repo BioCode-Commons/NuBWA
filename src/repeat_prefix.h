@@ -354,6 +354,24 @@ public:
         return candidates ? 64 * word + 63 - __builtin_clzll(candidates) : 2 * rows_;
     }
 
+    bool unique_twenty(uint64_t p) const
+    {
+        if (p >= rows_ || rows_ - p <= 20) return false;
+        const uint64_t sample = p & ~(step - 1);
+        const uint64_t first = 2 * sample + directory_[sample / step];
+        const uint64_t last = std::min(2 * p + 19, 2 * rows_ - 1);
+        if (last < first) return false;
+        const uint64_t lo = first / 64, hi = last / 64;
+        unsigned score = 0;
+        for (uint64_t i = lo; i <= hi; ++i) {
+            uint64_t bits = marks_[i];
+            if (i == lo) bits &= UINT64_MAX << (first & 63);
+            if (i == hi) bits &= UINT64_MAX >> (63 - (last & 63));
+            score += __builtin_popcountll(bits);
+        }
+        return score >= p - sample + 1;
+    }
+
     int value(uint64_t pos, uint64_t bit) const {
         return bit >= 2 * pos && bit - 2 * pos <= cap && bit - pos < rows_
             ? int(bit - 2 * pos) : -1;
