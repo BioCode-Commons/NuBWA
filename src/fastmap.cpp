@@ -40,6 +40,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "fastmap.h"
 #include "FMI_search.h"
 #include "index_memory.h"
+#include "teardown_overlap.h"
 #include <cerrno>
 #include "mech_scratch.h"
 
@@ -209,7 +210,8 @@ void memoryAlloc(ktp_aux_t *aux, worker_t &w, int32_t nreads, int32_t nthreads)
     fprintf(stderr, "------------------------------------------\n");
 }
 
-ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, worker_t &w)
+ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt,
+                        worker_t &w, uint8_t **final_reference_owner)
 {
     ktp_aux_t *aux = (ktp_aux_t*) shared;
     ktp_data_t *ret = (ktp_data_t*) data;
@@ -315,7 +317,7 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
                              ret->n_seqs,
                              ret->seqs,
                              aux->pes0,
-                             w);
+                             w, final_reference_owner);
         }
         tprof[MEM_PROCESS2][0] += __rdtsc() - tim;
                 
@@ -667,7 +669,6 @@ int main_mem(int argc, char *argv[])
     mem_pestat_t  pes[4];
     ktp_aux_t     aux;
     bool          is_o    = 0;
-    uint8_t      *ref_string;
 
     memset(&aux, 0, sizeof(ktp_aux_t));
     memset(pes, 0, 4 * sizeof(mem_pestat_t));
@@ -926,12 +927,11 @@ int main_mem(int argc, char *argv[])
     int64_t rlen = 0;
     fseek(fr, 0, SEEK_END);
     rlen = ftell(fr);
-    ref_string = (uint8_t*) index_malloc(rlen);
-    aux.ref_string = ref_string;
+    aux.ref_string = (uint8_t*) index_malloc(rlen);
     rewind(fr);
 
     /* Reading ref. sequence */
-    index_read(fr, ref_string, rlen, opt->n_threads);
+    index_read(fr, aux.ref_string, rlen, opt->n_threads);
 
     uint64_t timer  = __rdtsc();
     tprof[REF_IO][0] += timer - tim;
@@ -1013,7 +1013,11 @@ int main_mem(int argc, char *argv[])
 
     // free memory
     int32_t nt = aux.opt->n_threads;
-    _mm_free(ref_string);
+    if (aux.ref_string) {
+        uint8_t *reference = aux.ref_string;
+        aux.ref_string = nullptr;
+        teardown::release(reference, "ref0123", "normal");
+    }
     free(hdr_line);
     free(opt);
     kseq_destroy(aux.ks);

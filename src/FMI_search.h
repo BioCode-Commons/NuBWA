@@ -112,6 +112,7 @@ class FMI_search: public indexEle
     public:
     FMI_search(const char *fname);
     ~FMI_search();
+    void release_checkpoints(bool during_aln);
     //int64_t beCalls;
     
     int build_index();

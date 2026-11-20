@@ -63,7 +63,7 @@ typedef struct {
 	int64_t task_size;
 	int64_t actual_chunk_size;
 	FILE *fp;
-	uint8_t *ref_string;
+	uint8_t *ref_string; // owns the expanded index text
 	FMI_search *fmi;	
 } ktp_aux_t;
 
@@ -72,6 +72,9 @@ typedef struct {
 	int n_seqs;
 	bseq1_t *seqs;
 } ktp_data_t;
+
+ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt,
+                        worker_t &w, uint8_t **final_reference_owner = nullptr);
 
     
 void *kopen(const char *fn, int *_fd);

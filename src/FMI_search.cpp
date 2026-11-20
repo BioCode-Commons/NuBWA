@@ -31,6 +31,7 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
 #include <memory>
 #include "sais.h"
 #include "FMI_search.h"
+#include "teardown_overlap.h"
 #include "memcpy_bwamem.h"
 #include "profiling.h"
 #include "index_memory.h"
@@ -82,10 +83,17 @@ FMI_search::~FMI_search()
         _mm_free(sa_ms_byte);
     if(sa_ls_word)
         _mm_free(sa_ls_word);
-    if(cp_occ)
-        _mm_free(cp_occ);
+    release_checkpoints(false);
     if(one_hot_mask_array)
         _mm_free(one_hot_mask_array);
+}
+
+void FMI_search::release_checkpoints(bool during_aln)
+{
+    if (!cp_occ) return;
+    CP_OCC *checkpoints = cp_occ;
+    cp_occ = nullptr;
+    teardown::release(checkpoints, "cp_occ", during_aln ? "aln" : "normal");
 }
 
 int64_t FMI_search::pac_seq_len(const char *fn_pac)

@@ -77,7 +77,8 @@ static void *ktf_worker(void *data)
 	return 0;
 }
 
-void kt_for(void (*func)(void*, int, int, int), void *data, int n)
+bool kt_for(void (*func)(void*, int, int, int), void *data, int n,
+            void (*after_launch)(void*), void *action)
 {
 	int i;
 	kt_for_t t;
@@ -112,10 +113,18 @@ void kt_for(void (*func)(void*, int, int, int), void *data, int n)
 	// could not start. If none started, the caller handles the complete queue.
 	if (started < t.n_threads)
 		fprintf(stderr, "[W::kt_for] Started %d of %d workers; completing work with available threads\n", started, t.n_threads);
+	const bool full_launch = started > 0 && started == t.n_threads;
+	if (full_launch && after_launch) after_launch(action);
 	if (started == 0) ktf_worker(&t.w[0]);
 	for (i = 0; i < started; ++i) pthread_join(tid[i], 0);
 
     pthread_attr_destroy(&attr);
     free(t.w);
 	free(tid);
+    return full_launch;
+}
+
+void kt_for(void (*func)(void*, int, int, int), void *data, int n)
+{
+    kt_for(func, data, n, nullptr, nullptr);
 }

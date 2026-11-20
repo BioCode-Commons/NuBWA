@@ -35,6 +35,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <new>
 #include <vector>
 #include "FMI_search.h"
+#include "teardown_overlap.h"
 #include "memcpy_bwamem.h"
 #include "kstring.h"
 #include <pthread.h>
@@ -2043,7 +2044,7 @@ void mem_process_seqs(mem_opt_t *opt,
                       int n,
                       bseq1_t *seqs,
                       const mem_pestat_t *pes0,
-                      worker_t &w)
+                      worker_t &w, uint8_t **final_reference_owner)
 {
     mem_pestat_t pes[4];
     double ctime, rtime;
@@ -2059,11 +2060,18 @@ void mem_process_seqs(mem_opt_t *opt,
     uint64_t tim = __rdtsc();
     fprintf(stderr, "[0000] 1. Calling kt_for - worker_bwt\n");
 
-    kt_for(worker_bwt, &w, n_); // SMEMs (+SAL)
+    const bool bwt_full = kt_for(worker_bwt, &w, n_, nullptr, nullptr); // SMEMs (+SAL)
+    teardown::joined("bwt", bwt_full);
 
     fprintf(stderr, "[0000] 2. Calling kt_for - worker_aln\n");
 
-    kt_for(worker_aln, &w, n_); // BSW
+    // The joined BWT pool ended checkpoint reads. ALN still needs BNS/PAC.
+    const bool allow_release = final_reference_owner && bwt_full;
+    auto free_checkpoints = [](void *arg) {
+        static_cast<FMI_search *>(arg)->release_checkpoints(true);
+    };
+    const bool aln_full = kt_for(worker_aln, &w, n_, allow_release ? +free_checkpoints : nullptr, w.fmi);
+    teardown::joined("aln", aln_full);
     tprof[WORKER10][0] += __rdtsc() - tim;
 
 
@@ -2083,13 +2091,36 @@ void mem_process_seqs(mem_opt_t *opt,
     tim = __rdtsc();
     fprintf(stderr, "[0000] 3. Calling kt_for - worker_sam\n");
 
-    kt_for(worker_sam, &w,  n_);   // SAM
+    struct ReferenceRelease {
+        uint8_t **owner;
+        uint8_t **worker_alias;
+    } reference{final_reference_owner, &w.ref_string};
+    auto free_reference = [](void *arg) {
+        auto &slots = *static_cast<ReferenceRelease *>(arg);
+        uint8_t *data = *slots.owner;
+        assert(data && data == *slots.worker_alias);
+        *slots.owner = nullptr;
+        *slots.worker_alias = nullptr;
+        teardown::release(data, "ref0123", "sam");
+    };
+    // The preceding ALN join ended expanded-reference reads. An incomplete
+    // launch leaves this allocation on the ordinary cleanup path.
+    const bool sam_full = kt_for(worker_sam, &w, n_,
+        allow_release && aln_full ? +free_reference : nullptr, &reference);
+    teardown::joined("sam", sam_full);
     tprof[WORKER20][0] += __rdtsc() - tim;
 
     fprintf(stderr, "\t[0000][ M::%s] Processed %d reads in %.3f "
             "CPU sec, %.3f real sec\n",
             __func__, n, cputime() - ctime, realtime() - rtime);
 
+}
+
+void mem_process_seqs(mem_opt_t *opt, int64_t n_processed,
+                      int n, bseq1_t *seqs, const mem_pestat_t *pes0,
+                      worker_t &w)
+{
+    mem_process_seqs(opt, n_processed, n, seqs, pes0, w, nullptr);
 }
 
 static void mem_mark_primary_se_core(const mem_opt_t *opt, int n, mem_alnreg_t *a, int_v *z)

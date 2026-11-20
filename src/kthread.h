@@ -87,4 +87,8 @@ typedef struct kt_for_t {
 
 void kt_pipeline(int n_threads, int (*func)(void*), void *shared_data, int n_steps);
 void kt_for(void (*func)(void*,int,int,int), void *data, int n);
+// A coordinator action may run after every worker launches, before joining.
+// Return whether the full pool launched. Fallback always completes the jobs.
+bool kt_for(void (*func)(void*,int,int,int), void *data, int n,
+            void (*after_launch)(void*), void *action);
 #endif

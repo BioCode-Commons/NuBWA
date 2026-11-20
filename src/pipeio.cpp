@@ -25,8 +25,7 @@
 #include <vector>
 #include "fastmap.h"
 #include "profiling.h"
-
-extern ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, worker_t &w);
+#include "teardown_overlap.h"
 
 #define PIPEIO_MAX_LIVE 3
 #define PIPEIO_BLOCK    2048                 // events per block
@@ -53,7 +52,7 @@ static inline double now_s()
 
 namespace {
 
-struct Ev { bseq1_t r; int rc; };           // rc >= 0: record; rc < 0: kseq_read result
+struct Ev { bseq1_t r; int rc; bool clean_eof; }; // rc >= 0: record; rc < 0: kseq_read result
 struct Block { std::vector<Ev> v; size_t bytes; Block() : bytes(0) {} };
 
 static void free_rec(bseq1_t &r)
@@ -77,6 +76,12 @@ struct Gate {
     void set(int s) { pthread_mutex_lock(&mu); state = s; pthread_cond_broadcast(&cv); pthread_mutex_unlock(&mu); }
 };
 
+struct AfterPop {
+    size_t remaining;
+    bool closed, cancelled, clean_close;
+    bool final() const { return closed && !cancelled && clean_close && remaining == 0; }
+};
+
 /* Bounded blocking queue (count and byte bound) with cancellation. */
 template <class T> struct BQ {
     pthread_mutex_t mu;
@@ -84,9 +89,9 @@ template <class T> struct BQ {
     std::deque<T>   q;
     std::deque<size_t> w;
     size_t          cap, maxw, curw;
-    bool            closed, cancelled;
+    bool            closed, cancelled, clean_close;
     P4_MEASURE(double wait_push, wait_pop;) // seconds blocked
-    BQ(size_t c, size_t mw = (size_t)-1) : cap(c), maxw(mw), curw(0), closed(false), cancelled(false) P4_MEASURE(, wait_push(0), wait_pop(0)) {
+    BQ(size_t c, size_t mw = (size_t)-1) : cap(c), maxw(mw), curw(0), closed(false), cancelled(false), clean_close(false) P4_MEASURE(, wait_push(0), wait_pop(0)) {
         pthread_mutex_init(&mu, 0); pthread_cond_init(&not_empty, 0); pthread_cond_init(&not_full, 0);
     }
     ~BQ() { pthread_cond_destroy(&not_empty); pthread_cond_destroy(&not_full); pthread_mutex_destroy(&mu); }
@@ -105,8 +110,8 @@ template <class T> struct BQ {
         pthread_mutex_unlock(&mu);
         return true;
     }
-    void close() {
-        pthread_mutex_lock(&mu); closed = true;
+    void close(bool clean = false) {
+        pthread_mutex_lock(&mu); closed = true; clean_close = clean;
         pthread_cond_broadcast(&not_empty); pthread_cond_broadcast(&not_full); pthread_mutex_unlock(&mu);
     }
     void cancel() {
@@ -114,7 +119,7 @@ template <class T> struct BQ {
         pthread_cond_broadcast(&not_empty); pthread_cond_broadcast(&not_full); pthread_mutex_unlock(&mu);
     }
     bool is_cancelled() { pthread_mutex_lock(&mu); bool c = cancelled; pthread_mutex_unlock(&mu); return c; }
-    bool pop(T &v) {   // false when closed and drained
+    bool pop(T &v, AfterPop *state = nullptr) {   // false when closed and drained
         pthread_mutex_lock(&mu);
         if (q.empty() && !closed) {
     P4_MEASURE(double t = now_s();)
@@ -122,7 +127,14 @@ template <class T> struct BQ {
     P4_MEASURE(wait_pop += now_s() - t;)
         }
         bool ok = !q.empty();
-        if (ok) { v = q.front(); q.pop_front(); curw -= w.front(); w.pop_front(); pthread_cond_broadcast(&not_full); }
+        if (ok) {
+            v = q.front();
+            q.pop_front();
+            curw -= w.front();
+            w.pop_front();
+            if (state) *state = {q.size(), closed, cancelled, clean_close};
+            pthread_cond_broadcast(&not_full);
+        }
         pthread_mutex_unlock(&mu);
         return ok;
     }
@@ -136,8 +148,8 @@ struct Stream {
     pthread_t th; bool started;
     P4_MEASURE(double busy;)           // total thread wall time (inflate+parse), s
     // consumer side
-    Block *cur; size_t idx; bool ended;
-    Stream(void *k, int cc, Gate *g) : ks(k), copy_comment(cc), gate(g), q(PIPEIO_QBLOCKS, PIPEIO_Q_BYTES), started(false) P4_MEASURE(, busy(0)), cur(0), idx(0), ended(false) {}
+    Block *cur; size_t idx; bool ended, clean_end;
+    Stream(void *k, int cc, Gate *g) : ks(k), copy_comment(cc), gate(g), q(PIPEIO_QBLOCKS, PIPEIO_Q_BYTES), started(false) P4_MEASURE(, busy(0)), cur(0), idx(0), ended(false), clean_end(false) {}
     ~Stream() { drain(); }
     /* free everything unconsumed; call after the parser thread has been joined */
     void drain() {
@@ -156,7 +168,10 @@ struct Stream {
             if (ended) { out->rc = -1; return; }
             if (cur && idx < cur->v.size()) {
                 *out = cur->v[idx++];
-                if (out->rc == -1) ended = true;
+                if (out->rc == -1) {
+                    ended = true;
+                    clean_end = out->clean_eof;
+                }
                 return;
             }
             delete cur; cur = 0; idx = 0;
@@ -176,10 +191,17 @@ void *stream_thread(void *arg)
     while (run) {
         memset(&e, 0, sizeof(e));
         e.rc = bseq_read_one(s->ks, &e.r, s->copy_comment);
-        b->v.push_back(e);
         if (e.rc >= 0)
             b->bytes += (e.r.name ? strlen(e.r.name) : 0) + (e.r.comment ? strlen(e.r.comment) : 0) + 2 * (size_t) e.r.l_seq + 64;
-        else if (e.rc == -1) run = false;
+        else if (e.rc == -1) {
+            // Only the parser thread touches this gzip stream until it joins.
+            gzFile input = static_cast<kseq_t *>(s->ks)->f->f;
+            int status;
+            gzerror(input, &status);
+            e.clean_eof = gzeof(input) && (status == Z_OK || status == Z_STREAM_END);
+            run = false;
+        }
+        b->v.push_back(e);
         if (!run || b->v.size() >= PIPEIO_BLOCK || b->bytes >= PIPEIO_BLOCK_BYTES) {
     P4_MEASURE(s->busy = now_s() - t0 - s->q.wait_push;)
             size_t wt = b->bytes;
@@ -220,6 +242,15 @@ struct Ctx {
     int64_t nbatches;
 };
 
+static bool valid_final_pairs(const ktp_data_t &batch)
+{
+    for (int i = 0; i < batch.n_seqs; i += 2) {
+        const auto &a = batch.seqs[i], &b = batch.seqs[i + 1];
+        if (a.l_seq <= 0 || b.l_seq <= 0 || strcmp(a.name, b.name) != 0) return false;
+    }
+    return true;
+}
+
 void *batcher_thread(void *arg)
 {
     Ctx *c = (Ctx*) arg;
@@ -230,6 +261,7 @@ void *batcher_thread(void *arg)
     // pipeline ends when both are retired. Reproduce that: stop after PIPEIO_STOCK_WORKERS
     // empty results, keep reading after fewer.
     int empties = 0;
+    bool input_ok = true;
     for (;;) {
     P4_MEASURE(double tw = now_s();)
         c->tokens->acquire();
@@ -243,10 +275,14 @@ void *batcher_thread(void *arg)
     P4_MEASURE(double blocked0 = c->s1->q.wait_pop + (c->s2 ? c->s2->q.wait_pop : 0);)
         for (;;) {   // same control flow as bseq_read_orig
             c->s1->next(&e1);
-            if (e1.rc < 0) break;
+            if (e1.rc < 0) {
+                if (e1.rc != -1) input_ok = false;
+                break;
+            }
             if (c->s2) {
                 c->s2->next(&e2);
                 if (e2.rc < 0) {
+                    input_ok = false;
                     fprintf(stderr, "[W::%s] the 2nd file has fewer sequences.\n", "bseq_read_orig");
                     free_rec(e1.r);
                     break;
@@ -258,6 +294,7 @@ void *batcher_thread(void *arg)
             if (size >= aux->task_size && (n & 1) == 0) break;
         }
         if (size == 0) {
+            if (n != 0) input_ok = false;
             Ev tmp;
             if (c->s2) {
                 c->s2->next(&tmp);
@@ -265,6 +302,7 @@ void *batcher_thread(void *arg)
                     fprintf(stderr, "[W::%s] the 1st file has fewer sequences.\n", "bseq_read_orig");
                     free_rec(tmp.r);
                 }
+                if (tmp.rc != -1) input_ok = false;
             }
         }
     P4_MEASURE(double blocked = c->s1->q.wait_pop + (c->s2 ? c->s2->q.wait_pop : 0) - blocked0;)
@@ -288,7 +326,9 @@ void *batcher_thread(void *arg)
     // release parsers that may be blocked on full queues (e.g. unequal mate counts)
     c->s1->q.cancel();
     if (c->s2) c->s2->q.cancel();
-    c->to_compute->close();
+    // This is the sole compute-queue publisher. It performs no push after
+    // closing and publishes the input verdict under the same queue lock.
+    c->to_compute->close(input_ok && c->s1->clean_end && c->s2 && c->s2->clean_end);
     return 0;
 }
 
@@ -403,11 +443,22 @@ int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w)
     }
     gate.set(1);
 
+    const bool paired = s2 && (opt->flag & MEM_F_PE) && !(opt->flag & MEM_F_SMARTPE);
+    const bool overlap = paired && teardown::overlap_enabled();
+    const bool report = teardown::report_enabled();
     P4_MEASURE(double pool_wait = 0, compute_busy = 0;)
     ktp_data_t *d;
     for (;;) {
     P4_MEASURE(double t0 = now_s();)
-        if (!toc.pop(d)) break;
+        AfterPop ready{};
+        if (!toc.pop(d, overlap || report ? &ready : nullptr)) break;
+        const bool final = paired && d->n_seqs > 0 && (d->n_seqs & 1) == 0 && ready.final();
+        const bool valid_pairs = final && valid_final_pairs(*d);
+        const bool armed = valid_pairs && overlap;
+        if (report)
+            fprintf(stderr, "[TEARDOWN] dequeue=%ld reads=%d closed=%d cancelled=%d clean=%d remaining=%zu final=%d valid_pairs=%d armed=%d time_ns=%llu\n",
+                    (long)c.nbatches, d->n_seqs, ready.closed, ready.cancelled, ready.clean_close,
+                    ready.remaining, final, valid_pairs, armed, (unsigned long long)teardown::monotonic_ns());
     P4_MEASURE(double t1 = now_s();)
     P4_MEASURE(pool_wait += t1 - t0;)
 #ifdef BWAOPT_MEASURE
@@ -417,7 +468,7 @@ int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w)
         } else
 #endif
         {
-            d = kt_pipeline(aux, 1, d, opt, w);
+            d = kt_pipeline(aux, 1, d, opt, w, armed ? &aux->ref_string : nullptr);
         }
     P4_MEASURE(compute_busy += now_s() - t1;)
         c.nbatches++;
@@ -428,6 +479,9 @@ int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w)
     pthread_join(tw, 0);
     pthread_join(s1.th, 0);
     if (s2) pthread_join(s2->th, 0);
+    if (report)
+        fprintf(stderr, "[TEARDOWN] p4_joined batches=%ld time_ns=%llu\n",
+                (long)c.nbatches, (unsigned long long)teardown::monotonic_ns());
     s1.drain(); if (s2) s2->drain();
 #ifdef BWAOPT_MEASURE
     double total = now_s() - tstart;

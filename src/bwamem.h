@@ -339,6 +339,9 @@ int mem_sam_pe(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
 void mem_process_seqs(mem_opt_t *opt, int64_t n_processed,
                       int n, bseq1_t *seqs, const mem_pestat_t *pes0,
                       worker_t &w);
+void mem_process_seqs(mem_opt_t *opt, int64_t n_processed,
+                      int n, bseq1_t *seqs, const mem_pestat_t *pes0,
+                      worker_t &w, uint8_t **final_reference_owner);
 
 
 /**
