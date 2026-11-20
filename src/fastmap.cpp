@@ -41,6 +41,10 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "FMI_search.h"
 #include "index_memory.h"
 #include "teardown_overlap.h"
+#include "expanded_reference.h"
+#ifdef BWAOPT_REF0123_MMAP
+#include "expanded_reference_map.h"
+#endif
 #ifdef BWAOPT_FIRST_BWT_PILOT
 #include <sys/stat.h>
 #include "first_bwt.h"
@@ -215,7 +219,7 @@ void memoryAlloc(ktp_aux_t *aux, worker_t &w, int32_t nreads, int32_t nthreads)
 }
 
 ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt,
-                        worker_t &w, uint8_t **final_reference_owner
+                        worker_t &w, teardown::ExpandedReference *final_reference_owner
 #ifdef BWAOPT_FIRST_BWT_PILOT
                         , first_bwt::Progress *prefix
 #endif
@@ -389,7 +393,7 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt,
 
 #ifdef BWAOPT_FIRST_BWT_PILOT
 ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, worker_t &w,
-                         uint8_t **final_reference_owner)
+                         teardown::ExpandedReference *final_reference_owner)
 {
     return kt_pipeline(shared, step, data, opt, w, final_reference_owner, nullptr);
 }
@@ -436,14 +440,14 @@ static void *ktp_worker(void *data)
     pthread_exit(0);
 }
 
-extern int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w
+extern int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w, teardown::ExpandedReference &reference
 #ifdef BWAOPT_FIRST_BWT_PILOT
                       , bool named_inputs
 #endif
                       );
 extern int pipeio_enabled(int no_mt_io, int nfds, int *fds);
 
-static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads, int use_pipeio
+static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads, int use_pipeio, teardown::ExpandedReference &reference
 #ifdef BWAOPT_FIRST_BWT_PILOT
                    , bool named_inputs
 #endif
@@ -557,7 +561,7 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads, int 
     int pio_rc = 1;
     if (use_pipeio) {
         fprintf(stderr, "* Pipelined I/O: parser per input file + batcher + writer\n\n");
-        pio_rc = pipeio_run(aux, opt, w
+        pio_rc = pipeio_run(aux, opt, w, reference
 #ifdef BWAOPT_FIRST_BWT_PILOT
                             , named_inputs
 #endif
@@ -729,6 +733,7 @@ int main_mem(int argc, char *argv[])
     bool          is_o    = 0;
 
     memset(&aux, 0, sizeof(ktp_aux_t));
+    teardown::ExpandedReference reference(aux.ref_string);
     memset(pes, 0, 4 * sizeof(mem_pestat_t));
     for (i = 0; i < 4; ++i) pes[i].failed = 1;
 
@@ -985,16 +990,31 @@ int main_mem(int argc, char *argv[])
     int64_t rlen = 0;
     fseek(fr, 0, SEEK_END);
     rlen = ftell(fr);
-    aux.ref_string = (uint8_t*) index_malloc(rlen);
-    rewind(fr);
 
-    /* Reading ref. sequence */
-    index_read(fr, aux.ref_string, rlen, opt->n_threads);
+#ifdef BWAOPT_REF0123_MMAP
+    const bool map_requested = expanded_reference::enabled();
+    const char *map_failure = map_requested
+        ? expanded_reference::try_map(reference, fr, binary_seq_file, rlen,
+                                      aux.fmi->idx->bns->l_pac, aux.fmi->reference_seq_len, opt->n_threads)
+        : "disabled";
+    if (map_failure)
+#endif
+    {
+        aux.ref_string = (uint8_t*) index_malloc(rlen);
+        rewind(fr);
+        index_read(fr, aux.ref_string, rlen, opt->n_threads);
+    }
 
     uint64_t timer  = __rdtsc();
     tprof[REF_IO][0] += timer - tim;
 
     fclose(fr);
+#ifdef BWAOPT_REF0123_MMAP
+    if (map_requested) {
+        if (map_failure) fprintf(stderr, "[REF0123] storage=copy reason=%s\n", map_failure);
+        else fprintf(stderr, "[REF0123] storage=mmap bytes=%ld\n", rlen);
+    }
+#endif
     fprintf(stderr, "* Reference genome size: %ld bp\n", rlen);
     fprintf(stderr, "* Done reading reference genome !!\n\n");
 
@@ -1084,7 +1104,7 @@ int main_mem(int argc, char *argv[])
             named_inputs = ordinary_file(fd) && ordinary_file(fd2);
         }
 #endif
-        process(&aux, fp, fp2, no_mt_io? 1:2, pipeio_enabled(no_mt_io, aux.ks2 ? 2 : 1, in_fds)
+        process(&aux, fp, fp2, no_mt_io? 1:2, pipeio_enabled(no_mt_io, aux.ks2 ? 2 : 1, in_fds), reference
 #ifdef BWAOPT_FIRST_BWT_PILOT
                 , named_inputs
 #endif
@@ -1095,11 +1115,7 @@ int main_mem(int argc, char *argv[])
 
     // free memory
     int32_t nt = aux.opt->n_threads;
-    if (aux.ref_string) {
-        uint8_t *reference = aux.ref_string;
-        aux.ref_string = nullptr;
-        teardown::release(reference, "ref0123", "normal");
-    }
+    reference.release("normal");
     free(hdr_line);
     free(opt);
     kseq_destroy(aux.ks);

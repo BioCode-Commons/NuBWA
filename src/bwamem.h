@@ -31,6 +31,8 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #ifndef BWAMEM_HPP
 #define BWAMEM_HPP
 
+namespace teardown { class ExpandedReference; }
+
 #include "bwt.h"
 #include "bntseq.h"
 #include "bwa.h"
@@ -341,7 +343,7 @@ void mem_process_seqs(mem_opt_t *opt, int64_t n_processed,
                       worker_t &w);
 void mem_process_seqs(mem_opt_t *opt, int64_t n_processed,
                       int n, bseq1_t *seqs, const mem_pestat_t *pes0,
-                      worker_t &w, uint8_t **final_reference_owner);
+                      worker_t &w, teardown::ExpandedReference *final_reference_owner);
 
 
 /**

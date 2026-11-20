@@ -37,6 +37,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <vector>
 #include "FMI_search.h"
 #include "teardown_overlap.h"
+#include "expanded_reference.h"
 #ifdef BWAOPT_FIRST_BWT_PILOT
 #include "first_bwt.h"
 #endif
@@ -2342,7 +2343,7 @@ void mem_process_seqs(mem_opt_t *opt,
                       int n,
                       bseq1_t *seqs,
                       const mem_pestat_t *pes0,
-                      worker_t &w, uint8_t **final_reference_owner
+                      worker_t &w, teardown::ExpandedReference *final_reference_owner
 #ifdef BWAOPT_FIRST_BWT_PILOT
                       , first_bwt::Progress *prefix
 #endif
@@ -2442,16 +2443,14 @@ void mem_process_seqs(mem_opt_t *opt,
     fprintf(stderr, "[0000] 3. Calling kt_for - worker_sam\n");
 
     struct ReferenceRelease {
-        uint8_t **owner;
+        teardown::ExpandedReference *owner;
         uint8_t **worker_alias;
     } reference{final_reference_owner, &w.ref_string};
     auto free_reference = [](void *arg) {
         auto &slots = *static_cast<ReferenceRelease *>(arg);
-        uint8_t *data = *slots.owner;
-        assert(data && data == *slots.worker_alias);
-        *slots.owner = nullptr;
+        assert(slots.owner->view() && slots.owner->view() == *slots.worker_alias);
         *slots.worker_alias = nullptr;
-        teardown::release(data, "ref0123", "sam");
+        slots.owner->release("sam");
     };
     // The preceding ALN join ended expanded-reference reads. An incomplete
     // launch leaves this allocation on the ordinary cleanup path.
@@ -2477,7 +2476,7 @@ void mem_process_seqs(mem_opt_t *opt,
 
 #ifdef BWAOPT_FIRST_BWT_PILOT
 void mem_process_seqs(mem_opt_t *opt, int64_t n_processed, int n, bseq1_t *seqs,
-                      const mem_pestat_t *pes0, worker_t &w, uint8_t **final_reference_owner)
+                      const mem_pestat_t *pes0, worker_t &w, teardown::ExpandedReference *final_reference_owner)
 {
     mem_process_seqs(opt, n_processed, n, seqs, pes0, w, final_reference_owner, nullptr);
 }
@@ -2970,10 +2969,10 @@ void* _mm_realloc(void *ptr, int64_t csize, int64_t nsize, int16_t dsize) {
 // NOTE: shift these new version of functions from bntseq.cpp to bntseq.cpp,
 // once they are incorporated in the code.
 
-uint8_t *bns_get_seq_v2(int64_t l_pac, const uint8_t *pac, int64_t beg, int64_t end,
-                        int64_t *len,  uint8_t *ref_string, uint8_t *seqb)
+const uint8_t *bns_get_seq_v2(int64_t l_pac, const uint8_t *pac, int64_t beg, int64_t end,
+                        int64_t *len,  const uint8_t *ref_string, uint8_t *seqb)
 {
-    uint8_t *seq = 0;
+    const uint8_t *seq = 0;
     if (end < beg) end ^= beg, beg ^= end, end ^= beg; // if end is smaller, swap
     if (end > l_pac<<1) end = l_pac<<1;
     if (beg < 0) beg = 0;
@@ -3009,13 +3008,13 @@ uint8_t *bns_get_seq_v2(int64_t l_pac, const uint8_t *pac, int64_t beg, int64_t 
     return seq;
 }
 
-uint8_t *bns_fetch_seq_v2(const bntseq_t *bns, const uint8_t *pac,
+const uint8_t *bns_fetch_seq_v2(const bntseq_t *bns, const uint8_t *pac,
                           int64_t *beg, int64_t mid, int64_t *end, int *rid,
-                          uint8_t *ref_string, uint8_t *seqb)
+                          const uint8_t *ref_string, uint8_t *seqb)
 {
     int64_t far_beg, far_end, len;
     int is_rev;
-    uint8_t *seq;
+    const uint8_t *seq;
 
     if (*end < *beg) *end ^= *beg, *beg ^= *end, *end ^= *beg; // if end is smaller, swap
     // if (*beg > mid || mid >= *end)
@@ -3714,7 +3713,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
     for (int l=0; l<nseq; l++)
     {
         int max = 0;
-        uint8_t *rseq = 0;
+        const uint8_t *rseq = 0;
 
         uint32_t *srtg = srtgg;
         lim_g[l+1] = 0;

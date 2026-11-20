@@ -47,8 +47,8 @@ inline void mark(const char *, int, int, int, uint64_t = 0) {}
 
 // The original entry points remain available to stock I/O and other callers.
 ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, worker_t &w,
-                         uint8_t **final_reference_owner, first_bwt::Progress *prefix);
+                         teardown::ExpandedReference *final_reference_owner, first_bwt::Progress *prefix);
 void mem_process_seqs(mem_opt_t *opt, int64_t processed, int n, bseq1_t *seqs, const mem_pestat_t *pes,
-                      worker_t &w, uint8_t **final_reference_owner, first_bwt::Progress *prefix);
+                      worker_t &w, teardown::ExpandedReference *final_reference_owner, first_bwt::Progress *prefix);
 
 #endif

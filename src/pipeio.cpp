@@ -593,7 +593,7 @@ int pipeio_enabled(int no_mt_io, int nfds, int *fds)
 
 /* Returns 0 on success. Returns non-zero if the pipeline could not be started;
    in that case no input has been consumed and the caller falls back to the stock pipeline. */
-int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w
+int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w, teardown::ExpandedReference &reference
 #ifdef BWAOPT_FIRST_BWT_PILOT
                , bool named_inputs
 #endif
@@ -704,9 +704,9 @@ int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w
 #ifdef BWAOPT_FIRST_BWT_PILOT
             auto *first = c.nbatches == 0 && (prefix.reads || prefix.trace) ? &prefix : nullptr;
             if (first && first->trace) first_bwt::mark("packet_arrival", 0, d->n_seqs, armed);
-            d = kt_pipeline(aux, 1, d, opt, w, armed ? &aux->ref_string : nullptr, first);
+            d = kt_pipeline(aux, 1, d, opt, w, armed ? &reference : nullptr, first);
 #else
-            d = kt_pipeline(aux, 1, d, opt, w, armed ? &aux->ref_string : nullptr);
+            d = kt_pipeline(aux, 1, d, opt, w, armed ? &reference : nullptr);
 #endif
         }
     P4_MEASURE(compute_busy += now_s() - t1;)

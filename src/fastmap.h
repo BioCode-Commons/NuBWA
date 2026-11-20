@@ -74,7 +74,7 @@ typedef struct {
 } ktp_data_t;
 
 ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt,
-                        worker_t &w, uint8_t **final_reference_owner = nullptr);
+                        worker_t &w, teardown::ExpandedReference *final_reference_owner = nullptr);
 
     
 void *kopen(const char *fn, int *_fd);
