@@ -42,6 +42,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "index_memory.h"
 #include "teardown_overlap.h"
 #ifdef BWAOPT_FIRST_BWT_PILOT
+#include <sys/stat.h>
 #include "first_bwt.h"
 #endif
 #include <cerrno>
@@ -1064,12 +1065,24 @@ int main_mem(int argc, char *argv[])
     {
         int in_fds[2] = { fd, aux.ks2 ? fd2 : -1 };
 #ifdef BWAOPT_FIRST_BWT_PILOT
-        const auto ordinary_file = [](const char *name, int file) {
-            return file != STDIN_FILENO && strcmp(name, "/dev/stdin") != 0 &&
-                strcmp(name, "/dev/fd/0") != 0 && strcmp(name, "/proc/self/fd/0") != 0;
-        };
-        const bool named_inputs = aux.ks2 && ordinary_file(argv[optind + 1], fd) &&
-            ordinary_file(argv[optind + 2], fd2);
+        bool named_inputs = false;
+        if (aux.ks2) {
+            struct stat stdin_stat;
+            const int stdin_status = fstat(STDIN_FILENO, &stdin_stat);
+            const bool no_regular_stdin = stdin_status == 0
+                ? !S_ISREG(stdin_stat.st_mode) : errno == EBADF;
+            const auto ordinary_file = [&](int file) {
+                if (file < 0 || file == STDIN_FILENO) return false;
+                if (no_regular_stdin) return true;
+                // A procfs fd path or symlink can reopen redirected stdin
+                // under a different descriptor number.
+                struct stat input_stat;
+                return stdin_status == 0 && fstat(file, &input_stat) == 0 &&
+                    (input_stat.st_dev != stdin_stat.st_dev ||
+                     input_stat.st_ino != stdin_stat.st_ino);
+            };
+            named_inputs = ordinary_file(fd) && ordinary_file(fd2);
+        }
 #endif
         process(&aux, fp, fp2, no_mt_io? 1:2, pipeio_enabled(no_mt_io, aux.ks2 ? 2 : 1, in_fds)
 #ifdef BWAOPT_FIRST_BWT_PILOT
