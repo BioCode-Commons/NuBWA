@@ -75,6 +75,29 @@ static constexpr int KSWV8_NR = 4;
 // -----------------------------------------------------------------------------------
 #if __AVX512BW__
 
+#if KSWV8_LAZY_QE && defined(BWAOPT_RESCUE_GAPFREE)
+#include <algorithm>
+#include <cstdlib>
+#include <type_traits>
+#define KSWV8_GAPFREE 1
+
+static bool rescue_gapfree_enabled()
+{
+    static const bool enabled = [] {
+        const char *setting = std::getenv("BWAOPT_RESCUE_GAPFREE");
+        return setting && setting[0] == '1' && setting[1] == '\0';
+    }();
+    return enabled;
+}
+
+static inline bool rescue_gap_is_zero(__m512i value, __m512i floor)
+{
+    return _mm512_cmpeq_epi8_mask(value, floor) == ~__mmask64(0);
+}
+#else
+#define KSWV8_GAPFREE 0
+#endif
+
 #if KSWV8_LAZY_QE
 namespace {
 
@@ -262,7 +285,7 @@ struct alignas(64) RescueScratch8 {
  * H0/F are loaded and stored once per pass. The per-lane operations and their
  * order are those of the row-by-row loop. */
 /* KSWV8_NR, KSWV8_NSLOT: see the top of this file */
-#define KSWV8G_SUB(s1, h00, nzrow, MODE, SAME_GAP, e11, fin, imax, qmask, hout, fout) \
+#define KSWV8G_SUB(s1, h00, nzrow, MODE, SAME_GAP, CHEAP, e11, fin, imax, qmask, hout, fout) \
         {                                                                   \
             __m512i xor11 = _mm512_xor_si512(s1, s2);                       \
             __m512i m11;                                                    \
@@ -274,22 +297,28 @@ struct alignas(64) RescueScratch8 {
                 if (MODE == 1) m11 = _mm512_mask_adds_epi8(neg128, nzrow, h00, sc); \
                 else m11 = _mm512_adds_epi8(h00, sc);                       \
             }                                                               \
-            hout = _mm512_max_epi8(m11, e11);                               \
-            hout = _mm512_max_epi8(hout, fin);                              \
-            if constexpr (UseQueryMasks) {                                  \
-                const __mmask64 inc = _mm512_cmpgt_epi8_mask(hout, imax);    \
-                _store_mask64((__mmask64 *)(qmask) + j, inc);                \
+            if (CHEAP) {                                                    \
+                hout = m11;                                                \
+                imax = _mm512_max_epi8(imax, hout);                         \
+                fout = neg128;                                             \
+            } else {                                                       \
+                hout = _mm512_max_epi8(m11, e11);                           \
+                hout = _mm512_max_epi8(hout, fin);                          \
+                if constexpr (UseQueryMasks) {                              \
+                    const __mmask64 inc = _mm512_cmpgt_epi8_mask(hout, imax); \
+                    _store_mask64((__mmask64 *)(qmask) + j, inc);           \
+                }                                                           \
+                imax = _mm512_max_epi8(imax, hout);                         \
+                __m512i gapE512 = _mm512_subs_epi8(hout, oe_ins512);        \
+                e11 = _mm512_subs_epi8(e11, e_ins512);                      \
+                e11 = _mm512_max_epi8(gapE512, e11);                        \
+                __m512i gapD512 = SAME_GAP? gapE512 : _mm512_subs_epi8(hout, oe_del512); \
+                fout = _mm512_subs_epi8(fin, e_del512);                     \
+                fout = _mm512_max_epi8(gapD512, fout);                      \
             }                                                              \
-            imax = _mm512_max_epi8(imax, hout);                             \
-            __m512i gapE512 = _mm512_subs_epi8(hout, oe_ins512);            \
-            e11 = _mm512_subs_epi8(e11, e_ins512);                          \
-            e11 = _mm512_max_epi8(gapE512, e11);                            \
-            __m512i gapD512 = SAME_GAP? gapE512 : _mm512_subs_epi8(hout, oe_del512); \
-            fout = _mm512_subs_epi8(fin, e_del512);                         \
-            fout = _mm512_max_epi8(gapD512, fout);                          \
         }
 
-#define KSWV8G_CELL(SAME_GAP, MODE, FINISH)                                  \
+#define KSWV8G_CELL(SAME_GAP, MODE, CHEAP, FINISH)                                  \
         {                                                                   \
             __m512i hnext = _mm512_load_si512((__m512i *)(H0 + (j + 1) * SIMD_WIDTH8)); \
             __m512i s2  = _mm512_load_si512((__m512i *)(seq2SoA + (j) * SIMD_WIDTH8)); \
@@ -297,11 +326,11 @@ struct alignas(64) RescueScratch8 {
             __mmask64 ndm = 0, nhi = 0;                                     \
             if (MODE == 2) { ndm = colNdm[j]; nhi = colNhi[j]; }            \
             __m512i ha, fa, hb, fb, hc, fc, hd, fd;                         \
-            KSWV8G_SUB(s1a, h00a, rowNhiA, MODE, SAME_GAP, ea, f11, imaxa, qma, ha, fa) \
-            KSWV8G_SUB(s1b, h00b, rowNhiB, MODE, SAME_GAP, eb, fa, imaxb, qmb, hb, fb) \
-            if (KSWV8_NR >= 3) KSWV8G_SUB(s1c, h00c, rowNhiC, MODE, SAME_GAP, ec, fb, imaxc, qmc, hc, fc) \
+            KSWV8G_SUB(s1a, h00a, rowNhiA, MODE, SAME_GAP, CHEAP, ea, f11, imaxa, qma, ha, fa) \
+            KSWV8G_SUB(s1b, h00b, rowNhiB, MODE, SAME_GAP, CHEAP, eb, fa, imaxb, qmb, hb, fb) \
+            if (KSWV8_NR >= 3) KSWV8G_SUB(s1c, h00c, rowNhiC, MODE, SAME_GAP, CHEAP, ec, fb, imaxc, qmc, hc, fc) \
             else { hc = hb; fc = fb; }                                      \
-            if (KSWV8_NR >= 4) KSWV8G_SUB(s1d, h00d, rowNhiD, MODE, SAME_GAP, ed, fc, imaxd, qmd, hd, fd) \
+            if (KSWV8_NR >= 4) KSWV8G_SUB(s1d, h00d, rowNhiD, MODE, SAME_GAP, CHEAP, ed, fc, imaxd, qmd, hd, fd) \
             else { hd = hc; fd = fc; }                                      \
             FINISH                                                            \
             h00a = hnext; h00b = ha; h00c = hb; h00d = hc;                  \
@@ -314,12 +343,29 @@ struct alignas(64) RescueScratch8 {
 #define KSWV8G_PASS(SAME_GAP, FULL_ROWS)                                    \
     {                                                                       \
         if (FULL_ROWS) {                                                    \
-            for (j=0; j<jfast; j++) KSWV8G_CELL(SAME_GAP, 0, KSWV8G_SAVE)                \
+            for (j=0; j<jfast; j++) KSWV8G_CELL(SAME_GAP, 0, 0, KSWV8G_SAVE)                \
         } else {                                                            \
-            for (j=0; j<jfast; j++) KSWV8G_CELL(SAME_GAP, 1, KSWV8G_SAVE)                \
+            for (j=0; j<jfast; j++) KSWV8G_CELL(SAME_GAP, 1, 0, KSWV8G_SAVE)                \
         }                                                                   \
-        for (; j<ncol; j++) KSWV8G_CELL(SAME_GAP, 2, KSWV8G_SAVE)                        \
+        for (; j<ncol; j++) KSWV8G_CELL(SAME_GAP, 2, 0, KSWV8G_SAVE)                        \
     }
+
+#if KSWV8_GAPFREE
+#define KSWV8G_METADATA                                                   \
+    KSWV8G_SAVE                                                           \
+    bottom_f = _mm512_max_epi8(bottom_f,fd);
+
+#define KSWV8G_BLOCK(FULL_ROWS, CHEAP, SAVE)                               \
+    {                                                                     \
+        const int end_fast = std::min(tile_end,jfast);                     \
+        if (FULL_ROWS) {                                                  \
+            for (; j<end_fast; ++j) KSWV8G_CELL(1, 0, CHEAP, SAVE)         \
+        } else {                                                          \
+            for (; j<end_fast; ++j) KSWV8G_CELL(1, 1, CHEAP, SAVE)         \
+        }                                                                 \
+        for (; j<tile_end; ++j) KSWV8G_CELL(1, 2, CHEAP, SAVE)             \
+    }
+#endif
 
 #define MAIN_SAM_CODE16_OPT(s1, s2, h00, h11, e11, f11, f21, max512)    \
     {                                                                   \
@@ -727,6 +773,16 @@ int kswv::kswv512_u8(uint8_t seq1SoA[],
                      int phase)
 #endif
 {
+#if KSWV8_GAPFREE
+    // Keep both recurrences in this translation unit and the class definition
+    // identical in the mate-rescue caller.
+    auto run = [&](auto gap_mode)
+#if defined(__GNUC__) && !defined(__clang__)
+        __attribute__((noipa))
+#endif
+        -> int {
+    constexpr bool GapFree = decltype(gap_mode)::value;
+#endif
 #if !KSWV8_LAZY_QE
     constexpr bool UseQueryMasks = true;
 #endif
@@ -958,6 +1014,12 @@ int kswv::kswv512_u8(uint8_t seq1SoA[],
             _mm512_store_si512((__m512i *) (H0 + c * SIMD_WIDTH8), neg128);
             _mm512_store_si512((__m512i *) (F + c * SIMD_WIDTH8), neg128);
         }
+#if KSWV8_GAPFREE
+        constexpr int tile_width = 8;
+        uint8_t top_zero[(RescueCheckpoint8::maxCols+tile_width-1)/tile_width];
+        if constexpr (GapFree)
+            memset(top_zero, 1, sizeof(top_zero));
+#endif
         while (i < nrow)
         {
             __m512i s1a = _mm512_load_si512((__m512i *)(seq1SoA + (i + 0) * SIMD_WIDTH8));
@@ -991,6 +1053,46 @@ int kswv::kswv512_u8(uint8_t seq1SoA[],
             }
 #endif
             int j;
+#if KSWV8_GAPFREE
+            if constexpr (GapFree) {
+                static_assert(!UseQueryMasks && !RealLanesOnly);
+                const bool full_rows = (rowNhiA & rowNhiB & rowNhiC & rowNhiD) == ~__mmask64(0);
+                for (j = 0; j < ncol; ) {
+                    const int begin = j;
+                    const int tile_end = std::min(begin+tile_width, int(ncol));
+                    // Each block consumes its prior-pass bottom F flag before
+                    // replacing it with the corresponding flag for this pass.
+                    const int tile = begin/tile_width;
+                    const bool zero_faces = top_zero[tile] && rescue_gap_is_zero(ea,neg128) &&
+                        rescue_gap_is_zero(eb,neg128) && rescue_gap_is_zero(ec,neg128) && rescue_gap_is_zero(ed,neg128);
+                    if (zero_faces) {
+                        const __m512i incoming_a=h00a, incoming_b=h00b, incoming_c=h00c, incoming_d=h00d;
+                        const __m512i prior_a=imaxa, prior_b=imaxb, prior_c=imaxc, prior_d=imaxd;
+                        imaxa=imaxb=imaxc=imaxd=neg128;
+                        KSWV8G_BLOCK(full_rows, 1, KSWV8G_SAVE);
+                        const __m512i high = _mm512_max_epi8(_mm512_max_epi8(imaxa,imaxb),
+                                                            _mm512_max_epi8(imaxc,imaxd));
+                        // The lowest score that can open a gap is 8.
+                        const bool accepted = !_mm512_cmpgt_epi8_mask(high,_mm512_set1_epi8(-121));
+                        if (accepted) {
+                            imaxa=_mm512_max_epi8(prior_a,imaxa);
+                            imaxb=_mm512_max_epi8(prior_b,imaxb);
+                            imaxc=_mm512_max_epi8(prior_c,imaxc);
+                            imaxd=_mm512_max_epi8(prior_d,imaxd);
+                            continue;
+                        }
+                        // H/F input planes remain immutable. The dense pass
+                        // overwrites the speculative output before reduction.
+                        j=begin;
+                        h00a=incoming_a; h00b=incoming_b; h00c=incoming_c; h00d=incoming_d;
+                        imaxa=prior_a; imaxb=prior_b; imaxc=prior_c; imaxd=prior_d;
+                    }
+                    __m512i bottom_f = neg128;
+                    KSWV8G_BLOCK(full_rows, 0, KSWV8G_METADATA);
+                    top_zero[tile] = rescue_gap_is_zero(bottom_f,neg128);
+                }
+            } else
+#endif
             if ((rowNhiA & rowNhiB & rowNhiC & rowNhiD) == ~(__mmask64)0) {
                 if (sameGap) KSWV8G_PASS(1, 1) else KSWV8G_PASS(0, 1)
             } else {
@@ -1104,7 +1206,7 @@ int kswv::kswv512_u8(uint8_t seq1SoA[],
     qe512 = _mm512_mask_set1_epi8(qe512, found, (uint8_t)j);                 \
     pending &= ~found;
                     for (int j = 0; j < ncol && pending; ++j)
-                        KSWV8G_CELL(1, 2, KSWV8G_FIND)
+                        KSWV8G_CELL(1, 2, 0, KSWV8G_FIND)
 #undef KSWV8G_FIND
                     assert(!pending);
                 }
@@ -1321,7 +1423,20 @@ dp_done:
 #endif
     }
 
-    return 1;   
+    return 1;
+#if KSWV8_GAPFREE
+    };
+    if constexpr (!UseQueryMasks && !RealLanesOnly) {
+        if (rescuePlanes && rescue_gapfree_enabled()) {
+            bool tile_eligible = true;
+            const int real = std::min(numPairs-po_ind, SIMD_WIDTH8);
+            for (int lane = 0; lane < real; ++lane)
+                tile_eligible &= p[lane].len2 <= 249;
+            if (tile_eligible) return run(std::true_type{});
+        }
+    }
+    return run(std::false_type{});
+#endif
 }
 
 /*********************************** Vectorized Code 16 bit *****************************/
