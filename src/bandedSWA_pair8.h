@@ -8,6 +8,12 @@
 #include "pair8_trace.h"
 #endif
 #include "kswv.h"
+#ifdef BWAOPT_BSW_GEOMETRY_PILOT
+#include <cstdlib>
+#ifndef BWAOPT_BSW_TAIL_PILOT
+#error "the paired geometry pilot requires the tail certificate"
+#endif
+#endif
 
 static_assert(SIMD_WIDTH16 == 32 && DEFAULT_AMBIG == -1 && AMBIG == 4);
 
@@ -59,6 +65,10 @@ struct Pair8Row {
     __m512i s, head, tail, qlen, match, mis, amb, oi, ei, od, ed;
     __m512i e, h, mx, y, gs;
     __mmask64 live, valid, gu;
+#ifdef BWAOPT_BSW_GEOMETRY_PILOT
+    __m512i block_max, winning_block;
+    int block_index;
+#endif
 };
 
 #ifdef BWAOPT_BSW_TAIL_STATS
@@ -221,14 +231,26 @@ static void pair8_tail_emit(const Pair8Half &s, const Pair8Row &row, int half, i
 }
 #endif
 
-template<bool BOTH, bool GS, bool AMB, bool SAME, bool TRIM = false>
+#ifdef BWAOPT_BSW_GEOMETRY_PILOT
+#include "bandedSWA_pair8_geometry.h"
+#endif
+
+template<bool BOTH, bool GS, bool AMB, bool SAME, bool TRIM = false, bool TRACK_YY = true, bool BLOCK_YY = false>
 static inline void pair8_cols(Pair8Row &r, uint8_t *h, uint8_t *f, const uint8_t *q,
                              int beg, int end, __mmask64 active, __mmask64 trim = 0) {
     const __m512i one = _mm512_set1_epi8(1);
     __m512i jv = _mm512_set1_epi8(beg);
     __mmask64 le = _mm512_cmple_epu8_mask(r.head, jv);
     __mmask64 in = le & _mm512_cmple_epu8_mask(jv, r.tail);
-    for (int j=beg; j<end; ++j) {
+#ifdef BWAOPT_BSW_GEOMETRY_PILOT
+    if constexpr (BLOCK_YY) {
+        if (beg < end && r.block_index != beg / 8) {
+            pair8_flush_block(r);
+            r.block_index = beg / 8;
+        }
+    }
+#endif
+    const auto cell = [&](int j) __attribute__((always_inline)) {
         __m512i s2 = _mm512_load_si512(q+64*j);
         __m512i j1 = _mm512_add_epi8(jv, one);
         __mmask64 len = _mm512_cmple_epu8_mask(r.head, j1);
@@ -263,8 +285,15 @@ static inline void pair8_cols(Pair8Row &r, uint8_t *h, uint8_t *f, const uint8_t
             _mm512_mask_storeu_epi8(h+64*j, active, r.h);
             inb &= active;
         }
-        __mmask64 upd = _mm512_mask_cmpge_epu8_mask(inb, hn, r.mx);
-        r.y = _mm512_mask_mov_epi8(r.y, upd, j1);
+        if constexpr (TRACK_YY) {
+            __mmask64 upd = _mm512_mask_cmpge_epu8_mask(inb, hn, r.mx);
+            r.y = _mm512_mask_mov_epi8(r.y, upd, j1);
+        }
+#ifdef BWAOPT_BSW_GEOMETRY_PILOT
+        if constexpr (BLOCK_YY) {
+            r.block_max = _mm512_mask_max_epu8(r.block_max, inb, r.block_max, hn);
+        } else
+#endif
         r.mx = _mm512_mask_max_epu8(r.mx, inb, r.mx, hn);
         if (GS) {
             __mmask64 gm = r.live & active & _mm512_cmpeq_epi8_mask(j1, r.qlen)
@@ -276,7 +305,21 @@ static inline void pair8_cols(Pair8Row &r, uint8_t *h, uint8_t *f, const uint8_t
         if (BOTH) { r.e=en; r.h=hn; }
         else { r.e=_mm512_mask_mov_epi8(r.e, active, en); r.h=_mm512_mask_mov_epi8(r.h, active, hn); }
         le=len; in=inn; jv=j1;
-    }
+    };
+#ifdef BWAOPT_BSW_GEOMETRY_PILOT
+    if constexpr (BLOCK_YY) {
+        for (int j=beg; j<end; ) {
+            const int boundary = (j | 7) + 1;
+            const int stop = std::min(boundary,end);
+            for (; j<stop; ++j) cell(j);
+            if (j == boundary) {
+                pair8_flush_block(r);
+                ++r.block_index;
+            }
+        }
+    } else
+#endif
+        for (int j=beg; j<end; ++j) cell(j);
 }
 
 static int pair8_trim_end(const Pair8Half &s, __m512i prev_head, __m512i prev_tail) {
@@ -292,7 +335,7 @@ static int pair8_trim_end(const Pair8Half &s, __m512i prev_head, __m512i prev_ta
     return std::min(max_head, s.end);
 }
 
-template<bool AMB, bool SAME>
+template<bool AMB, bool SAME, bool TRACK_YY = true, bool BLOCK_YY = false>
 static inline int pair8_trim_segment(Pair8Row &r, uint8_t *h, uint8_t *f, const uint8_t *q,
                                      const Pair8Half *s, int beg, int end, int minq, __mmask64 active) {
     // A half can finish trimming independently without changing either half's
@@ -309,16 +352,16 @@ static inline int pair8_trim_segment(Pair8Row &r, uint8_t *h, uint8_t *f, const 
     if (!trim) return beg;
     const int split = std::max(beg, std::min(next, minq));
     if (active == ~uint64_t(0)) {
-        pair8_cols<true, false, AMB, SAME, true>(r, h, f, q, beg, split, active, trim);
-        pair8_cols<true, true, AMB, SAME, true>(r, h, f, q, split, next, active, trim);
+        pair8_cols<true, false, AMB, SAME, true, TRACK_YY, BLOCK_YY>(r, h, f, q, beg, split, active, trim);
+        pair8_cols<true, true, AMB, SAME, true, TRACK_YY, BLOCK_YY>(r, h, f, q, split, next, active, trim);
     } else {
-        pair8_cols<false, false, AMB, SAME, true>(r, h, f, q, beg, split, active, trim);
-        pair8_cols<false, true, AMB, SAME, true>(r, h, f, q, split, next, active, trim);
+        pair8_cols<false, false, AMB, SAME, true, TRACK_YY, BLOCK_YY>(r, h, f, q, beg, split, active, trim);
+        pair8_cols<false, true, AMB, SAME, true, TRACK_YY, BLOCK_YY>(r, h, f, q, split, next, active, trim);
     }
     return next;
 }
 
-template<bool AMB, bool SAME>
+template<bool AMB, bool SAME, bool TRACK_YY = true, bool BLOCK_YY = false>
 static void pair8_segments(Pair8Row &r, uint8_t *h, uint8_t *f, const uint8_t *q,
                           Pair8Half *s, int minq) {
     int edges[4] = {s[0].beg, s[0].end, s[1].beg, s[1].end};
@@ -331,18 +374,18 @@ static void pair8_segments(Pair8Row &r, uint8_t *h, uint8_t *f, const uint8_t *q
             active |= pair8_mask(~0u,g);
         if (!active) continue;
         while (b < e) {
-            const int next = pair8_trim_segment<AMB, SAME>(r, h, f, q, s, b, e, minq, active);
+            const int next = pair8_trim_segment<AMB, SAME, TRACK_YY, BLOCK_YY>(r, h, f, q, s, b, e, minq, active);
             if (next == b) break;
             b = next;
         }
         if (b == e) continue;
         int split=std::max(b,std::min(e,minq));
         if (active==~uint64_t(0)) {
-            pair8_cols<true,false,AMB,SAME>(r,h,f,q,b,split,active);
-            pair8_cols<true,true,AMB,SAME>(r,h,f,q,split,e,active);
+            pair8_cols<true,false,AMB,SAME,false,TRACK_YY,BLOCK_YY>(r,h,f,q,b,split,active);
+            pair8_cols<true,true,AMB,SAME,false,TRACK_YY,BLOCK_YY>(r,h,f,q,split,e,active);
         } else {
-            pair8_cols<false,false,AMB,SAME>(r,h,f,q,b,split,active);
-            pair8_cols<false,true,AMB,SAME>(r,h,f,q,split,e,active);
+            pair8_cols<false,false,AMB,SAME,false,TRACK_YY,BLOCK_YY>(r,h,f,q,b,split,active);
+            pair8_cols<false,true,AMB,SAME,false,TRACK_YY,BLOCK_YY>(r,h,f,q,split,e,active);
         }
     }
 }
@@ -364,6 +407,27 @@ static bool pair8_eligible(const int *p, const SeqPair *sp, int w, Pair8Shape &s
         if (int64_t(sp[l].h0)-p[0]-int64_t(std::max(0,shape.nr[l/32]-1))*p[1]<-32768) return false;
     return true;
 }
+
+#ifdef BWAOPT_BSW_GEOMETRY_PILOT
+static bool pair8_geometry_enabled()
+{
+    static const bool enable = [] {
+        const char *option = std::getenv("BWAOPT_BSW_GEOMETRY");
+        return option && std::strcmp(option,"1")==0;
+    }();
+    return enable;
+}
+
+static bool pair8_geometry_eligible(const int *par, const SeqPair *p, const Pair8Shape &shape)
+{
+    if (!pair8_tail_default(par) || shape.nr[0]+shape.nc[0]+510 >= INT16_MAX ||
+                                    shape.nr[1]+shape.nc[1]+510 >= INT16_MAX)
+        return false;
+    for (int lane=0; lane<64; ++lane)
+        if (p[lane].len1<=0 || p[lane].len2<=0 || p[lane].h0<=0) return false;
+    return true;
+}
+#endif
 
 template<bool QUERY>
 static bool pair8_fill(uint8_t *dst, int rows, const uint8_t *base, const SeqPair *p) {
@@ -424,10 +488,19 @@ static void pair8_boundaries(const int *par, const Pair8Half *s, uint8_t *h, uin
     memset(f, 0, (nc + 1) * 64);
 }
 
+#ifdef BWAOPT_BSW_GEOMETRY_PILOT
+template<bool JOINT = false>
+#endif
 static void pair8_kernel(const int *par, SeqPair *p, const uint8_t *ref, const uint8_t *qer,
                          int w, const Pair8Shape &shape, uint8_t *rs, uint8_t *qs,
                          uint8_t *h, uint8_t *f, uint8_t *hv) {
     const __m512i zero=_mm512_setzero_si512(), one=_mm512_set1_epi16(1), two=_mm512_set1_epi16(2);
+#ifdef BWAOPT_BSW_GEOMETRY_PILOT
+    constexpr bool joint = JOINT;
+    constexpr bool defer_yy = JOINT;
+#else
+    constexpr bool defer_yy = false;
+#endif
     Pair8Half s[2];
 #ifdef BWAOPT_BSW_TAIL_PILOT
     Pair8Certificate certificate[2];
@@ -483,7 +556,11 @@ static void pair8_kernel(const int *par, SeqPair *p, const uint8_t *ref, const u
         pair8_check_row=i;
 #endif
         __m512i iv=_mm512_set1_epi16(i), i1=_mm512_set1_epi16(i+1);
-        r.e=r.h=r.mx=r.y=zero; r.live=r.gu=0;
+        r.e=r.h=r.mx=zero; r.live=r.gu=0;
+        if constexpr (!defer_yy) r.y=zero;
+#ifdef BWAOPT_BSW_GEOMETRY_PILOT
+        if constexpr (defer_yy) { r.block_max=r.winning_block=zero; r.block_index=0; }
+#endif
         for (int g=0;g<2;++g) {
             auto &a=s[g];
             if (i>=a.nr) a.done=true;
@@ -512,20 +589,52 @@ static void pair8_kernel(const int *par, SeqPair *p, const uint8_t *ref, const u
         r.s=_mm512_load_si512(rs+64*i);
         bool amb=qamb || _mm512_movepi8_mask(r.s);
         bool same=par[0]+par[1]==par[2]+par[3];
-        if (amb) { if (same) pair8_segments<true,true>(r,h,f,qs,s,minq); else pair8_segments<true,false>(r,h,f,qs,s,minq); }
-        else { if (same) pair8_segments<false,true>(r,h,f,qs,s,minq); else pair8_segments<false,false>(r,h,f,qs,s,minq); }
+        if (amb) { if (same) pair8_segments<true,true,!defer_yy,defer_yy>(r,h,f,qs,s,minq); else pair8_segments<true,false,!defer_yy,defer_yy>(r,h,f,qs,s,minq); }
+        else { if (same) pair8_segments<false,true,!defer_yy,defer_yy>(r,h,f,qs,s,minq); else pair8_segments<false,false,!defer_yy,defer_yy>(r,h,f,qs,s,minq); }
+#ifdef BWAOPT_BSW_GEOMETRY_PILOT
+        Pair8Edges edges;
+        if constexpr (joint) {
+            for (int g=0; g<2; ++g) {
+                if (s[g].done) continue;
+                const int end = std::max(s[g].beg,s[g].end);
+                _mm512_mask_storeu_epi8(h+64*end,pair8_mask(~0u,g),r.h);
+                _mm512_mask_storeu_epi8(f+64*end,pair8_mask(~0u,g),zero);
+            }
+            if constexpr (defer_yy) {
+                __mmask64 need_yy = 0;
+                pair8_flush_block(r);
+                for (int g=0; g<2; ++g) {
+                    if (s[g].done) continue;
+                    const __m512i mx = pair8_widen(r.mx,g);
+                    const __mmask32 available = s[g].live & _mm512_test_epi16_mask(mx,mx);
+                    const __m512i loss = _mm512_sub_epi16(s[g].score,mx);
+                    const __mmask32 need = available &
+                        (_mm512_cmpgt_epi16_mask(mx,s[g].score) |
+                         _mm512_cmpgt_epi16_mask(loss,_mm512_set1_epi16(par[4])));
+                    need_yy |= pair8_mask(need,g);
+                }
+                r.y = pair8_recover_yy(r,s,h,need_yy);
+            }
+            edges = pair8_joint_edges(s,r,h,f);
+        }
+#endif
         for (int g=0;g<2;++g) {
             auto &a=s[g]; if (a.done) continue;
             // If the scalar band reaches ncol, the empty row below finishes
             // this half before the next row could put beg beyond ncol.
-            int end=std::max(a.beg,a.end);
-            _mm512_mask_storeu_epi8(h+64*end,pair8_mask(~0u,g),r.h);
-            _mm512_mask_storeu_epi8(f+64*end,pair8_mask(~0u,g),zero);
+#ifdef BWAOPT_BSW_GEOMETRY_PILOT
+            if constexpr (!joint)
+#endif
+            {
+                int end=std::max(a.beg,a.end);
+                _mm512_mask_storeu_epi8(h+64*end,pair8_mask(~0u,g),r.h);
+                _mm512_mask_storeu_epi8(f+64*end,pair8_mask(~0u,g),zero);
+            }
 #ifdef BWAOPT_BSW_PAIR8_TRACE
             pair8_check_snapshot(i,a.nc,g,h,f);
 #endif
             a.gtle=_mm512_mask_mov_epi16(a.gtle,__mmask32(r.gu>>(32*g)),i1);
-            __m512i mx=pair8_widen(r.mx,g), yy=pair8_widen(r.y,g);
+            __m512i mx=pair8_widen(r.mx,g);
             __mmask32 nz=_mm512_test_epi16_mask(mx,mx);
             if (!nz) {
 #ifdef BWAOPT_BSW_TAIL_TRACE
@@ -538,6 +647,7 @@ static void pair8_kernel(const int *par, SeqPair *p, const uint8_t *ref, const u
                 a.done=true;
                 continue;
             }
+            const __m512i yy = pair8_widen(r.y,g);
             a.live &= nz;
             __m512i old=a.score;
             a.score=_mm512_mask_max_epi16(a.score,a.live,a.score,mx);
@@ -550,23 +660,30 @@ static void pair8_kernel(const int *par, SeqPair *p, const uint8_t *ref, const u
             // The 16-bit kernel's z-drop does not multiply this distance by e.
             __m512i zd=_mm512_sub_epi16(_mm512_sub_epi16(a.score,mx),d);
             a.live &= ~_mm512_cmpgt_epi16_mask(zd,_mm512_set1_epi16(par[4]));
-            int j;
-            for (j=a.beg;j<a.end;++j) { if (pair8_nz(h,f,j,g)) break; a.nbeg=j; }
-            for (j=a.end;j>=a.beg;--j) if (pair8_nz(h,f,j,g)) break;
-            a.nend=std::min(j+2,a.nc);
-            __m512i fn=_mm512_set1_epi16(a.nend); __mmask32 need=a.live;
-            for (j=a.nbeg;j<a.nend && need;++j) {
-                __mmask32 nz=pair8_nz(h,f,j,g);
-                fn=_mm512_mask_mov_epi16(fn,need&nz,_mm512_set1_epi16(j)); need &= ~nz;
+#ifdef BWAOPT_BSW_GEOMETRY_PILOT
+            if (joint && a.beg < a.end) {
+                pair8_apply_edges(a,edges,h,f,g);
+            } else
+#endif
+            {
+                int j;
+                for (j=a.beg;j<a.end;++j) { if (pair8_nz(h,f,j,g)) break; a.nbeg=j; }
+                for (j=a.end;j>=a.beg;--j) if (pair8_nz(h,f,j,g)) break;
+                a.nend=std::min(j+2,a.nc);
+                __m512i fn=_mm512_set1_epi16(a.nend); __mmask32 need=a.live;
+                for (j=a.nbeg;j<a.nend && need;++j) {
+                    __mmask32 nz=pair8_nz(h,f,j,g);
+                    fn=_mm512_mask_mov_epi16(fn,need&nz,_mm512_set1_epi16(j)); need &= ~nz;
+                }
+                a.head=_mm512_mask_mov_epi16(a.head,a.live&_mm512_cmpgt_epi16_mask(fn,_mm512_set1_epi16(a.nbeg)),fn);
+                __m512i ln=_mm512_set1_epi16(a.nbeg-1); need=a.live;
+                for (j=a.nend;j>=a.nbeg && need;--j) {
+                    __mmask32 nz=pair8_nz(h,f,j,g);
+                    ln=_mm512_mask_mov_epi16(ln,need&nz,_mm512_set1_epi16(j)); need &= ~nz;
+                }
+                __m512i ix=_mm512_mask_mov_epi16(a.tail,a.live&_mm512_cmplt_epi16_mask(ln,_mm512_set1_epi16(a.nend)),ln);
+                a.tail=_mm512_min_epi16(_mm512_add_epi16(ix,two),a.qlen);
             }
-            a.head=_mm512_mask_mov_epi16(a.head,a.live&_mm512_cmpgt_epi16_mask(fn,_mm512_set1_epi16(a.nbeg)),fn);
-            __m512i ln=_mm512_set1_epi16(a.nbeg-1); need=a.live;
-            for (j=a.nend;j>=a.nbeg && need;--j) {
-                __mmask32 nz=pair8_nz(h,f,j,g);
-                ln=_mm512_mask_mov_epi16(ln,need&nz,_mm512_set1_epi16(j)); need &= ~nz;
-            }
-            __m512i ix=_mm512_mask_mov_epi16(a.tail,a.live&_mm512_cmplt_epi16_mask(ln,_mm512_set1_epi16(a.nend)),ln);
-            a.tail=_mm512_min_epi16(_mm512_add_epi16(ix,two),a.qlen);
 #ifdef BWAOPT_BSW_TAIL_TRACE
             pair8_tail_emit(a, r, g, i + 1, h, f);
 #endif
