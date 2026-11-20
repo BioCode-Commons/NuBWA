@@ -18,6 +18,7 @@
 #include "kvec.h"
 #include "utils.h"
 #include "ksort.h"
+#include "rescue_insert.h"
 
 extern int mem_patch_reg(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
                          uint8_t *query, const mem_alnreg_t *a, const mem_alnreg_t *b, int *_w);
@@ -312,6 +313,196 @@ static int test_rescue_sequences(mem_opt_t *opt, long iters, std::mt19937_64 &g,
     return 0;
 }
 
+/* Native pre-insertion pilot, driven through a single TLS cache shared by two
+ * mates. Each operation compares the complete ordered result with stock. */
+using Insert = rescue_insert_result;
+
+static void raw_add(std::vector<mem_alnreg_t> &a, const mem_alnreg_t &p)
+{
+    auto at = std::find_if(a.begin(), a.end(), [&](const mem_alnreg_t &q) { return q.score < p.score; });
+    a.insert(at, p);
+}
+
+struct InsertPair {
+    const mem_opt_t *opt;
+    mem_alnreg_v a[2] = {};
+    std::vector<mem_alnreg_t> expected[2];
+    const mem_alnreg_v *fx = nullptr;
+    uint64_t routes[(int)Insert::count] = {};
+
+    explicit InsertPair(const mem_opt_t *opt_) : opt(opt_) {}
+    ~InsertPair() { free(a[0].a); free(a[1].a); }
+
+    void load(int mate, const std::vector<mem_alnreg_t> &input) {
+        auto &v = a[mate];
+        free(v.a);
+        v = {};
+        expected[mate] = input;
+        for (auto &p : input) kv_push(mem_alnreg_t, v, p);
+        if (v.n) kv_resize(mem_alnreg_t, v, v.n);
+    }
+
+    void new_pair(const std::vector<mem_alnreg_t> &x, const std::vector<mem_alnreg_t> &y = {}) {
+        fx = nullptr;
+        mem_sort_dedup_cache_reset();
+        load(0, x);
+        load(1, y);
+    }
+
+    void stock(int mate) {
+        auto &v = expected[mate];
+        v.resize(stock_dedup(opt, nullptr, nullptr, nullptr, (int)v.size(), v.data()));
+    }
+
+    bool identity(int mate) const {
+        auto &v = expected[mate];
+        return a[mate].n == v.size() &&
+               (v.empty() || !memcmp(a[mate].a, v.data(), v.size() * sizeof(v[0])));
+    }
+
+    void dedup(int mate, int new_idx = -1) {
+        auto &v = a[mate];
+        if (new_idx < 0 && fx == &v) return;
+        int fixed = 0;
+        v.n = mem_sort_dedup_rescue(opt, (int)v.n, v.a, new_idx, &v, &fixed);
+        fx = fixed ? &v : nullptr;
+    }
+
+    bool orientation(int mate) {
+        stock(mate);
+        dedup(mate);
+        return identity(mate);
+    }
+
+    bool insert(int mate, const mem_alnreg_t &p, Insert want = Insert::count) {
+        auto &v = a[mate];
+        const bool one_insert = fx == &v;
+        const mem_alnreg_v before = v;
+        Insert via = Insert::unproven;
+        if (one_insert) via = mem_rescue_insert(opt, &v, p);
+        ++routes[(int)via];
+        if (want != Insert::count && want != via) {
+            printf("FAIL insert route %d expected %d, old list %zu\n", (int)via, (int)want, before.n);
+            return false;
+        }
+        if (via != Insert::survivor) {
+            if (before.n != v.n || before.m != v.m || before.a != v.a || !identity(mate)) {
+                puts("FAIL declined probe changed list");
+                return false;
+            }
+            kv_push(mem_alnreg_t, v, p);
+            size_t i = 0;
+            for (; i + 1 < v.n && v.a[i].score >= p.score; ++i) {}
+            for (size_t j = v.n - 1; j > i; --j) v.a[j] = v.a[j - 1];
+            v.a[i] = p;
+            fx = nullptr;
+            dedup(mate, one_insert ? (int)i : -1);
+        }
+        raw_add(expected[mate], p);
+        stock(mate);
+        if (identity(mate)) return true;
+        printf("FAIL full-field pre-insertion result route=%d old list %zu mate=%d\n", (int)via, before.n, mate);
+        return false;
+    }
+};
+
+static mem_alnreg_t region(int rb, int re, int qb, int qe, int score, int rid = 0)
+{
+    mem_alnreg_t p;
+    memset(&p, 0, sizeof p);
+    p.rb = rb; p.re = re; p.qb = qb; p.qe = qe; p.score = score; p.rid = rid;
+    p.n_comp = 41; p.truesc = score - 1; p.hash = 3 * score + qb; p.secondary = -1;
+    p.seedcov = qe - qb; p.csub = score - 2; p.w = 12;
+    return p;
+}
+
+static bool test_preinsert(std::mt19937_64 &g)
+{
+    auto *opt = mem_opt_init();
+    InsertPair pair(opt);
+    const auto a = region(0, 10, 0, 10, 30);
+    const auto b = region(10, 20, 10, 20, 10);
+    // The candidate first deletes b, then loses to a.
+    pair.new_pair({a,b});
+    if (!pair.orientation(0) || !pair.insert(0, region(0, 21, 0, 21, 20), Insert::redundant)
+        || pair.a[0].n != 1 || pair.a[0].a[0].score != 30
+        || !pair.insert(0, region(30, 40, 0, 10, 15), Insert::no_cache)) return false;
+
+    // Both tie classes preserve native raw score-only insertion and all fields.
+    pair.new_pair({a,b});
+    if (!pair.orientation(0) || !pair.insert(0, region(5, 10, 40, 45, 15), Insert::end_tie)) return false;
+    pair.new_pair({a,b});
+    if (!pair.orientation(0) || !pair.insert(0, region(0, 12, 0, 12, 30), Insert::redundant)) return false;
+
+    // The immediate different-rid successor is disjoint. The second is not.
+    const std::vector<mem_alnreg_t> repeated = {a, region(30, 40, 30, 40, 18, 1),
+        region(19, 45, 50, 60, 17, 1), region(51, 60, 0, 10, 16), region(61, 70, 0, 10, 15, 1)};
+    pair.new_pair(repeated);
+    if (!pair.orientation(0) || !pair.insert(0, region(17, 20, 60, 63, 21), Insert::rid_geometry)) return false;
+    pair.new_pair(repeated);
+    if (!pair.orientation(0) || !pair.insert(0, region(10, 19, 60, 69, 21), Insert::survivor)) return false;
+
+    // A disjoint early successor cannot hide a late long-span conflict.
+    pair.new_pair({region(17, 20, 20, 23, 15), region(21, 30, 30, 39, 13), region(0, 90, 100, 115, 40)});
+    if (!pair.orientation(0) || !pair.insert(0, region(0, 15, 100, 115, 10), Insert::redundant)) return false;
+
+    // Old singleton n_comp is untouched by the entry no-op.
+    pair.new_pair({a}, {a,b});
+    if (!pair.orientation(0) || pair.a[0].a[0].n_comp != 41
+        || !pair.insert(0, region(30, 50, 0, 20, 13), Insert::no_cache)
+        || !pair.orientation(1) || pair.a[1].m != 2
+        || !pair.insert(1, region(24, 32, 4, 12, 50), Insert::survivor) || pair.a[1].m != 4
+        || !pair.insert(1, region(33, 40, 8, 15, 5), Insert::survivor)
+        || !pair.insert(1, region(20, 24, 10, 14, 5), Insert::survivor)
+        || !pair.insert(0, region(51, 60, 3, 12, 5), Insert::unproven)
+        || !pair.insert(0, region(62, 72, 7, 17, 27), Insert::survivor)) return false;
+    if (mem_rescue_insert(opt, &pair.a[1], region(72, 80, 0, 8, 1)) != Insert::no_cache) return false;
+    mem_sort_dedup_cache_reset();
+    if (mem_rescue_insert(opt, &pair.a[0], region(75, 80, 0, 5, 1)) != Insert::no_cache) return false;
+
+    pair.new_pair({a,b});
+    if (!pair.orientation(0) || !pair.insert(0, region(-1, 9, 40, 50, 11), Insert::unsupported)) return false;
+    opt->max_chain_gap = -50;
+    pair.new_pair({a,b});
+    if (!pair.orientation(0) || !pair.insert(0, region(30, 40, 30, 40, 25), Insert::unproven)) return false;
+    opt->max_chain_gap = 10000;
+    opt->mask_level_redun = 1.2f;
+    pair.new_pair({a,b});
+    if (!pair.orientation(0) || !pair.insert(0, region(30, 40, 30, 40, 25), Insert::unproven)) return false;
+    opt->mask_level_redun = .95f;
+
+    int steps = 0;
+    for (int repeat = 0; repeat < 1800; ++repeat) {
+        std::vector<mem_alnreg_t> rows[2];
+        g_consistent = (repeat % 2 == 0);
+        const int span = repeat % 2 ? 180 : 15000;
+        for (auto &list : rows) {
+            list.resize(g() % 96);
+            for (auto &r : list) rnd(r, g, span);
+        }
+        pair.new_pair(rows[0], rows[1]);
+        if (!pair.orientation(0) || !pair.orientation(1)) return false;
+        int mate = 1;
+        for (int i = 0; i < 36; ++i) {
+            if (g() % 7 == 0) mate ^= 1;
+            if (g() % 4 == 0 && !pair.orientation(mate)) return false;
+            mem_alnreg_t candidate;
+            rnd(candidate, g, span);
+            if (!pair.insert(mate, candidate)) {
+                printf("  generated pair %d insertion %d\n", repeat, i);
+                return false;
+            }
+            ++steps;
+        }
+    }
+    free(opt);
+    printf("  pre-insert full-field/order matches directed and %d generated insertions; routes:", steps);
+    for (int i = 0; i < (int)Insert::count; ++i)
+        printf(" %d=%llu", i, (unsigned long long)pair.routes[i]);
+    printf("\n");
+    return pair.routes[(int)Insert::survivor] && pair.routes[(int)Insert::redundant];
+}
+
 static int test_negative_gap_regression() {
     mem_opt_t *opt = mem_opt_init();
     opt->mask_level_redun = .95f; opt->max_chain_gap = -50;
@@ -410,6 +601,7 @@ int main() {
         printf("  rescue sequences OK: -G %d, mask_level_redun %.2f (%ld insertion steps)\n", c.G, c.mlr, steps);
         free(opt);
     }
+    if (mem_rescue_insert_enabled() && !test_preinsert(g)) return 1;
     printf("dedup_test OK\n");
     return 0;
 }

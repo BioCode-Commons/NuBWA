@@ -29,6 +29,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 *****************************************************************************************/
 
 #include "bwamem.h"
+#include "rescue_insert.h"
 #include "p5_counters.h"
 #include "ksort_exact.h"
 #include <memory>
@@ -332,9 +333,118 @@ struct ars_scratch {
     // are distinct. Valid until the next rescue dedup or pair.
     const void *ckey = 0;
     int cn = 0;
+    int64_t max_span = 0;  // positive only for a certified, nonnegative-coordinate list
     std::vector<int> cord, posmap;
 };
 static inline ars_scratch &ars_tls() { static thread_local ars_scratch s; return s; }
+
+bool mem_rescue_insert_enabled()
+{
+#if MATE_SORT || P5_COUNTERS
+    return false;
+#else
+    static const bool enabled = [] {
+        const char *value = getenv("BWAOPT_RESCUE_INSERT");
+        return value && value[0] == '1' && !value[1];
+    }();
+    return enabled;
+#endif
+}
+
+static inline bool rescue_insert_redundant(const mem_alnreg_t &p, const mem_alnreg_t &q, float mask)
+{
+    const int64_t or_ = q.re - p.rb;
+    const int64_t oq = q.qb < p.qb ? q.qe - p.qb : p.qe - q.qb;
+    const int64_t mr = std::min(q.re - q.rb, p.re - p.rb);
+    const int64_t mq = std::min(q.qe - q.qb, p.qe - p.qb);
+    return or_ > mask * mr && oq > mask * mq;
+}
+
+rescue_insert_result mem_rescue_insert(const mem_opt_t *opt, mem_alnreg_v *ma, const mem_alnreg_t &b)
+{
+    using result = rescue_insert_result;
+    ars_scratch &S = ars_tls();
+    if (ma->n < 2 || ma->n >= INT_MAX || S.ckey != ma || S.cn != (int)ma->n || !S.max_span)
+        return result::no_cache;
+    const int n = S.cn;
+    const int *cord = S.cord.data();
+    const mem_alnreg_t *a = ma->a;
+    const float mask = opt->mask_level_redun;
+    const int gap = opt->max_chain_gap;
+    if (gap < 0 || !(mask >= 0.0f && mask < 1.0f) ||
+        b.rb < 0 || b.re <= b.rb || b.qb < 0 || b.qe <= b.qb ||
+        std::max(b.re, a[cord[n - 1]].re) > INT64_MAX - gap)
+        return result::unsupported;
+
+    int lo = 0, hi = n;
+    while (lo < hi) {
+        const int mid = lo + (hi - lo) / 2;
+        if (a[cord[mid]].re < b.re) lo = mid + 1;
+        else hi = mid;
+    }
+    const int end_at = lo;
+    if (end_at < n && a[cord[end_at]].re == b.re)
+        return result::end_tie;
+
+    // The candidate as p, with q in descending end order. Earlier disjoint
+    // ends cannot affect dedup or the cross-rid certificate.
+    for (int i = end_at - 1; i >= 0; --i) {
+        const mem_alnreg_t &q = a[cord[i]];
+        RESCUE_INSERT_DIAG(++rescue_insert_current->visited;);
+        if (q.re <= b.rb) break;
+        if (q.rid != b.rid) return result::rid_geometry;
+        if (rescue_insert_redundant(b, q, mask)) return result::redundant;
+    }
+    // Only the first successor rid run can introduce a new conflict. For
+    // later runs the old certificate already bounds starts by an old end
+    // greater than b.re. The maximum old span also bounds all later starts.
+    if (end_at < n) {
+        const int rid = a[cord[end_at]].rid;
+        for (int i = end_at; i < n; ++i) {
+            const mem_alnreg_t &p = a[cord[i]];
+            RESCUE_INSERT_DIAG(++rescue_insert_current->visited;);
+            if (p.re - b.re >= S.max_span || p.rid != rid) break;
+            if (p.rb >= b.re) continue;
+            if (rid != b.rid) return result::rid_geometry;
+            if (rescue_insert_redundant(p, b, mask)) return result::redundant;
+        }
+    }
+
+    lo = 0; hi = n;
+    if (alnreg_slt(a[n - 1], b)) lo = n;
+    while (lo < hi) {
+        const int mid = lo + (hi - lo) / 2;
+        if (alnreg_slt(a[mid], b)) lo = mid + 1;
+        else hi = mid;
+    }
+    const int score_at = lo;
+    if (score_at < n && !alnreg_slt(b, a[score_at]))
+        return result::score_tie;
+
+    // All comparisons were read-only. Commit the same unique final array
+    // and insert the new end rank into the cached integer permutation.
+    if ((int)S.cord.size() <= n) S.cord.resize(n + 1);
+    if (ma->n == ma->m) kv_resize(mem_alnreg_t, *ma, ma->m << 1);
+    if (score_at < n)
+        memmove(ma->a + score_at + 1, ma->a + score_at, (n - score_at) * sizeof(*a));
+    ma->a[score_at] = b;
+    ma->a[score_at].n_comp = 1;
+    ++ma->n;
+    int *next = S.cord.data();
+    if (score_at == n) {
+        if (end_at < n)
+            memmove(next + end_at + 1, next + end_at, (n - end_at) * sizeof(*next));
+    } else {
+        for (int i = n; i > end_at; --i) next[i] = next[i - 1] + (next[i - 1] >= score_at);
+        for (int i = 0; i < end_at; ++i) next[i] += next[i] >= score_at;
+    }
+    next[end_at] = score_at;
+    S.cn = n + 1;
+    S.max_span = std::max(S.max_span, b.re - b.rb);
+    RESCUE_INSERT_DIAG(rescue_insert_current->regions += n - score_at + 1;
+                       rescue_insert_current->cord += score_at == n ? n - end_at + 1 : n + 1;);
+    return result::survivor;
+}
 
 /* newi >= 0 (rescue only, bns == 0): every pair of regions other than a[newi]
  * is known to be non-redundant (a[] minus a[newi] is a mem_sort_dedup_patch
@@ -530,6 +640,7 @@ static int sort_dedup_impl(const mem_opt_t *opt, const bntseq_t *bns,
         }
     }
     P5C_ADD(P5C_DEDUP_CACHED1, fast); P5C_ADD(P5C_DEDUP_CACHED2, fast2);
+    RESCUE_INSERT_DIAG(rescue_insert_current->legacy_cached = fast && fast2;);
     if (!fast2) {
     // same permutation as ks_introsort(mem_ars) on the compacted array
     ars_sc_key *k2 = S.k2.data();
@@ -578,6 +689,9 @@ static int sort_dedup_impl(const mem_opt_t *opt, const bntseq_t *bns,
         }
         *fixed_point = ok;
     }
+    RESCUE_INSERT_DIAG(rescue_insert_current->legacy_survivor = fast && fast2 &&
+        fixed_point && *fixed_point && (size_t)m == rescue_insert_current->initial_n + 1 &&
+        rescue_insert_current->initial_n >= 2;);
     // rescue cache for the next insertion: end order of the final array
     if (key) {
         S.ckey = 0;
@@ -588,8 +702,21 @@ static int sort_dedup_impl(const mem_opt_t *opt, const bntseq_t *bns,
                 int *pos = S.posmap.data();
                 if ((int)S.cord.size() < n) S.cord.resize(n);
                 for (i = 0; i < m; ++i) pos[fin[i] - a] = i;
-                for (i = 0; i < n; ++i) S.cord[i] = pos[pp[i] - a];
+                S.max_span = 0;
+                if (fixed_point && *fixed_point && mem_rescue_insert_enabled()) {
+                    bool nonnegative = true;
+                    for (i = 0; i < n; ++i) {
+                        const mem_alnreg_t *p = pp[i];
+                        S.cord[i] = pos[p - a];
+                        nonnegative &= p->rb >= 0 && p->qb >= 0;
+                        if (p->rb >= 0) S.max_span = std::max(S.max_span, p->re - p->rb);
+                    }
+                    if (!nonnegative) S.max_span = 0;
+                } else {
+                    for (i = 0; i < n; ++i) S.cord[i] = pos[pp[i] - a];
+                }
                 S.ckey = key; S.cn = n;
+                RESCUE_INSERT_DIAG(rescue_insert_current->cord += n;);
             }
         }
     }
@@ -601,6 +728,7 @@ static int sort_dedup_impl(const mem_opt_t *opt, const bntseq_t *bns,
         mem_alnreg_t *tmp = S.tmp.data();
         for (i = lo; i <= hi; ++i) tmp[i - lo] = *fin[i];
         memcpy(a + lo, tmp, (size_t)(hi - lo + 1) * sizeof(mem_alnreg_t));
+        RESCUE_INSERT_DIAG(rescue_insert_current->regions += 2 * (hi - lo + 1););
     }
     return m;
 }

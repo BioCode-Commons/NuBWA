@@ -42,6 +42,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "kswv.h"
 #include "p5_counters.h"
 #include "rescue_util.h"
+#include "rescue_insert.h"
 #include "bsw_buffer.h"
 #include <vector>
 #include <memory>
@@ -64,6 +65,35 @@ struct rescue_tls_t {
     ~rescue_tls_t() { free(b[0].a); free(b[1].a); }
 };
 static inline rescue_tls_t &rescue_tls() { static thread_local rescue_tls_t t; return t; }
+
+#ifdef BWAOPT_RESCUE_INSERT_DIAGNOSTIC
+thread_local rescue_insert_metrics *rescue_insert_current;
+struct rescue_insert_timings {
+    struct totals {
+        uint64_t calls, ticks, regions, cord, visited, legacy_cached, old_regions;
+        uint64_t legacy_survivor, legacy_survivor_ticks;
+    } route[(int)rescue_insert_result::count] = {};
+    ~rescue_insert_timings()
+    {
+        static const char *names[] = {"disabled", "unproven", "no_cache", "unsupported",
+            "end_tie", "redundant", "rid_geometry", "score_tie", "survivor"};
+        for (int i = 0; i < (int)rescue_insert_result::count; ++i) {
+            const totals &r = route[i];
+            if (!r.calls) continue;
+            fprintf(stderr, "[RESCUE-INSERT] route=%s calls=%llu ticks=%llu old_regions=%llu "
+                    "visited=%llu cord_bytes=%llu region_bytes=%llu legacy_cached=%llu "
+                    "legacy_survivor=%llu legacy_survivor_ticks=%llu\n",
+                    names[i], (unsigned long long)r.calls, (unsigned long long)r.ticks,
+                    (unsigned long long)r.old_regions, (unsigned long long)r.visited,
+                    (unsigned long long)(r.cord * sizeof(int)),
+                    (unsigned long long)(r.regions * sizeof(mem_alnreg_t)),
+                    (unsigned long long)r.legacy_cached, (unsigned long long)r.legacy_survivor,
+                    (unsigned long long)r.legacy_survivor_ticks);
+        }
+    }
+};
+static thread_local rescue_insert_timings insert_timings;
+#endif
 
 static void rescue_pair_begin(const bseq1_t s[2])
 {
@@ -1250,6 +1280,9 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
         return 0; // consistent pair exist; no need to perform SW
     }
 
+#if !MATE_SORT
+    const bool try_insert = mem_rescue_insert_enabled();
+#endif
     for (r = 0; r < 4; ++r) {
         int is_rev, is_larger;
         uint8_t *seq, *rev = 0, *ref = 0;
@@ -1257,6 +1290,14 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
         if (skip[r]) {
                 continue;
         }
+#if !MATE_SORT
+        bool committed = false;
+#endif
+#ifdef BWAOPT_RESCUE_INSERT_DIAGNOSTIC
+        rescue_insert_metrics metrics;
+        rescue_insert_result route = rescue_insert_result::disabled;
+        uint64_t insert_start = 0;
+#endif
         is_rev = (r>>1 != (r&1)); // whether to reverse complement the mate
         is_larger = !(r>>1); // whether the mate has larger coordinate
         seq = is_rev? (uint8_t*) rescue_rev(ms, l_ms) : (uint8_t*) ms; // reverse complement of $ms if needed
@@ -1302,6 +1343,14 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
             else
                 aln = *(*myaln + index);
 
+#ifdef BWAOPT_RESCUE_INSERT_DIAGNOSTIC
+            if (aln.score >= opt->min_seed_len && aln.qb >= 0) {
+                metrics.initial_n = ma->n;
+                rescue_insert_current = &metrics;
+                _mm_lfence();
+                insert_start = __rdtsc();
+            }
+#endif
             memset(&b, 0, sizeof(mem_alnreg_t));
             if (aln.score >= opt->min_seed_len && aln.qb >= 0) { // something goes wrong if aln.qb < 0
                 b.rid = a->rid;
@@ -1315,6 +1364,22 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                 b.secondary = -1;
                 b.seedcov = (b.re - b.rb < b.qe - b.qb? b.re - b.rb : b.qe - b.qb) >> 1;
 
+                rescue_tls_t &T = rescue_tls();
+#if !MATE_SORT
+                if (try_insert) {
+#ifdef BWAOPT_RESCUE_INSERT_DIAGNOSTIC
+                    route = rescue_insert_result::unproven;
+#endif
+                    if (T.fx_ma == ma && !T.ins_ma) {
+                        const rescue_insert_result result = mem_rescue_insert(opt, ma, b);
+                        committed = result == rescue_insert_result::survivor;
+#ifdef BWAOPT_RESCUE_INSERT_DIAGNOSTIC
+                        route = result;
+#endif
+                    }
+                }
+                if (!committed) {
+#endif
                 kv_push(mem_alnreg_t, *ma, b); // make room for a new element
 
                 #if !MATE_SORT
@@ -1358,28 +1423,47 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                     ma->a[i] = b;
                 }
                 #endif
+                #if !MATE_SORT
+                RESCUE_INSERT_DIAG(metrics.regions += ma->n - tmp + 1;);
+                // one region (at index tmp) inserted into a fixed point?
+                if (T.fx_ma == ma) T.ins_ma = ma, T.ins_idx = tmp;
+                else T.ins_ma = 0;
+                #else
+                T.ins_ma = 0;
+                #endif
+                T.fx_ma = 0; // ma is no longer a dedup fixed point
+#if !MATE_SORT
+                }
+#endif
                 tprof[PE26][tid] ++;
                 P5C_ADD(P5C_SW_ADDED, 1);
-                {
-                    rescue_tls_t &T = rescue_tls();
-                #if !MATE_SORT
-                    // one region (at index tmp) inserted into a fixed point?
-                    if (T.fx_ma == ma) T.ins_ma = ma, T.ins_idx = tmp;
-                    else T.ins_ma = 0;
-                #else
-                    T.ins_ma = 0;
-                #endif
-                    T.fx_ma = 0; // ma is no longer a dedup fixed point
-                }
             }
             ++n;
         }
         #if !MATE_SORT
-        if (n) rescue_dedup(opt, ma);
+        if (n && !committed) rescue_dedup(opt, ma);
         #else
         if (n) ma->n = mem_dedup_patch(opt, 0, 0, 0, ma->n, ma->a);
         #endif
         
+#ifdef BWAOPT_RESCUE_INSERT_DIAGNOSTIC
+        if (insert_start) {
+            unsigned aux;
+            const uint64_t elapsed = __rdtscp(&aux) - insert_start;
+            _mm_lfence();
+            rescue_insert_current = nullptr;
+            auto &t = insert_timings.route[(int)route];
+            ++t.calls;
+            t.ticks += elapsed;
+            t.regions += metrics.regions;
+            t.cord += metrics.cord;
+            t.visited += metrics.visited;
+            t.legacy_cached += metrics.legacy_cached;
+            t.old_regions += metrics.initial_n;
+            t.legacy_survivor += metrics.legacy_survivor;
+            if (metrics.legacy_survivor) t.legacy_survivor_ticks += elapsed;
+        }
+#endif
         free(ref);
     }
     return n;
