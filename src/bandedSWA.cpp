@@ -2911,10 +2911,16 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
                         ++pair8_accepted;
 #endif
 #ifdef BWAOPT_BSW_GEOMETRY_PILOT
-                        if (pair8_geometry_enabled() && pair8_geometry_eligible(pair8_params,pairArray+i,shape))
-                            pair8_kernel<true>(pair8_params, pairArray + i, seqBufRef, seqBufQer,
-                                               w, shape, rs, qs, h, f, hv);
-                        else
+                        if (pair8_geometry_enabled() && pair8_geometry_eligible(pair8_params,pairArray+i,shape)) {
+#ifdef BWAOPT_BSW_ROW_ENDPOINTS_PILOT
+                            if (pair8_row_endpoints_enabled())
+                                pair8_kernel<true, true>(pair8_params, pairArray + i, seqBufRef, seqBufQer,
+                                                         w, shape, rs, qs, h, f, hv);
+                            else
+#endif
+                                pair8_kernel<true>(pair8_params, pairArray + i, seqBufRef, seqBufQer,
+                                                   w, shape, rs, qs, h, f, hv);
+                        } else
 #endif
                         pair8_kernel(pair8_params, pairArray + i, seqBufRef, seqBufQer,
                                      w, shape, rs, qs, h, f, hv);

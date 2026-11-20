@@ -233,9 +233,56 @@ static void pair8_tail_emit(const Pair8Half &s, const Pair8Row &row, int half, i
 
 #ifdef BWAOPT_BSW_GEOMETRY_PILOT
 #include "bandedSWA_pair8_geometry.h"
+
+#ifdef BWAOPT_BSW_ROW_ENDPOINTS_PILOT
+static bool pair8_row_endpoints_enabled()
+{
+    static const bool enabled = [] {
+        const char *option = std::getenv("BWAOPT_BSW_ROW_ENDPOINTS");
+        return option && std::strcmp(option, "1") == 0;
+    }();
+    return enabled;
+}
 #endif
 
-template<bool BOTH, bool GS, bool AMB, bool SAME, bool TRIM = false, bool TRACK_YY = true, bool BLOCK_YY = false>
+struct Pair8TerminalQueries {
+    uint64_t members[256] = {};
+    alignas(64) uint8_t length[64];
+
+    explicit Pair8TerminalQueries(__m512i qlen)
+    {
+        _mm512_store_si512(length, qlen);
+        for (unsigned lane = 0; lane < 64; ++lane)
+            members[length[lane]] |= uint64_t(1) << lane;
+    }
+};
+
+static inline void pair8_row_gscore(Pair8Row &row, const Pair8Half (&s)[2],
+                                    const Pair8TerminalQueries &queries, const uint8_t *h)
+{
+    const __m512i begin = pair8_join(_mm256_set1_epi8(s[0].beg), _mm256_set1_epi8(s[1].beg));
+    const __m512i end = pair8_join(_mm256_set1_epi8(s[0].end), _mm256_set1_epi8(s[1].end));
+    const __mmask64 terminal = row.live & _mm512_cmpgt_epu8_mask(row.qlen, begin) &
+        _mm512_cmple_epu8_mask(row.qlen, end) & _mm512_cmple_epu8_mask(row.qlen, row.tail);
+
+    // A terminal position within this half's interval has a fresh H value
+    // after the shifted final store. Preserve zero scores and equal-score ties.
+    __m512i values = _mm512_setzero_si512();
+    for (__mmask64 pending = terminal; pending;) {
+        const unsigned col = queries.length[__builtin_ctzll(pending)];
+        const __mmask64 lanes = queries.members[col] & pending;
+        values = _mm512_mask_mov_epi8(values, lanes, _mm512_load_si512(h + 64*col));
+        pending &= ~lanes;
+    }
+    row.gu = terminal & (~row.valid | _mm512_cmpge_epu8_mask(values, row.gs));
+    row.gs = _mm512_mask_mov_epi8(row.gs, row.gu, values);
+    row.valid |= terminal;
+}
+
+#endif
+
+template<bool BOTH, bool GS, bool AMB, bool SAME, bool TRIM = false, bool TRACK_YY = true, bool BLOCK_YY = false,
+         bool ROW_ENDPOINTS = false>
 static inline void pair8_cols(Pair8Row &r, uint8_t *h, uint8_t *f, const uint8_t *q,
                              int beg, int end, __mmask64 active, __mmask64 trim = 0) {
     const __m512i one = _mm512_set1_epi8(1);
@@ -285,22 +332,24 @@ static inline void pair8_cols(Pair8Row &r, uint8_t *h, uint8_t *f, const uint8_t
             _mm512_mask_storeu_epi8(h+64*j, active, r.h);
             inb &= active;
         }
-        if constexpr (TRACK_YY) {
-            __mmask64 upd = _mm512_mask_cmpge_epu8_mask(inb, hn, r.mx);
-            r.y = _mm512_mask_mov_epi8(r.y, upd, j1);
-        }
+        if constexpr (!ROW_ENDPOINTS) {
+            if constexpr (TRACK_YY) {
+                __mmask64 upd = _mm512_mask_cmpge_epu8_mask(inb, hn, r.mx);
+                r.y = _mm512_mask_mov_epi8(r.y, upd, j1);
+            }
 #ifdef BWAOPT_BSW_GEOMETRY_PILOT
-        if constexpr (BLOCK_YY) {
-            r.block_max = _mm512_mask_max_epu8(r.block_max, inb, r.block_max, hn);
-        } else
+            if constexpr (BLOCK_YY) {
+                r.block_max = _mm512_mask_max_epu8(r.block_max, inb, r.block_max, hn);
+            } else
 #endif
-        r.mx = _mm512_mask_max_epu8(r.mx, inb, r.mx, hn);
-        if (GS) {
-            __mmask64 gm = r.live & active & _mm512_cmpeq_epi8_mask(j1, r.qlen)
-                         & _mm512_cmple_epu8_mask(j1, r.tail);
-            __mmask64 gu = gm & (~r.valid | _mm512_cmpge_epu8_mask(hn, r.gs));
-            r.gs = _mm512_mask_mov_epi8(r.gs, gu, hn);
-            r.gu |= gu; r.valid |= gm;
+            r.mx = _mm512_mask_max_epu8(r.mx, inb, r.mx, hn);
+            if (GS) {
+                __mmask64 gm = r.live & active & _mm512_cmpeq_epi8_mask(j1, r.qlen)
+                             & _mm512_cmple_epu8_mask(j1, r.tail);
+                __mmask64 gu = gm & (~r.valid | _mm512_cmpge_epu8_mask(hn, r.gs));
+                r.gs = _mm512_mask_mov_epi8(r.gs, gu, hn);
+                r.gu |= gu; r.valid |= gm;
+            }
         }
         if (BOTH) { r.e=en; r.h=hn; }
         else { r.e=_mm512_mask_mov_epi8(r.e, active, en); r.h=_mm512_mask_mov_epi8(r.h, active, hn); }
@@ -335,7 +384,7 @@ static int pair8_trim_end(const Pair8Half &s, __m512i prev_head, __m512i prev_ta
     return std::min(max_head, s.end);
 }
 
-template<bool AMB, bool SAME, bool TRACK_YY = true, bool BLOCK_YY = false>
+template<bool AMB, bool SAME, bool TRACK_YY = true, bool BLOCK_YY = false, bool ROW_ENDPOINTS = false>
 static inline int pair8_trim_segment(Pair8Row &r, uint8_t *h, uint8_t *f, const uint8_t *q,
                                      const Pair8Half *s, int beg, int end, int minq, __mmask64 active) {
     // A half can finish trimming independently without changing either half's
@@ -350,18 +399,18 @@ static inline int pair8_trim_segment(Pair8Row &r, uint8_t *h, uint8_t *f, const 
         }
     }
     if (!trim) return beg;
-    const int split = std::max(beg, std::min(next, minq));
+    const int split = ROW_ENDPOINTS ? next : std::max(beg, std::min(next, minq));
     if (active == ~uint64_t(0)) {
-        pair8_cols<true, false, AMB, SAME, true, TRACK_YY, BLOCK_YY>(r, h, f, q, beg, split, active, trim);
-        pair8_cols<true, true, AMB, SAME, true, TRACK_YY, BLOCK_YY>(r, h, f, q, split, next, active, trim);
+        pair8_cols<true, false, AMB, SAME, true, TRACK_YY, BLOCK_YY, ROW_ENDPOINTS>(r, h, f, q, beg, split, active, trim);
+        pair8_cols<true, true, AMB, SAME, true, TRACK_YY, BLOCK_YY, ROW_ENDPOINTS>(r, h, f, q, split, next, active, trim);
     } else {
-        pair8_cols<false, false, AMB, SAME, true, TRACK_YY, BLOCK_YY>(r, h, f, q, beg, split, active, trim);
-        pair8_cols<false, true, AMB, SAME, true, TRACK_YY, BLOCK_YY>(r, h, f, q, split, next, active, trim);
+        pair8_cols<false, false, AMB, SAME, true, TRACK_YY, BLOCK_YY, ROW_ENDPOINTS>(r, h, f, q, beg, split, active, trim);
+        pair8_cols<false, true, AMB, SAME, true, TRACK_YY, BLOCK_YY, ROW_ENDPOINTS>(r, h, f, q, split, next, active, trim);
     }
     return next;
 }
 
-template<bool AMB, bool SAME, bool TRACK_YY = true, bool BLOCK_YY = false>
+template<bool AMB, bool SAME, bool TRACK_YY = true, bool BLOCK_YY = false, bool ROW_ENDPOINTS = false>
 static void pair8_segments(Pair8Row &r, uint8_t *h, uint8_t *f, const uint8_t *q,
                           Pair8Half *s, int minq) {
     int edges[4] = {s[0].beg, s[0].end, s[1].beg, s[1].end};
@@ -374,18 +423,18 @@ static void pair8_segments(Pair8Row &r, uint8_t *h, uint8_t *f, const uint8_t *q
             active |= pair8_mask(~0u,g);
         if (!active) continue;
         while (b < e) {
-            const int next = pair8_trim_segment<AMB, SAME, TRACK_YY, BLOCK_YY>(r, h, f, q, s, b, e, minq, active);
+            const int next = pair8_trim_segment<AMB, SAME, TRACK_YY, BLOCK_YY, ROW_ENDPOINTS>(r, h, f, q, s, b, e, minq, active);
             if (next == b) break;
             b = next;
         }
         if (b == e) continue;
-        int split=std::max(b,std::min(e,minq));
+        const int split = ROW_ENDPOINTS ? e : std::max(b, std::min(e, minq));
         if (active==~uint64_t(0)) {
-            pair8_cols<true,false,AMB,SAME,false,TRACK_YY,BLOCK_YY>(r,h,f,q,b,split,active);
-            pair8_cols<true,true,AMB,SAME,false,TRACK_YY,BLOCK_YY>(r,h,f,q,split,e,active);
+            pair8_cols<true,false,AMB,SAME,false,TRACK_YY,BLOCK_YY,ROW_ENDPOINTS>(r,h,f,q,b,split,active);
+            pair8_cols<true,true,AMB,SAME,false,TRACK_YY,BLOCK_YY,ROW_ENDPOINTS>(r,h,f,q,split,e,active);
         } else {
-            pair8_cols<false,false,AMB,SAME,false,TRACK_YY,BLOCK_YY>(r,h,f,q,b,split,active);
-            pair8_cols<false,true,AMB,SAME,false,TRACK_YY,BLOCK_YY>(r,h,f,q,split,e,active);
+            pair8_cols<false,false,AMB,SAME,false,TRACK_YY,BLOCK_YY,ROW_ENDPOINTS>(r,h,f,q,b,split,active);
+            pair8_cols<false,true,AMB,SAME,false,TRACK_YY,BLOCK_YY,ROW_ENDPOINTS>(r,h,f,q,split,e,active);
         }
     }
 }
@@ -489,7 +538,7 @@ static void pair8_boundaries(const int *par, const Pair8Half *s, uint8_t *h, uin
 }
 
 #ifdef BWAOPT_BSW_GEOMETRY_PILOT
-template<bool JOINT = false>
+template<bool JOINT = false, bool ROW_ENDPOINTS = false>
 #endif
 static void pair8_kernel(const int *par, SeqPair *p, const uint8_t *ref, const uint8_t *qer,
                          int w, const Pair8Shape &shape, uint8_t *rs, uint8_t *qs,
@@ -497,8 +546,9 @@ static void pair8_kernel(const int *par, SeqPair *p, const uint8_t *ref, const u
     const __m512i zero=_mm512_setzero_si512(), one=_mm512_set1_epi16(1), two=_mm512_set1_epi16(2);
 #ifdef BWAOPT_BSW_GEOMETRY_PILOT
     constexpr bool joint = JOINT;
-    constexpr bool defer_yy = JOINT;
+    constexpr bool defer_yy = JOINT && !ROW_ENDPOINTS;
 #else
+    constexpr bool ROW_ENDPOINTS = false;
     constexpr bool defer_yy = false;
 #endif
     Pair8Half s[2];
@@ -525,7 +575,7 @@ static void pair8_kernel(const int *par, SeqPair *p, const uint8_t *ref, const u
             int qd=uint16_t(int64_t(t.len2)*par[6]+par[5]-par[0]);
             ba[l]=std::min(w,std::min(std::max(1,qi/par[3]+1),std::max(1,qd/par[1]+1)));
             ml[l]=std::min<uint16_t>(uint16_t(ql[l]+ba[l]),t.len1);
-            minq=std::min(minq,t.len2-1);
+            if constexpr (!ROW_ENDPOINTS) minq=std::min(minq,t.len2-1);
 #ifdef BWAOPT_BSW_TAIL_PILOT
             rl[l] = t.len1;
             certificate[g].enabled &= t.len1 > 0 && t.len2 > 0 && t.h0 > 0 && a.nr + ba[l] <= INT16_MAX;
@@ -550,6 +600,11 @@ static void pair8_kernel(const int *par, SeqPair *p, const uint8_t *ref, const u
     r.mis=_mm512_set1_epi8(par[7]); r.amb=_mm512_set1_epi8(1);
     r.oi=_mm512_set1_epi8(par[2]+par[3]); r.ei=_mm512_set1_epi8(par[3]);
     r.od=_mm512_set1_epi8(par[0]+par[1]); r.ed=_mm512_set1_epi8(par[1]);
+#ifdef BWAOPT_BSW_GEOMETRY_PILOT
+    struct NoTerminalQueries { explicit NoTerminalQueries(__m512i) {} };
+    const std::conditional_t<ROW_ENDPOINTS, Pair8TerminalQueries, NoTerminalQueries> queries(r.qlen);
+#endif
+    constexpr bool track_yy = !defer_yy && !ROW_ENDPOINTS;
     r.gs=zero; r.valid=0;
     for (int i=0;i<std::max(s[0].nr,s[1].nr);++i) {
 #ifdef BWAOPT_BSW_PAIR8_TRACE
@@ -589,10 +644,10 @@ static void pair8_kernel(const int *par, SeqPair *p, const uint8_t *ref, const u
         r.s=_mm512_load_si512(rs+64*i);
         bool amb=qamb || _mm512_movepi8_mask(r.s);
         bool same=par[0]+par[1]==par[2]+par[3];
-        if (amb) { if (same) pair8_segments<true,true,!defer_yy,defer_yy>(r,h,f,qs,s,minq); else pair8_segments<true,false,!defer_yy,defer_yy>(r,h,f,qs,s,minq); }
-        else { if (same) pair8_segments<false,true,!defer_yy,defer_yy>(r,h,f,qs,s,minq); else pair8_segments<false,false,!defer_yy,defer_yy>(r,h,f,qs,s,minq); }
+        if (amb) { if (same) pair8_segments<true,true,track_yy,defer_yy,ROW_ENDPOINTS>(r,h,f,qs,s,minq); else pair8_segments<true,false,track_yy,defer_yy,ROW_ENDPOINTS>(r,h,f,qs,s,minq); }
+        else { if (same) pair8_segments<false,true,track_yy,defer_yy,ROW_ENDPOINTS>(r,h,f,qs,s,minq); else pair8_segments<false,false,track_yy,defer_yy,ROW_ENDPOINTS>(r,h,f,qs,s,minq); }
 #ifdef BWAOPT_BSW_GEOMETRY_PILOT
-        Pair8Edges edges;
+        std::conditional_t<ROW_ENDPOINTS, Pair8RowEdges, Pair8Edges> edges;
         if constexpr (joint) {
             for (int g=0; g<2; ++g) {
                 if (s[g].done) continue;
@@ -615,7 +670,14 @@ static void pair8_kernel(const int *par, SeqPair *p, const uint8_t *ref, const u
                 }
                 r.y = pair8_recover_yy(r,s,h,need_yy);
             }
-            edges = pair8_joint_edges(s,r,h,f);
+            if constexpr (ROW_ENDPOINTS) {
+                pair8_row_gscore(r, s, queries, h);
+                edges = pair8_joint_edges<Pair8RowEdges>(s, r, h, f);
+                r.mx = edges.mx;
+                r.y = edges.yy;
+            } else {
+                edges = pair8_joint_edges(s, r, h, f);
+            }
         }
 #endif
         for (int g=0;g<2;++g) {

@@ -1,3 +1,4 @@
+#include <type_traits>
 #pragma once
 
 // Included from bandedSWA_pair8.h after Pair8Half and Pair8Row are defined.
@@ -6,28 +7,48 @@ struct Pair8Edges {
     __m512i last = _mm512_setzero_si512();
 };
 
-template<bool BOTH>
-static inline void pair8_observe_edges(Pair8Edges &edges, const uint8_t *h, const uint8_t *f,
+struct Pair8RowEdges : Pair8Edges {
+    __m512i mx = _mm512_setzero_si512(), yy = _mm512_setzero_si512(), low;
+};
+
+template<bool BOTH, class Edges>
+static inline void pair8_observe_edges(Edges &edges, const uint8_t *h, const uint8_t *f,
                                       int begin, int end, __mmask64 active)
 {
     for (int j = begin; j < end; ++j) {
-        const __m512i filled = _mm512_or_si512(_mm512_load_si512(h + 64*j),
-                                              _mm512_load_si512(f + 64*j));
+        const __m512i hv = _mm512_load_si512(h + 64*j);
+        const __m512i filled = _mm512_or_si512(hv, _mm512_load_si512(f + 64*j));
         __mmask64 occupied = _mm512_test_epi8_mask(filled, filled);
         if constexpr (!BOTH) occupied &= active;
         const __m512i coordinate = _mm512_set1_epi8(j);
+        if constexpr (std::is_same_v<Edges, Pair8RowEdges>) {
+            // H[j] is the fresh cell result to the right of the lower bound.
+            // The recurrence already zeros cells beyond the lane's tail.
+            __mmask64 valid = _mm512_cmpgt_epu8_mask(coordinate, edges.low);
+            if constexpr (!BOTH) valid &= active;
+            const __mmask64 take = _mm512_mask_cmpge_epu8_mask(valid, hv, edges.mx);
+            edges.mx = _mm512_mask_max_epu8(edges.mx, valid, edges.mx, hv);
+            edges.yy = _mm512_mask_mov_epi8(edges.yy, take, coordinate);
+        }
         edges.first = _mm512_mask_min_epu8(edges.first, occupied, edges.first, coordinate);
         edges.last = _mm512_mask_mov_epi8(edges.last, occupied, coordinate);
     }
 }
 
-static inline Pair8Edges pair8_joint_edges(const Pair8Half (&s)[2], const Pair8Row &row,
-                                        const uint8_t *h, const uint8_t *f)
+template<class Edges = Pair8Edges>
+static inline Edges pair8_joint_edges(const Pair8Half (&s)[2], const Pair8Row &row,
+                                      const uint8_t *h, const uint8_t *f)
 {
-    Pair8Edges edges;
-    const auto maxima = _mm512_test_epi8_mask(row.mx, row.mx);
-    const bool zero = !s[0].done && s[0].beg < s[0].end && uint32_t(maxima);
-    const bool one = !s[1].done && s[1].beg < s[1].end && (maxima >> 32);
+    Edges edges;
+    __mmask64 scan = ~uint64_t(0);
+    if constexpr (std::is_same_v<Edges, Pair8RowEdges>) {
+        const __m512i begin = pair8_join(_mm256_set1_epi8(s[0].beg), _mm256_set1_epi8(s[1].beg));
+        edges.low = _mm512_max_epu8(row.head, begin);
+    } else {
+        scan = _mm512_test_epi8_mask(row.mx, row.mx);
+    }
+    const bool zero = !s[0].done && s[0].beg < s[0].end && uint32_t(scan);
+    const bool one = !s[1].done && s[1].beg < s[1].end && (scan >> 32);
     if (zero && one) {
         const int a = s[0].beg <= s[1].beg ? 0 : 1;
         const int b = 1 - a;
