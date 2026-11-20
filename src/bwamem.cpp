@@ -2965,6 +2965,10 @@ static inline bool b6_cond(const mem_opt_t *opt, const mem_seed_t *s, const mem_
     return false;
 }
 
+#if defined(BWAOPT_RETAINED_PURGE_PILOT) && defined(__AVX512BW__)
+#include "retained_purge.h"
+#endif
+
 struct B6Seed { mem_chain_t *c; int k; mem_seed_t *s; int64_t w0, w1; int st, wave; };
 enum { B6_UND = 0, B6_KEEP = 1, B6_PURGE = 2, B6_BLOCKED = 3 };
 
@@ -4298,6 +4302,9 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
     int *lim = (int *) calloc(BATCH_SIZE, sizeof(int));
     assert(lim != NULL);
 
+#if defined(BWAOPT_RETAINED_PURGE_PILOT) && defined(__AVX512BW__)
+    const bool use_retained_purge = lazy_ext.empty() && retained_purge::enabled();
+#endif
     for (int l=0; l<nseq; l++)
     {
         int s_start = 0, s_end = 0;
@@ -4308,6 +4315,11 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
         mem_alnreg_v *av = &av_v[l];  // alignment
         mem_chain_t *c;
 
+#if defined(BWAOPT_RETAINED_PURGE_PILOT) && defined(__AVX512BW__)
+        retained_purge::Block *kept = use_retained_purge
+            ? retained_purge::prepare(scratch.sort_one, av->n, l_query, opt) : nullptr;
+        size_t ordinal = 0;
+#endif
         for (int j=0; j<chn->n; j++)
         {
             c = &chn->a[j];
@@ -4324,6 +4336,12 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                 s = &c->seeds[srt2[k]];
                 int i = 0;
                 int v = 0;
+#if defined(BWAOPT_RETAINED_PURGE_PILOT) && defined(__AVX512BW__)
+                if (kept && !retained_purge::valid(ordinal, *av, *s, l_query)) kept = nullptr;
+                if (kept) {
+                    v = lim[l] - retained_purge::contains<true>(kept, lim[l], opt, s, av->a, l_query);
+                } else
+#endif
                 for (i = 0; i < av->n && v < lim[l]; ++i)  // test whether extension has been made before
                 {
                     mem_alnreg_t *p = &av->a[i];
@@ -4378,9 +4396,16 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                         ar->qb = ar->qe = -1;         // purge the alingment
                         srt2[k] = UINT_MAX;
                         tprof[PE18][tid]++;
+#if defined(BWAOPT_RETAINED_PURGE_PILOT) && defined(__AVX512BW__)
+                        ++ordinal;
+#endif
                         continue;
                     }
                 }
+#if defined(BWAOPT_RETAINED_PURGE_PILOT) && defined(__AVX512BW__)
+                if (kept) retained_purge::append(kept, lim[l], ordinal, av->a[ordinal]);
+                ++ordinal;
+#endif
                 lim[l]++;
             }
         }
