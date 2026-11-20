@@ -74,6 +74,34 @@
 #endif
 #endif
 
+#if BWAOPT_HAVE_CROSS_WITNESS
+static bool cross_witness_partial_enabled()
+{
+    static const bool enabled = [] {
+        const char *value = std::getenv("BWAOPT_CROSS_WITNESS_PARTIAL");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+
+// The caller has checked the whole span against the attested text length.
+static int exact_prefix(const uint8_t *query, const uint8_t *text, int length)
+{
+    constexpr uint64_t noncanonical = 0xfcfcfcfcfcfcfcfcULL;
+    int j = 0;
+    for (; j + 8 <= length; j += 8) {
+        uint64_t q, t;
+        std::memcpy(&q, query + j, 8);
+        std::memcpy(&t, text + j, 8);
+        const uint64_t difference = (q ^ t) | (q & noncanonical);
+        if (difference)
+            return j + __builtin_ctzll(difference) / 8; // x86 byte order
+    }
+    while (j < length && query[j] < 4 && query[j] == text[j]) ++j;
+    return j;
+}
+#endif
+
 // The SIMD occurrence count needs AVX-512BW (512-bit vpshufb/vpsadbw); other
 // builds (sse41/sse42/avx/avx2) always use the scalar batched path.
 #if __AVX512BW__
@@ -894,6 +922,12 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
     const bool full_enabled = KIND == KIND_ALLPOS && TABLE_K == 10 && reuse &&
         K == SMEM_BATCH_K_DEFAULT && minSeedLen == 19 && max_readlength <= 255 &&
         pass3_k == 10 && text_samples_ && text_samples_->stride() == 8 && repeat_annotation;
+    const bool partial_enabled = full_enabled && cross_witness_partial_enabled();
+    constexpr int min_partial_gain = 24;
+#ifdef BWAOPT_CROSS_WITNESS_PARTIAL_TRACE
+    const bool trace_partial = std::getenv("BWAOPT_CROSS_WITNESS_PARTIAL_TRACE") != nullptr;
+#endif
+
     struct FullJob {
         repeat_prefix::TruePositionWalk walk;
         uint64_t coordinate;
@@ -1123,15 +1157,32 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
                         t.phase = PH_FULL_TEXT;
                         return false;
                     }
-                } else if (cross_witness::exact_read(enc_qdb + t.offset,
-                                                      reuse->reference->text + job.coordinate, t.len)) {
-                    t.smem.n = t.len - 1;
-                    t.smem.l = -int64_t(job.coordinate) - 1;
-                    t.out->push_back(t.smem);
-                    reuse->remember(t.smem, job.coordinate);
-                    CROSS_WITNESS_COUNT(reuse, p1_full);
-                    t.nextX = t.len;
-                    return true;
+                } else {
+                    const uint8_t *query = enc_qdb + t.offset;
+                    const uint8_t *text = reuse->reference->text + job.coordinate;
+                    const int matched = partial_enabled ? exact_prefix(query, text, t.len)
+                        : cross_witness::exact_read(query, text, t.len) ? t.len : 0;
+                    const bool full = matched == t.len;
+                    const bool partial = partial_enabled && !full && matched >= t.j + min_partial_gain;
+#ifdef BWAOPT_CROSS_WITNESS_PARTIAL_TRACE
+                    if (trace_partial && partial_enabled)
+                        std::fprintf(stderr, "[CROSS-PREFIX-PROBE] read=%d pending=%d matched=%d len=%d stop=%s commit=%d\n",
+                                     seq_[t.rid].id, t.j, matched, t.len,
+                                     full ? "end" : query[matched] >= 4 ? "ambig" : "miss", full || partial);
+#endif
+                    if (full || partial) {
+                        // At x=0 only the longest parent can emit. Extending a
+                        // verified singleton does not change its forward row.
+                        t.smem.n = matched - 1;
+                        t.smem.l = -int64_t(job.coordinate) - 1;
+                        t.out->push_back(t.smem);
+                        reuse->remember(t.smem, job.coordinate);
+                        if (full) CROSS_WITNESS_COUNT(reuse, p1_full);
+                        // Canonical failure is itself the next pivot. The
+                        // stock ambiguity branch skips the ambiguous base.
+                        t.nextX = matched + (!full && query[matched] >= 4);
+                        return true;
+                    }
                 }
                 t.phase = job.resume;
                 return fwdPrepare(t);
@@ -1498,6 +1549,10 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
                 rr.count = c;
                 t.rounds->push_back(rr);
             }
+#if BWAOPT_HAVE_CROSS_WITNESS && defined(BWAOPT_CROSS_WITNESS_PARTIAL_TRACE)
+            if (trace_partial && full_enabled && t.x == 0)
+                std::fprintf(stderr, "[CROSS-PREFIX-FIRST] read=%d next=%d count=%d\n", seq_[t.rid].id, t.nextX, c);
+#endif
             t.round++;
             t.roundStart = (int32_t)t.out->size();
             t.x = t.nextX;
@@ -1599,6 +1654,14 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
                     } else if (t.phase == PH_WITNESS) {
                         done = stepWitness(t, parents[parent_indices[t.item]]);
                     } else if (t.phase == PH_ANNOTATION) {
+#if BWAOPT_HAVE_CROSS_WITNESS && defined(BWAOPT_CROSS_WITNESS_PARTIAL_TRACE)
+                        if (trace_partial && reuse) {
+                            const auto &parent = parents[parent_indices[t.item]];
+                            std::fprintf(stderr, "[CROSS-PREFIX-P2] read=%d item=%d pivot=%d parent=%d,%d text=%lu\n",
+                                         seq_[t.rid].id, t.item, t.x, int(parent.m), int(parent.n),
+                                         static_cast<unsigned long>(repeat_builds[t.sid].text));
+                        }
+#endif
                         if (repeatGeometry(t, parents[parent_indices[t.item]])) {
                             done = beginRepeat(t);
                         } else {
