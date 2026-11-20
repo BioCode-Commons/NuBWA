@@ -46,6 +46,9 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "bsw_buffer.h"
 #include <vector>
 #include <memory>
+#ifdef BWAOPT_PESTAT_HIST
+#include <algorithm>
+#endif
 
 /* Per-thread mate-rescue scratch state (valid within one read pair).
  * rev[k]  : reverse complement of s[k].seq, built once per pair instead of once
@@ -219,6 +222,19 @@ void mem_pestat(const mem_opt_t *opt, int64_t l_pac, int n,
     memset(pes, 0, 4 * sizeof(mem_pestat_t));
     // memset(isize, 0, sizeof(kvec_t(int)) * 4);
     memset(isize, 0, sizeof(uint64_v) * 4);
+#ifdef BWAOPT_PESTAT_HIST
+    constexpr int max_hist_distance = 10000;
+    static const bool use_histogram = [] {
+        const char *setting = getenv("BWAOPT_PESTAT_HIST");
+        return setting && strcmp(setting, "1") == 0;
+    }();
+    const size_t stride = use_histogram && n > 1 && opt->max_ins > 0 && opt->max_ins <= max_hist_distance
+        ? size_t(opt->max_ins) + 1 : 0;
+    uint32_t *bins = stride ? static_cast<uint32_t *>(calloc(4 * stride, sizeof(uint32_t))) : nullptr;
+    uint64_t *sorted = nullptr;
+    // Each bin can receive at most n/2 increments, within uint32_t.
+    const auto collect_pairs = [&] {
+#endif
     for (i = 0; i < n>>1; ++i) {
         int dir;
         int64_t is;
@@ -230,8 +246,36 @@ void mem_pestat(const mem_opt_t *opt, int64_t l_pac, int n,
         if (cal_sub(opt, r[1]) > MIN_RATIO * r[1]->a[0].score) continue;
         if (r[0]->a[0].rid != r[1]->a[0].rid) continue; // not on the same chr
         dir = mem_infer_dir(l_pac, r[0]->a[0].rb, r[1]->a[0].rb, &is);
-        if (is && is <= opt->max_ins) kv_push(uint64_t, isize[dir], is);
+        if (is && is <= opt->max_ins) {
+#ifdef BWAOPT_PESTAT_HIST
+            if (bins) {
+                ++bins[size_t(dir) * stride + is];
+                ++isize[dir].n;
+                continue;
+            }
+#endif
+            kv_push(uint64_t, isize[dir], is);
+        }
     }
+#ifdef BWAOPT_PESTAT_HIST
+    };
+    collect_pairs();
+    if (bins) {
+        size_t largest = 0;
+        for (const auto &q : isize) largest = std::max(largest, q.n);
+        if (largest >= MIN_DIR_CNT) {
+            if (largest <= SIZE_MAX / sizeof(uint64_t))
+                sorted = static_cast<uint64_t *>(malloc(largest * sizeof(uint64_t)));
+            if (!sorted) {
+                // No diagnostics or output have consumed the counts yet.
+                free(bins);
+                bins = nullptr;
+                memset(isize, 0, sizeof(isize));
+                collect_pairs();
+            }
+        }
+    }
+#endif
     if (bwa_verbose >= 3) fprintf(stderr, "[0000][PE] # candidate unique pairs for (FF, FR, RF, RR): (%ld, %ld, %ld, %ld)\n", isize[0].n, isize[1].n, isize[2].n, isize[3].n);
     for (d = 0; d < 4; ++d) { // TODO: this block is nearly identical to the one in bwtsw2_pair.c. It would be better to merge these two.
         mem_pestat_t *r = &pes[d];
@@ -243,6 +287,15 @@ void mem_pestat(const mem_opt_t *opt, int64_t l_pac, int n,
             free(q->a);
             continue;
         } else fprintf(stderr, "[0000][PE] analyzing insert size distribution for orientation %c%c...\n", "FR"[d>>1&1], "FR"[d&1]);
+#ifdef BWAOPT_PESTAT_HIST
+        if (bins) {
+            const uint32_t *hist = bins + size_t(d) * stride;
+            uint64_t *next = sorted;
+            for (size_t dist = 1; dist < stride; ++dist)
+                next = std::fill_n(next, hist[dist], uint64_t(dist));
+            q->a = sorted;
+        } else
+#endif
         ks_introsort_64(q->n, q->a);
         p25 = q->a[(int)(.25 * q->n + .499)];
         p50 = q->a[(int)(.50 * q->n + .499)];
@@ -268,8 +321,15 @@ void mem_pestat(const mem_opt_t *opt, int64_t l_pac, int n,
         if (r->high < r->avg + MAX_STDDEV * r->std) r->high = (int)(r->avg + MAX_STDDEV * r->std + .499);
         if (r->low < 1) r->low = 1;
         fprintf(stderr, "[0000][PE] low and high boundaries for proper pairs: (%d, %d)\n", r->low, r->high);
+#ifdef BWAOPT_PESTAT_HIST
+        if (!bins)
+#endif
         free(q->a);
     }
+#ifdef BWAOPT_PESTAT_HIST
+    free(sorted);
+    free(bins);
+#endif
     for (d = 0, max = 0; d < 4; ++d)
         max = max > isize[d].n? max : isize[d].n;
     for (d = 0; d < 4; ++d)
