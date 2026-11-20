@@ -28,6 +28,7 @@ constexpr uint32_t endian = 0x01020304;
 constexpr Row max_legacy_rows = 0x7fffffffffULL;
 constexpr uint32_t wide_samples_flag = 1;
 constexpr uint32_t relative_ranks_flag = 2;
+constexpr unsigned max_text_io_workers = 8;
 constexpr uint64_t alignment = 64;
 constexpr std::array<char, 8> magic = {'B', 'W', 'A', 'P', 'A', 'I', 'R', '\0'};
 constexpr std::array<char, 8> text_magic = {'B', 'W', 'A', 'T', 'S', 'A', '\0', '\0'};
@@ -263,6 +264,8 @@ TextSampleIO text_sample_io_from_env()
                 "text-sample I/O worker count must be 1 to 8");
         io.workers = workers[0] - '0';
     }
+    if (const char *verify = getenv("BWAOPT_TEXT_SA_PARALLEL_VERIFY"))
+        io.parallel_verify = std::strcmp(verify, "1") == 0;
     if (io.mode == TextSampleIOMode::Stream)
         io.workers = 1;
     return io;
@@ -544,6 +547,89 @@ void TextSamples::validate_sample_directory() const
     require(largest <= max_sample, "incorrect text sample quotient");
 }
 
+bool TextSamples::try_verify_narrow_samples(const DiskHeader &header, unsigned workers) const
+{
+    struct Piece {
+        std::array<uLong, 4> crc{};
+        std::array<size_t, 4> bytes{};
+        Row rank_errors = 0;
+        uint32_t largest_quotient = 0;
+    };
+    std::array<Piece, max_text_io_workers> pieces{};
+    const auto &membership = sections_[0];
+    const auto &ranks = sections_[1];
+    const auto &quotients = sections_[3];
+    const Row tiles = ranks.bytes / sizeof(uint32_t);
+    const Row samples = quotients.bytes / sizeof(uint32_t);
+    const size_t parts = std::min<Row>(tiles, workers);
+    constexpr Row window_tiles = 16384;
+
+    try {
+        parallel_chunks(parts, workers, [&](size_t part) {
+            const Row tile_first = tiles * part / parts;
+            const Row tile_last = tiles * (part + 1) / parts;
+            const Row quotient_first = samples * part / parts;
+            const Row quotient_last = samples * (part + 1) / parts;
+            const Row windows = (tile_last - tile_first - 1) / window_tiles + 1;
+            Piece piece;
+            piece.bytes[0] = (tile_last - tile_first) * sizeof(uint64_t);
+            piece.bytes[1] = (tile_last - tile_first) * sizeof(uint32_t);
+            piece.bytes[3] = (quotient_last - quotient_first) * sizeof(uint32_t);
+            for (Row window = 0; window < windows; ++window) {
+                const Row tile_from = tile_first + (tile_last - tile_first) * window / windows;
+                const Row tile_to = tile_first + (tile_last - tile_first) * (window + 1) / windows;
+                piece.crc[0] = crc32_z(piece.crc[0], membership.address<uint64_t>(tile_from),
+                                      (tile_to - tile_from) * sizeof(uint64_t));
+                piece.crc[1] = crc32_z(piece.crc[1], ranks.address<uint32_t>(tile_from),
+                                      (tile_to - tile_from) * sizeof(uint32_t));
+                // Each part checks the next rank at its seam. Check the terminal count below.
+                const Row adjacent_end = std::min(tile_to, tiles - 1);
+                for (Row tile = tile_from; tile < adjacent_end; ++tile) {
+                    const Row next = Row{ranks.load<uint32_t>(tile)} +
+                                     __builtin_popcountll(membership.load<uint64_t>(tile));
+                    piece.rank_errors |= next ^ ranks.load<uint32_t>(tile + 1);
+                }
+
+                const Row quotient_from = quotient_first + (quotient_last - quotient_first) * window / windows;
+                const Row quotient_to = quotient_first + (quotient_last - quotient_first) * (window + 1) / windows;
+                piece.crc[3] = crc32_z(piece.crc[3], quotients.address<uint32_t>(quotient_from),
+                                      (quotient_to - quotient_from) * sizeof(uint32_t));
+                for (Row q = quotient_from; q < quotient_to; ++q)
+                    piece.largest_quotient = std::max(piece.largest_quotient, quotients.load<uint32_t>(q));
+            }
+            pieces[part] = piece;
+        });
+    } catch (...) {
+        // The dispatcher has joined any workers it started. Recheck with the original serial path.
+        return false;
+    }
+
+    for (size_t section = 0; section < header.sections.size(); ++section) {
+        uLong crc = 0;
+        for (size_t part = 0; part < parts; ++part) {
+            const auto &piece = pieces[part];
+            if (piece.bytes[section])
+                crc = crc32_combine(crc, piece.crc[section], piece.bytes[section]);
+        }
+        require(crc == header.sections[section].crc, "incorrect index sidecar section checksum");
+    }
+
+    const uint64_t last_membership = membership.load<uint64_t>(tiles - 1);
+    const Row used = rows_ & 63;
+    const Row max_quotient = (rows_ - 1) / stride_;
+    const bool valid = ranks.load<uint32_t>(0) == 0 &&
+                       Row{ranks.load<uint32_t>(tiles - 1)} + __builtin_popcountll(last_membership) == samples &&
+                       (used == 0 || (last_membership >> used) == 0) &&
+                       sampled_eight(sentinel_) && (rows_ == 1 || !sampled_eight(before_sentinel_)) &&
+                       std::all_of(pieces.begin(), pieces.begin() + parts, [max_quotient](const Piece &piece) {
+                           return piece.rank_errors == 0 && piece.largest_quotient <= max_quotient;
+                       });
+    if (!valid)
+        // Preserve the original order and diagnostics for malformed semantic data.
+        validate_sample_directory();
+    return true;
+}
+
 void TextSamples::write_sidecar(const std::string &path, const ReferenceStamps &stamps,
                                const ReferenceFingerprint &source) const
 {
@@ -581,7 +667,7 @@ TextSamples TextSamples::read_sidecar(const std::string &path, const ReferenceSt
                                       Row rows, Row sentinel, TextSampleLoadTimes &times,
                                       const ReferenceFingerprint *full_source, TextSampleIO io)
 {
-    require(io.workers >= 1 && io.workers <= 8, "text-sample I/O worker count must be 1 to 8");
+    require(io.workers >= 1 && io.workers <= max_text_io_workers, "text-sample I/O worker count must be 1 to 8");
     OpenFile file(path);
     const int fd = file.get();
     struct stat metadata;
@@ -632,6 +718,12 @@ TextSamples TextSamples::read_sidecar(const std::string &path, const ReferenceSt
 
     TextSamples text;
     text.stride_ = header.sample_stride;
+    text.rows_ = rows;
+    text.sentinel_ = sentinel;
+    text.before_sentinel_ = header.before_sentinel;
+    text.legacy_cutoff_ = header.legacy_cutoff;
+    text.first_at_one_ = header.first_at_one;
+    bool verified = false;
     if (io.mode == TextSampleIOMode::Stream) {
         if (text.stride_ == 8)
             read_text_section(fd, header.sections[0], text.sampled_rows_, times);
@@ -692,20 +784,27 @@ TextSamples TextSamples::read_sidecar(const std::string &path, const ReferenceSt
             require(mprotect(base, bytes, PROT_READ) == 0, "cannot freeze text-sample payload");
             times.payload_seconds = std::chrono::duration<double>(Clock::now() - started).count();
         }
-        started = Clock::now();
-        checksum_chunks(data, bytes, chunk_bytes, io.workers, header.sections);
-        times.checksum_seconds = std::chrono::duration<double>(Clock::now() - started).count();
         text.wide_ = wide;
         for (size_t i = 0; i < header.sections.size(); ++i)
             text.sections_[i] = {data + header.sections[i].offset, static_cast<size_t>(header.sections[i].length)};
+        const bool joint = io.parallel_verify && map_file && io.workers > 1 &&
+                           header.sample_stride == 8 && header.flags == 0;
+        if (joint) {
+            started = Clock::now();
+            verified = text.try_verify_narrow_samples(header, io.workers);
+            times.parallel_verify_seconds = std::chrono::duration<double>(Clock::now() - started).count();
+            times.verification = verified ? TextSampleLoadTimes::Verification::Parallel
+                                          : TextSampleLoadTimes::Verification::ParallelFallback;
+        }
+        if (!verified) {
+            started = Clock::now();
+            checksum_chunks(data, bytes, chunk_bytes, joint ? 1 : io.workers, header.sections);
+            times.checksum_seconds = std::chrono::duration<double>(Clock::now() - started).count();
+        }
     }
-    text.rows_ = rows;
-    text.sentinel_ = sentinel;
-    text.before_sentinel_ = header.before_sentinel;
-    text.legacy_cutoff_ = header.legacy_cutoff;
-    text.first_at_one_ = header.first_at_one;
     const auto validation_start = Clock::now();
-    text.validate_sample_directory();
+    if (!verified)
+        text.validate_sample_directory();
     require(reference_file_stamp(fd) == opened_stamp, "text-sample sidecar changed while loading");
     times.validation_seconds = std::chrono::duration<double>(Clock::now() - validation_start).count();
     return text;

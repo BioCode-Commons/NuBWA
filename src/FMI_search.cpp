@@ -487,16 +487,23 @@ void FMI_search::try_load_text_sa(FILE *legacy_file)
 
         sentinel_index = sentinel;
         text_samples_ = std::move(candidate);
+        using Verification = paired_fm::TextSampleLoadTimes::Verification;
+        const char *verification = "serial";
+        if (times.verification == Verification::Parallel)
+            verification = "parallel";
+        else if (times.verification == Verification::ParallelFallback)
+            verification = "parallel-fallback";
         fprintf(stderr, "[text-sa] rows=%ld bytes=%zu stride=%u io=%s workers=%u "
                         "stamp_s=%.6f source_hash_s=%.6f map_s=%.6f touch_s=%.6f payload_s=%.6f "
-                        "crc_s=%.6f validate_s=%.6f total_s=%.6f\n",
+                        "crc_s=%.6f validate_s=%.6f total_s=%.6f verify=%s joint_s=%.6f\n",
                 reference_seq_len, text_samples_->locate_bytes(), text_samples_->stride(),
                 paired_fm::text_sample_io_name(io.mode), io.workers,
                 std::chrono::duration<double>(stamp_done - started).count(),
                 std::chrono::duration<double>(hash_done - hash_started).count(),
                 times.mapping_seconds, times.first_touch_seconds, times.payload_seconds,
                 times.checksum_seconds, times.validation_seconds,
-                std::chrono::duration<double>(Clock::now() - started).count());
+                std::chrono::duration<double>(Clock::now() - started).count(),
+                verification, times.parallel_verify_seconds);
     } catch (const std::exception &error) {
         fprintf(stderr, "[text-sa] using legacy samples (%s)\n", error.what());
     }

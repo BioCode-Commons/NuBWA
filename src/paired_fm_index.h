@@ -58,17 +58,22 @@ enum class TextSampleIOMode { Stream, Pread, Mmap };
 struct TextSampleIO {
     TextSampleIOMode mode = TextSampleIOMode::Stream;
     unsigned workers = 1;
+    bool parallel_verify = false;
 };
 
 TextSampleIO text_sample_io_from_env();
 const char *text_sample_io_name(TextSampleIOMode mode);
 
 struct TextSampleLoadTimes {
+    enum class Verification { Serial, Parallel, ParallelFallback };
+
     double mapping_seconds = 0;
     double first_touch_seconds = 0;
     double payload_seconds = 0;
     double checksum_seconds = 0;
     double validation_seconds = 0;
+    double parallel_verify_seconds = 0;
+    Verification verification = Verification::Serial;
 };
 
 ReferenceStamps reference_stamps(const std::string &prefix);
@@ -162,6 +167,7 @@ protected:
 
 private:
     struct DiskHeader;
+    bool try_verify_narrow_samples(const DiskHeader &header, unsigned workers) const;
 
 protected:
 
