@@ -1596,6 +1596,22 @@ static int64_t sa_window_end(const SMEM *matches, int64_t end, int64_t num_smem,
 
 #if defined(BWAOPT_COMPACT_CHAIN_PILOT) && defined(__AVX512BW__)
 #include "compact_chain_tree.h"
+#include "chain_directory.h"
+
+#ifdef CHAIN_DIRECTORY_AUDIT
+thread_local chain_directory::Stats chain_directory::stats;
+thread_local bool chain_directory::force_failure;
+static thread_local uint64_t chain_directory_capped;
+#endif
+
+static bool chain_directory_enabled()
+{
+    static const bool enabled = [] {
+        const char *value = getenv("BWAOPT_CHAIN_DIRECTORY");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
 
 static bool compact_chain_enabled()
 {
@@ -1606,7 +1622,7 @@ static bool compact_chain_enabled()
     return enabled;
 }
 
-template<bool TryCompact>
+template<bool TryCompact, bool TryDirectory = false>
 static void mem_chain_seeds_impl(FMI_search *fmi, const mem_opt_t *opt,
                      const bntseq_t *bns,
                      const bseq1_t *seq_,
@@ -1693,6 +1709,9 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
             int sb = p->m, se = p->n + 1;
             sa_slots = mech_add(sa_slots, sa_lookup::emitted_count(p->s, opt->max_occ));
             if (p->s <= opt->max_occ) continue;
+#if defined(CHAIN_DIRECTORY_AUDIT) && defined(BWAOPT_COMPACT_CHAIN_PILOT) && defined(__AVX512BW__)
+            if constexpr (TryDirectory) ++chain_directory_capped;
+#endif
             if (sb > e) l_rep += e - b, b = sb, e = se;
             else e = e > se? e : se;
         } while (pos < num_smem - 1 && matchArray[pos].rid == matchArray[pos + 1].rid);
@@ -1700,13 +1719,21 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
 
 #if defined(BWAOPT_COMPACT_CHAIN_PILOT) && defined(__AVX512BW__)
         compact_chain::Tree *compact = nullptr;
+        chain_directory::Directory *directory = nullptr;
         if constexpr (TryCompact) {
             // sa_slots counts only this read. Select and reserve before the
             // SA window can add neighboring reads or any seed is consumed.
             static thread_local compact_chain::Tree tls_compact;
-            if (tls_compact.reset(sa_slots)) {
+            if constexpr (TryDirectory) {
+                static thread_local chain_directory::Directory tls_directory;
+                if (tls_directory.reset(sa_slots, l_pac, seq_[l].l_seq, *opt))
+                    directory = &tls_directory;
+            }
+            if (!directory && tls_compact.reset(sa_slots)) {
+                CD_AUDIT(if constexpr (TryDirectory) chain_directory::stats.compact_fallback_bytes =
+                    compact_chain::TreeTestAccess::bytes(tls_compact));
                 compact = &tls_compact;
-            } else {
+            } else if (!directory) {
                 if (tls_tree.t == NULL) tls_tree.t = kb_init(chn, KB_DEFAULT_SIZE + 8);
                 else tls_tree.t = kb_reset(chn, tls_tree.t, KB_DEFAULT_SIZE + 8);
                 tree = tls_tree.t;
@@ -1776,7 +1803,27 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
                 if (rid < 0) continue;
 #if defined(BWAOPT_COMPACT_CHAIN_PILOT) && defined(__AVX512BW__)
                 compact_chain::Tree::Lookup lookup;
-                if (compact) {
+                chain_directory::Directory::Lookup directory_lookup;
+                if (directory) {
+                    if (!directory->migrated() && !directory->valid(s))
+                        directory->migrate(false);
+                    directory_lookup = directory->find(tmp);
+                    auto *previous = directory_lookup.lower;
+                    const int before = previous ? previous->n : 0;
+                    to_add = !previous || !test_and_merge(opt, l_pac, previous, &s, rid, tid);
+                    CD_AUDIT(if (!to_add && directory->migrated()) ++chain_directory::stats.migrated_merges);
+                    if (!directory->migrated() && previous) {
+                        if (!to_add) {
+                            directory->accepted(*previous, before);
+                        } else if (previous->pos == tmp.pos) {
+                            // The unique equal descriptor already rejected the
+                            // merge without mutation. Rebuild only to recover
+                            // the native full-path token for this insertion.
+                            directory->migrate(true);
+                            directory_lookup = directory->find(tmp);
+                        }
+                    }
+                } else if (compact) {
                     lookup = compact->find(tmp);
                     to_add = !lookup.lower || !test_and_merge(opt, l_pac, lookup.lower, &s, rid, tid);
                 } else
@@ -1811,7 +1858,8 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
                     tmp.seqid = l;
                     tmp.is_alt = !!bns->anns[rid].is_alt;
 #if defined(BWAOPT_COMPACT_CHAIN_PILOT) && defined(__AVX512BW__)
-                    if (compact) compact->put(tmp, lookup);
+                    if (directory) directory->put(tmp, directory_lookup);
+                    else if (compact) compact->put(tmp, lookup);
                     else
 #endif
                     kb_putp(chn, tree, &tmp);
@@ -1822,7 +1870,8 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
 
         smem_ptr = pos + 1;
 #if defined(BWAOPT_COMPACT_CHAIN_PILOT) && defined(__AVX512BW__)
-        if (compact) size = compact->size();
+        if (directory) size = directory->size();
+        else if (compact) size = compact->size();
         else
 #endif
         size = kb_size(tree);
@@ -1831,7 +1880,9 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
         kv_resize(mem_chain_t, *chain, size);
 
 #if defined(BWAOPT_COMPACT_CHAIN_PILOT) && defined(__AVX512BW__)
-        if (compact) {
+        if (directory) {
+            directory->materialize(*chain);
+        } else if (compact) {
             compact->materialize(*chain);
         } else
 #endif
@@ -1860,7 +1911,25 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
                      SMEM *matchArray,
                      int64_t num_smem, mech_scratch &scratch)
 {
-    if (compact_chain_enabled())
+    if (compact_chain_enabled() && chain_directory_enabled()) {
+#ifdef CHAIN_DIRECTORY_AUDIT
+        const auto before = chain_directory::stats;
+        const uint64_t capped = chain_directory_capped;
+#endif
+        mem_chain_seeds_impl<true, true>(fmi, opt, bns, seq_, nseq, tid, chain_ar,
+                                        seedBuf, seedBufSize, matchArray, num_smem, scratch);
+#ifdef CHAIN_DIRECTORY_AUDIT
+        const auto &after = chain_directory::stats;
+        fprintf(stderr, "[CHAIN-DIRECTORY] reads=%d admitted=%lu skipped=%lu capped=%lu "
+                        "duplicate=%lu invalid=%lu migrated=%lu migrated_merges=%lu failures=%lu\n",
+                nseq, after.admitted - before.admitted, after.skipped - before.skipped,
+                chain_directory_capped - capped, after.duplicate_migrations - before.duplicate_migrations,
+                after.invalid_migrations - before.invalid_migrations,
+                after.migrated_descriptors - before.migrated_descriptors,
+                after.migrated_merges - before.migrated_merges,
+                after.allocation_failures - before.allocation_failures);
+#endif
+    } else if (compact_chain_enabled())
         mem_chain_seeds_impl<true>(fmi, opt, bns, seq_, nseq, tid, chain_ar,
                                   seedBuf, seedBufSize, matchArray, num_smem, scratch);
     else
