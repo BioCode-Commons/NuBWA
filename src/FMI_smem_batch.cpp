@@ -79,6 +79,12 @@
 #define SMEM_HAVE_SIMD 0
 #endif
 
+#if SMEM_HAVE_SIMD && defined(BWAOPT_FM_VPOPCNTDQ_PILOT) && defined(__GNUC__)
+#define SMEM_HAVE_VPOPCNTDQ 1
+#else
+#define SMEM_HAVE_VPOPCNTDQ 0
+#endif
+
 #define SMEM_BATCH_K_DEFAULT 16
 #define SMEM_BATCH_K_MAX 256
 
@@ -134,6 +140,30 @@ namespace {
 
 enum { KIND_ALLPOS = 0, KIND_ONEPOS = 1, KIND_SEED = 2 };
 enum { PH_FWD = 0, PH_BWD = 1, PH_SEED_TABLE = 2, PH_REPEAT = 3, PH_WITNESS = 4, PH_ANNOTATION = 5 };
+
+#if SMEM_HAVE_VPOPCNTDQ
+constexpr int RANK_VPOPCNTDQ = 2;
+
+static bool smem_vpopcntdq_enabled()
+{
+    static const bool enabled = [] {
+        const char *value = getenv("BWAOPT_FM_VPOPCNTDQ");
+        const bool requested = value && strcmp(value, "1") == 0;
+        const bool capable = __builtin_cpu_supports("avx512vpopcntdq") != 0;
+#ifdef BWAOPT_FM_VPOPCNTDQ_VERIFY
+        const char *override = getenv("BWAOPT_FM_VPOPCNTDQ_FORCE_UNSUPPORTED");
+        const bool forced = override && strcmp(override, "1") == 0;
+        const bool selected = requested && capable && !forced;
+        fprintf(stderr, "[FM-VPOPCNTDQ] requested=%d capable=%d forced=%d selected=%d\n",
+                requested, capable, forced, selected);
+        return selected;
+#else
+        return requested && capable;
+#endif
+    }();
+    return enabled;
+}
+#endif
 
 #ifdef BWAOPT_PASS3_TABLE
 template<int K> static inline bool pass3_code(const uint8_t *window, uint32_t &code)
@@ -281,9 +311,19 @@ static void smem_stats_print()
 /* SIMD occurrence counting for both checkpoints of one backward extension.
  * cp_occ lines are 64B: cp_count[4] (int64) followed by one_hot_bwt_str[4].
  * 512-bit: lanes 0-3 = sp line, lanes 4-7 = ep line. */
+template<int SIMD>
 static inline __m512i popcnt_epi64_512(__m512i v)
 {
-#if defined(__AVX512VPOPCNTDQ__)
+#if SMEM_HAVE_VPOPCNTDQ
+    if constexpr (SIMD == RANK_VPOPCNTDQ) {
+        // The driver is selected before entering the native slot loop.
+        // Scope the instruction to that specialization at the stock target.
+        __m512i result;
+        asm("vpopcntq {%1, %0|%0, %1}" : "=v"(result) : "v"(v));
+        return result;
+    }
+#endif
+#if defined(__AVX512VPOPCNTDQ__) && !SMEM_HAVE_VPOPCNTDQ
     return _mm512_popcnt_epi64(v);
 #else
     const __m512i lut = _mm512_set4_epi32(0x04030302, 0x03020201, 0x03020201, 0x02010100);
@@ -295,6 +335,7 @@ static inline __m512i popcnt_epi64_512(__m512i v)
 #endif
 }
 
+template<int SIMD>
 static inline SMEM bwd_ext_simd(const CP_OCC *cp_occ, const uint64_t *one_hot_mask_array,
                                 const int64_t *count, int64_t sentinel_index,
                                 SMEM smem, int a)
@@ -312,7 +353,7 @@ static inline SMEM bwd_ext_simd(const CP_OCC *cp_occ, const uint64_t *one_hot_ma
     __m512i msk = _mm512_inserti64x4(
         _mm512_castsi256_si512(_mm256_set1_epi64x((long long)one_hot_mask_array[sp & CP_MASK])),
         _mm256_set1_epi64x((long long)one_hot_mask_array[ep & CP_MASK]), 1);
-    __m512i occ = _mm512_add_epi64(cnt, popcnt_epi64_512(_mm512_and_si512(bits, msk)));
+    __m512i occ = _mm512_add_epi64(cnt, popcnt_epi64_512<SIMD>(_mm512_and_si512(bits, msk)));
     __m256i occ_sp = _mm512_castsi512_si256(occ);
     __m256i occ_ep = _mm512_extracti64x4_epi64(occ, 1);
     __m256i s = _mm256_sub_epi64(occ_ep, occ_sp);
@@ -334,6 +375,7 @@ static inline SMEM bwd_ext_simd(const CP_OCC *cp_occ, const uint64_t *one_hot_ma
 
 #else
 // Never called: smem_simd() is 0 in non-AVX512BW builds.
+template<int SIMD>
 static inline SMEM bwd_ext_simd(const CP_OCC *, const uint64_t *, const int64_t *, int64_t,
                                 SMEM smem, int)
 {
@@ -473,7 +515,7 @@ static inline SMEM bwd_ext_rank(const CP_OCC *cp_occ, const uint64_t *masks,
 #define BWD_EXT_INLINE(out_, in_, a_)                                         \
     do {                                                                      \
         if (SIMD) {                                                           \
-            (out_) = bwd_ext_simd(cp_occ, one_hot_mask_array, count,          \
+            (out_) = bwd_ext_simd<SIMD>(cp_occ, one_hot_mask_array, count,    \
                                   sentinel_index, (in_), (a_));               \
             break;                                                            \
         }                                                                     \
@@ -616,6 +658,9 @@ void FMI_search::build_pass3_table(int nthreads, int min_seed_len)
 #endif
 
 template<int KIND, int SIMD, int TABLE_K, bool REPEAT>
+#if SMEM_HAVE_VPOPCNTDQ
+__attribute__((noinline))
+#endif
 void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
                                    int32_t *query_pos_array,
                                    const int32_t *intv_array,
@@ -630,6 +675,14 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
                                    const SMEM *parents,
                                    const int64_t *parent_indices)
 {
+#if SMEM_HAVE_VPOPCNTDQ && defined(BWAOPT_FM_VPOPCNTDQ_VERIFY)
+    static const bool traced = [] {
+        fprintf(stderr, "[FM-VPOPCNTDQ-DRIVER] kind=%d rank=%d table=%d repeat=%d\n",
+                KIND, SIMD, TABLE_K, REPEAT);
+        return true;
+    }();
+    (void)traced;
+#endif
     SmemScratch &S = tls_smem;
 #ifdef BWAOPT_EXPERIMENTAL
     const int variant = tls_smem_variant;
@@ -1368,11 +1421,24 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
     S.trim();
 }
 
-#define SMEM_DISPATCH(KIND_, ...)                                   \
+#if SMEM_HAVE_VPOPCNTDQ
+#define SMEM_VPOPCNTDQ_DISPATCH(KIND_, TABLE_, REPEAT_, ...)          \
+    if (smem_vpopcntdq_enabled()) {                                 \
+        smemBatchedDriver<KIND_, RANK_VPOPCNTDQ, TABLE_, REPEAT_>(__VA_ARGS__); \
+        break;                                                      \
+    }
+#else
+#define SMEM_VPOPCNTDQ_DISPATCH(KIND_, TABLE_, REPEAT_, ...)
+#endif
+
+#define SMEM_DISPATCH(KIND_, TABLE_, REPEAT_, ...)                   \
     do {                                                            \
-        if (SMEM_HAVE_SIMD && smem_simd())                          \
-            smemBatchedDriver<KIND_, 1>(__VA_ARGS__);               \
-        else smemBatchedDriver<KIND_, 0>(__VA_ARGS__);              \
+        if (SMEM_HAVE_SIMD && smem_simd()) {                        \
+            SMEM_VPOPCNTDQ_DISPATCH(KIND_, TABLE_, REPEAT_, __VA_ARGS__) \
+            smemBatchedDriver<KIND_, 1, TABLE_, REPEAT_>(__VA_ARGS__); \
+        } else {                                                    \
+            smemBatchedDriver<KIND_, 0, TABLE_, REPEAT_>(__VA_ARGS__); \
+        }                                                           \
     } while (0)
 
 void FMI_search::getSMEMsAllPosBatched(const uint8_t *enc_qdb,
@@ -1385,7 +1451,7 @@ void FMI_search::getSMEMsAllPosBatched(const uint8_t *enc_qdb,
                                        int64_t *__numTotalSmem)
 {
     *__numTotalSmem = 0;
-    SMEM_DISPATCH(KIND_ALLPOS, enc_qdb, NULL, NULL, NULL, numReads, seq_,
+    SMEM_DISPATCH(KIND_ALLPOS, 0, false, enc_qdb, NULL, NULL, NULL, numReads, seq_,
                                    query_cum_len_ar, max_readlength, minSeedLen,
                                    matchArray, __numTotalSmem);
 }
@@ -1402,7 +1468,7 @@ void FMI_search::getSMEMsOnePosBatched(const uint8_t *enc_qdb,
                                        SMEM *matchArray,
                                        int64_t *__numTotalSmem)
 {
-    SMEM_DISPATCH(KIND_ONEPOS, enc_qdb, query_pos_array, min_intv_array, rid_array,
+    SMEM_DISPATCH(KIND_ONEPOS, 0, false, enc_qdb, query_pos_array, min_intv_array, rid_array,
                                    numItems, seq_, query_cum_len_ar, max_readlength,
                                    minSeedLen, matchArray, __numTotalSmem);
 }
@@ -1422,14 +1488,9 @@ void FMI_search::getSMEMsOnePosRepeat(const uint8_t *enc_qdb,
                                      const SMEM *parents,
                                      const int64_t *parent_indices)
 {
-#define REPEAT_DRIVER(SIMD) smemBatchedDriver<KIND_ONEPOS, SIMD, 0, true>( \
-    enc_qdb, query_pos_array, min_intv_array, rid_array, numItems, seq_, \
-    query_cum_len_ar, max_readlength, minSeedLen, matchArray, numOut, parents, parent_indices)
-    if (SMEM_HAVE_SIMD && smem_simd())
-        REPEAT_DRIVER(1);
-    else
-        REPEAT_DRIVER(0);
-#undef REPEAT_DRIVER
+    SMEM_DISPATCH(KIND_ONEPOS, 0, true, enc_qdb, query_pos_array, min_intv_array, rid_array,
+                  numItems, seq_, query_cum_len_ar, max_readlength, minSeedLen, matchArray,
+                  numOut, parents, parent_indices);
 }
 #endif
 
@@ -1449,12 +1510,8 @@ int64_t FMI_search::bwtSeedStrategyBatched(const uint8_t *enc_qdb,
     if (pass3_table && minSeedLen >= pass3_k) {
         const auto run = [&](auto table_k) {
             constexpr int width = decltype(table_k)::value;
-            if (SMEM_HAVE_SIMD && smem_simd())
-                smemBatchedDriver<KIND_SEED, 1, width>(enc_qdb, NULL, max_intv_array, NULL,
-                    numReads, seq_, query_cum_len_ar, max_readlength, minSeedLen, matchArray, &n);
-            else
-                smemBatchedDriver<KIND_SEED, 0, width>(enc_qdb, NULL, max_intv_array, NULL,
-                    numReads, seq_, query_cum_len_ar, max_readlength, minSeedLen, matchArray, &n);
+            SMEM_DISPATCH(KIND_SEED, width, false, enc_qdb, NULL, max_intv_array, NULL,
+                          numReads, seq_, query_cum_len_ar, max_readlength, minSeedLen, matchArray, &n);
         };
         if (pass3_k == 10)
             run(std::integral_constant<int, 10>{});
@@ -1463,11 +1520,14 @@ int64_t FMI_search::bwtSeedStrategyBatched(const uint8_t *enc_qdb,
         return n;
     }
 #endif
-    SMEM_DISPATCH(KIND_SEED, enc_qdb, NULL, max_intv_array, NULL, numReads, seq_,
+    SMEM_DISPATCH(KIND_SEED, 0, false, enc_qdb, NULL, max_intv_array, NULL, numReads, seq_,
                                  query_cum_len_ar, max_readlength, minSeedLen,
                                  matchArray, &n);
     return n;
 }
+
+#undef SMEM_DISPATCH
+#undef SMEM_VPOPCNTDQ_DISPATCH
 
 /* Replacement for sortSMEMs (qsort with compare_smem: rid asc, m asc, n desc)
  * followed by the per-read ks_introsort(intv_lt1: m asc, n asc) in
