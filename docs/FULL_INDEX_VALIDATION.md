@@ -3,7 +3,7 @@
 This report covers the implementation of the packed full SA, two-base rank,
 and configurable prefix table in **Uncompressed Suffix Array**. The comparison
 baseline is NuBWA commit `fa985dbf6de39488be223b00eaa6e42dc0332219`.
-These are correctness results, not a throughput or human-reference RAM benchmark.
+The production checks establish bounded correctness results. A separate local simulation timing experiment is reported below; it is not a native x86 throughput or human-reference RAM benchmark.
 
 ## Completed checks
 
@@ -82,6 +82,63 @@ reference, despite unchanged bytes and CRCs. The strict binding correctly
 rejected that run. The successful Linux run built the index, sidecars, and
 results on the container's local filesystem, and copied results out only
 after all comparisons completed. No production binding check was relaxed.
+
+## Local simulation timing
+
+The new backend did **not show an end-to-end speedup** in this experiment.
+The median paired full/original wall-time ratio was **1.0174**, a 1.7% higher
+point estimate for the full backend. The effect is small relative to the
+observed run-to-run variation; it does not establish a stable native-hardware
+regression or improvement.
+
+Configuration: macOS ARM64; Apple Clang 21 with `-O3`; the same hybrid SIMDe
+AVX-512 seeding and SSE DP adaptations in both arms; K=10; one mapping thread;
+`-K 1000000`; a 5,131,072-base synthetic reference and 30,000 PE150 read pairs.
+The data include repeat-derived pairs, exact reads, mismatches, short indels,
+Ns, and clipping. Candidate-only diagnostic atomics and cross-witness tracing
+were removed before timing. Both arms used the same launcher, command line,
+reference, reads, and repeat/witness sidecars.
+
+Each arm had one warmup, followed by six alternating AB/BA paired rounds.
+External wall time includes startup, index loading/validation, table setup,
+mapping, SAM output, and teardown. Index construction is excluded. All 14
+complete SAM outputs, including headers and record order, were identical.
+
+| Metric | Original NuBWA | Full backend |
+| --- | ---: | ---: |
+| External wall-time median | 2.6152 s | 2.6791 s |
+| External wall-time range | 2.6063–2.7091 s | 2.6582–2.8264 s |
+| Index-read median | 0.010 s | 0.030 s |
+| Processing median | 2.590 s | 2.635 s |
+| SMEM median | 0.090 s | 0.130 s |
+| SAL including chaining median | 0.020 s | 0.020 s |
+| Alignment-extension median | 2.395 s | 2.410 s |
+
+Stage medians are calculated from logs rounded to 0.01 seconds. Stages can
+be nested and must not be summed. The nested SA-lookup timer changed from a
+0.01-second median to a displayed 0.00 seconds; that is below the display
+resolution, not zero lookup cost. Extension remains the dominant work in
+this fixture. Increased SMEM and index-loading time offset any visible locate
+savings in the complete run.
+
+| Pair | Run order | Original wall | Full wall | Full / original |
+| --- | --- | ---: | ---: | ---: |
+| 1 | Original, full | 2.6218 s | 2.6582 s | 1.0139 |
+| 2 | Full, original | 2.6063 s | 2.8264 s | 1.0844 |
+| 3 | Original, full | 2.6085 s | 2.7265 s | 1.0452 |
+| 4 | Full, original | 2.7091 s | 2.6921 s | 0.9937 |
+| 5 | Original, full | 2.6563 s | 2.6662 s | 1.0037 |
+| 6 | Full, original | 2.6081 s | 2.6627 s | 1.0209 |
+
+The ratio of the two arm medians is 1.0245; the median of the six paired
+ratios is 1.0174. These are different summaries, not conflicting measurements.
+The reference uses 24-bit SA coordinates and K10. Human-reference coordinates
+would use 33 bits in the design example, with a much larger working set and
+K14 table. The original vector-popcount route is simulated while the new rank
+route is scalar code; SIMDe can bias their relative costs in either direction.
+No native AVX-512 or human-reference performance conclusion follows from
+these local timings. Benchmark scripts, fixtures, logs, and binary hashes
+are retained locally and are excluded from this PR.
 
 ## Limits
 
