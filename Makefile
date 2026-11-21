@@ -76,7 +76,8 @@ endif
 # Run make clean when switching profiles or building a single different ISA.
 ifeq ($(BWAOPT_NATIVE8),1)
 BWAOPT_CIGAR_ANTIDIAGONAL ?= 1
-PROJECT_CPPFLAGS += -DBWAOPT_PASS3_TABLE
+PROJECT_CPPFLAGS += -DBWAOPT_PASS3_TABLE -DBWAOPT_FULL_SA_INDEX
+OBJS += src/full_fm_index.o
 src/fastmap.o: private PROJECT_CPPFLAGS += -DBWAOPT_FIRST_BWT_PILOT -DBWAOPT_REF0123_MMAP -DBWAOPT_CROSS_WITNESS_PILOT
 src/kthread.o src/pipeio.o: private PROJECT_CPPFLAGS += -DBWAOPT_FIRST_BWT_PILOT
 src/bwamem.o: private PROJECT_CPPFLAGS += -DBWAOPT_RETAINED_PURGE_PILOT -DBWAOPT_COMPACT_CHAIN_PILOT \
@@ -100,7 +101,7 @@ else ifeq ($(BWAOPT_NATIVE8),1)
 src/bwa.o: private PROJECT_CPPFLAGS += -DBWAOPT_CIGAR_BAND_PILOT
 endif
 
-.PHONY: all clean clean-objects multi sidecars check check-sidecars
+.PHONY: all clean clean-objects multi sidecars check
 all: $(EXE)
 
 src/%.o: src/%.cpp
@@ -125,7 +126,11 @@ $(SAFE_STR_LIB):
 	$(MAKE) -C $(SAFE_DIR) directories
 	$(MAKE) -C $(SAFE_DIR) CC=$(CC) libsafestring.a
 
-sidecars: tools/nubwa-text-sa tools/nubwa-repeat-prefix
+sidecars: tools/nubwa-full-index tools/nubwa-text-sa tools/nubwa-repeat-prefix
+
+tools/nubwa-full-index: tools/full_index.cpp src/full_fm_index.cpp src/paired_fm_index.cpp src/paired_fm_index_sidecar.cpp \
+    src/full_fm_index.h src/paired_fm_index.h src/paired_fm_parallel.h src/FMI_search.h src/macro.h
+	$(CXX) -std=c++17 -O3 -DSAIS=1 $(CPPFLAGS) $(INCLUDES) $(filter %.cpp,$^) -pthread -lz -o $@
 
 tools/nubwa-text-sa: tools/text_sa.cpp src/paired_fm_index.cpp src/paired_fm_index_sidecar.cpp \
     src/paired_fm_index.h src/paired_fm_parallel.h src/FMI_search.h src/macro.h
@@ -137,15 +142,12 @@ tools/nubwa-repeat-prefix: tools/repeat_prefix.cpp src/repeat_prefix.h src/cross
 check:
 	python3 -B test/smoke.py $(EXE)
 
-check-sidecars: sidecars
-	python3 -B test/smoke.py $(EXE) --sidecars
-
 clean-objects:
 	rm -f src/*.o src/*.d $(BWA_LIB)
 
 clean: clean-objects
 	rm -f $(EXE) bwa-mem2 bwa-mem2.sse41 bwa-mem2.sse42 bwa-mem2.avx bwa-mem2.avx2 bwa-mem2.avx512bw \
-	    tools/nubwa-text-sa tools/nubwa-repeat-prefix
+	    tools/nubwa-full-index tools/nubwa-text-sa tools/nubwa-repeat-prefix
 	$(MAKE) -C $(SAFE_DIR) clean
 
 -include $(OBJS:.o=.d) src/main.d

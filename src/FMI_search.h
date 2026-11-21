@@ -37,8 +37,11 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
 #include <immintrin.h>
 #include <limits.h>
 #include <fstream>
-#ifdef BWAOPT_TEXT_SA_INDEX
+#if defined(BWAOPT_TEXT_SA_INDEX) || defined(BWAOPT_FULL_SA_INDEX)
 #include <memory>
+#endif
+#ifdef BWAOPT_FULL_SA_INDEX
+namespace paired_fm { class FullIndex; }
 #endif
 #if defined(BWAOPT_TEXT_SA_REPLAY) || defined(BWAOPT_TEXT_SA_INDEX)
 namespace paired_fm {
@@ -257,6 +260,12 @@ private:
         uint32_t *sa_ls_word;
         int8_t *sa_ms_byte;
         CP_OCC *cp_occ;
+
+#ifdef BWAOPT_FULL_SA_INDEX
+        std::unique_ptr<paired_fm::FullIndex> full_index_;
+        void try_load_full_index(FILE *legacy_file);
+#endif
+        void prefetch_rank(int64_t row) const;
 
         uint64_t *one_hot_mask_array;
 #ifdef BWAOPT_REPEAT_PREFIX

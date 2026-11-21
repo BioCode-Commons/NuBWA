@@ -27,7 +27,7 @@ Use `CC=gcc CXX=g++` if your GCC 15 installation uses unversioned commands. The 
 
 ## Optional reference sidecars
 
-Prepare sidecars once to enable the mapped stride-8 suffix array, repeat-prefix annotation, and cross-pass seeding reuse. Alignment works immediately with the standard index. [Sidecar setup, storage requirements, and runtime settings](docs/OPTIMIZATIONS.md).
+Prepare sidecars once to enable the packed full suffix array, two-base rank, configurable prefix table, repeat-prefix annotation, and cross-pass seeding reuse. The full backend targets reads shorter than 250 bases. Choose `--seed-table-k 10` (or smaller) for a small genome; the default K=14 table alone uses 4 GiB. Alignment works immediately with the standard index. [Sidecar setup, storage requirements, and runtime settings](docs/OPTIMIZATIONS.md).
 
 ```sh
 make -j4 CC=gcc-15 CXX=g++-15 sidecars
@@ -39,13 +39,13 @@ NUBWA_SIDECARS=reference-sidecars ./tools/nubwa mem -t 16 \
 
 ## Verify
 
-Run `make check` for a generated paired-end fixture. It tests indexing and alignment and compares the complete SAM produced with and without the runtime profile. Run `make check-sidecars` with a Native8 build to add sidecar preparation and loading to the check.
+Run `make check` for the existing generated paired-end fixture. It tests indexing and alignment and compares the complete SAM produced with and without the runtime profile. The full-index implementation was additionally validated with local differential and complete-SAM tools; their [results and limitations](docs/FULL_INDEX_VALIDATION.md) are documented, while those test files are excluded from this change. The old `check-sidecars` target was removed because its fixture requires the replaced stride-8 bundle.
 
 The [benchmark guide](bench/README.md) shows how to compare against your own stock executable, including the `@PG` header. The qualified Native8 binary achieved **4.075× median paired wall-time speedup** against original BWA-MEM2 in its GRCh38 L benchmark on 16 physical cores. That measurement applies to the archived binary and workload. [Performance and compatibility details](docs/OPTIMIZATIONS.md).
 
-## Design proposals
+## Full suffix-array backend
 
-[Uncompressed Suffix Array](docs/UNCOMPRESSED_SUFFIX_ARRAY.md) describes a proposed full packed SA, two-base rank backend, and configurable K-mer interval table (default K=14), including memory budgets and exact-output validation. It is a design document; the combined backend is not enabled by this change.
+[Uncompressed Suffix Array](docs/UNCOMPRESSED_SUFFIX_ARRAY.md) describes the opt-in backend, configurable K, memory budgets, and exact-output tests. New sidecar bundles use it without retaining the old checkpoint or sampled-SA arrays in mapping memory. Human-reference speed and peak RSS remain to be measured; the archived performance result above does not apply to this new backend.
 
 ## Repository layout
 

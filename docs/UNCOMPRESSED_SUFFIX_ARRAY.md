@@ -1,8 +1,8 @@
 # Uncompressed Suffix Array
 
-Status: design proposal. This document does not enable a new index format or change mapping behavior. The combined design has not been benchmarked.
+Status: implemented as an opt-in Native8 backend. The full index, two-base rank, and configurable prefix table are stored in one versioned sidecar. Small-reference correctness validation is recorded in [the validation report](FULL_INDEX_VALIDATION.md); human-reference throughput and peak RSS have not been measured for this backend.
 
-The proposal replaces sampled suffix-array location with a full, bit-packed suffix array, replaces the current single-base rank backend with two-base rank, and adds a user-configurable K-mer interval table. K defaults to 14 for human-scale references; users can select a smaller value, such as 10, for smaller genomes. It targets CPU mapping of short reads shorter than 250 bases while preserving the original SAM bytes and record order.
+The backend replaces sampled suffix-array location with a full, bit-packed suffix array, replaces the current single-base rank backend with two-base rank, and adds a user-configurable K-mer interval table. K defaults to 14 for human-scale references; users can select a smaller value, such as 10, for smaller genomes. It targets CPU mapping of short reads shorter than 250 bases while preserving the original SAM bytes and record order.
 
 Here, **uncompressed** means **unsampled**: every suffix-array row has a stored coordinate. Coordinates are still packed to the width required by the indexed reference. For the human-reference example below, each coordinate uses 33 bits rather than 64 bits.
 
@@ -12,15 +12,15 @@ The mapping-process memory budgets are **55 GB with 16 threads** and **60 GB wit
 
 The source baseline is NuBWA commit [`fa985dbf6de39488be223b00eaa6e42dc0332219`](https://github.com/BioCode-Commons/NuBWA/commit/fa985dbf6de39488be223b00eaa6e42dc0332219), using the Native8 runtime profile with valid text-SA, repeat-prefix, and cross-witness sidecars.
 
-| Component | Baseline | Proposed state |
+| Component | Baseline | Implemented state |
 | --- | --- | --- |
-| SA location | Text-coordinate stride-8 `TextSamples`; at most seven LF steps | Full SA with reference-dependent bit width; new backend required |
-| Rank | Production `CP_OCC` single-base backend | Integrate the existing `paired_fm::Index` two-base rank prototype |
-| Prefix table | K10 by default; K11 supported | Add an independent configurable K-mer table; default K14 and retain internal K10 |
+| SA location | Text-coordinate stride-8 `TextSamples`; at most seven LF steps | Full SA with reference-dependent bit width |
+| Rank | Production `CP_OCC` single-base backend | Independent `paired_fm::FullIndex` using the prototype's two-base rank layout |
+| Prefix table | K10 by default; K11 supported | Independent configurable K-mer table; default K14 and retained internal K10 |
 | Repeat-prefix, witness, row reuse | Already implemented | Preserve their existing semantics and useful fast paths |
 | Reference representation | Expanded `.0123` plus `.pac` | Retain both |
 
-The two-base rank prototype already exposes `extend`, `extend_two`, and `extend_two_forward`, but the default mapper does not use it. The packed full-SA backend and configurable prefix-table integration are not implemented by this proposal. Existing performance results in the repository do not measure this design.
+The Native8 build includes the new backend. `BWAOPT_FULL_INDEX=/path/reference.full-index` selects it, and newly prepared `NUBWA_SIDECARS` bundles select it automatically. Standard indexes and older text-SA bundles remain supported for migration and A/B comparison. The new loader reads only the small legacy header and sentinel; it does not allocate legacy `CP_OCC`, sampled SA, or `TextSamples`. The conversion builder and compatibility path retain the old format reader. Existing performance results in the repository do not measure this backend.
 
 This remains a BWT/rank-based search architecture. Full SA replaces the **locate** operation; it does not eliminate the rank operations used to discover SMEM intervals. Chaining, alignment-extension DP, and `SeqPair` layout are outside this change.
 
@@ -98,13 +98,13 @@ entries(14) = 268,435,456
 bytes(14) = 4,294,967,296 = 4 GiB
 ```
 
-At K=14, the table uses **4.294967 GB**. A table aligned to 64 bytes with 16-byte entries keeps each entry within one cache line. It stores exact interval states, including empty intervals; it does not cap repetitive counts or select different occurrences. K controls an acceleration structure, not the minimum seed length or the mapper's sensitivity.
+At K=14, the table uses **4.294967 GB**. Sixteen-byte-aligned 16-byte entries keep each entry within one cache line. It stores exact interval states, including empty intervals; it does not cap repetitive counts or select different occurrences. K controls an acceleration structure, not the minimum seed length or the mapper's sensitivity.
 
 ### User parameter and genome-size guidance
 
-The proposed index/sidecar builder option is `--seed-table-k K`, with default 14. This option is a design requirement and is **not yet an available command-line flag**. The builder must support smaller values such as 10 and values below 10 for very small references, rather than hard-coding 14 in construction or lookup.
+Both `tools/nubwa-full-index` and `tools/nubwa prepare` accept `--seed-table-k K`, with default 14 and supported range 1 through 14. Mapping uses the K recorded in the sidecar. This parameter is independent of `mem -k`, which controls the minimum seed length.
 
-Record K in the table header alongside its format, entry count, and reference binding. Mapping reads the stored K; changing K requires rebuilding the prefix table, while the full SA and rank data can be reused. Validate the supported K range, checked allocation arithmetic, and any explicit load-time K override once at construction/loading, not per lookup. Report the resulting table capacity before allocation. Do not silently override a user's explicit K choice.
+The header records K, format version, byte order, section geometry, reference binding, and CRCs. The builder reports prefix-table capacity before allocation. The current tool rebuilds the combined sidecar when K changes; a future converter could reuse its full SA and rank sections. Allocation and format checks run at construction/loading, without per-coordinate bounds checks in the hot accessor. An invalid explicitly requested full sidecar is rejected, rather than silently falling back to the sampled index.
 
 STAR similarly exposes `genomeSAindexNbases`, defaults it to 14, and recommends reducing it for small genomes according to `min(14, log2(GenomeLength)/2 - 1)` ([STAR parameter documentation](https://github.com/alexdobin/STAR/blob/master/source/parametersDefault#L59-L60)). For this design, a corresponding integer starting heuristic is:
 
@@ -213,13 +213,25 @@ Do not silently reduce `-K` to meet a memory target: batch boundaries affect pai
 5. Validate index identity, format, and payload sizes when building/loading. Avoid adding redundant per-lookup bounds checks to the hot path; layout invariants and padding must make legal accesses safe.
 6. Keep chaining, extension scoring, tie-breaking, ISA selection, floating-point settings, thread count, and batch boundaries unchanged within each A/B pair.
 
-## Implementation and validation sequence
+## Implementation and validation
 
-1. Introduce a locate interface supporting true-coordinate and legacy-compatible results. Add the full packed SA behind an opt-in backend while retaining current rank and K10 for an isolated comparison.
-2. Integrate two-base rank and its single-base fallback. Preserve intermediate events, then remove the old rank payload from the new configuration's resident set.
-3. Add the configurable K-mer table independently of internal K10, with default K=14 and recorded build-time K. Start with proven initialization paths; expand coverage only after validating state/seed equivalence at each supported K.
-4. Preserve useful witness reuse and request coalescing, then tune direct-SA prefetching for the new access pattern.
-5. Enable the combined configuration only after it meets exact-output and measured memory-budget criteria on representative data.
+The full backend is independent of `TextSamples`. Bulk locate preserves row-cache reuse, duplicate slots, witness projection, and occurrence order, then performs prefetched packed loads instead of scheduling LF walks. Two-base search caches the second interval and consumes the first through the existing state machine; cached second steps do not issue redundant rank prefetches. Single-base fallback reads the same new rank tiles. The configurable table initializes eligible pass-3 and first-position pass-1 states, with the internal K10 table retained and shared when K=10.
+
+```sh
+make -j4 CC=gcc CXX=g++ BWAOPT_NATIVE8=1
+make -j4 CC=gcc CXX=g++ sidecars
+# A small genome; omit the option to select K=14 for a large reference.
+./tools/nubwa prepare reference.fa reference-sidecars scratch 60000000000 8 --seed-table-k 10
+NUBWA_SIDECARS=reference-sidecars ./tools/nubwa mem -t 16 reference.fa reads.fq > reads.sam
+
+# Build only the new index, without the optional repeat/witness bundle.
+./tools/nubwa-full-index reference.fa reference.full-index --seed-table-k 10
+BWAOPT_FULL_INDEX=reference.full-index ./tools/nubwa mem -t 16 reference.fa reads.fq > reads.sam
+```
+
+The offline converter reads the legacy checkpoints and samples, writes packed coordinates directly during an LF traversal, and never creates a temporary `uint64_t[N]` SA or ISA. Its peak memory includes both the source index and the new sections; the mapping budgets above are not builder-memory limits.
+
+Local validation executes the production backend directly, including ASan/UBSan, and compares original NuBWA, the candidate compatibility path, and the full backend using identical argv and complete SAM bytes. The local runner checks the full-backend marker, zero legacy checkpoint/sample allocation, primary-record completeness, and binary/fixture hashes. These test files are intentionally excluded from the repository change; [the validation report](FULL_INDEX_VALIDATION.md) records the results and their limits.
 
 Validation should include direct differential checks of packed coordinates, rank at relevant boundaries, and both intermediate intervals from two-base extension. Exercise sentinel-adjacent states, tile/superblock transitions, empty and repetitive K-mer intervals, query ambiguity, and lengths around each selected K's fast-path boundary. Compare different K settings against the same output oracle on human and small references. These are implementation-validation cases, not new hot-path input checks.
 
@@ -248,10 +260,12 @@ The design does not claim minimum possible RAM accesses, a 2x rank speedup, or a
 
 ## Source map
 
-- [`FMI_search.h`](../src/FMI_search.h): current `CP_OCC`, SMEM, and prefix-entry declarations.
-- [`FMI_search.cpp`](../src/FMI_search.cpp): text-SA loading, coordinate lookup, legacy projection, and row reuse.
+- [`full_fm_index.h`](../src/full_fm_index.h) and [`full_fm_index.cpp`](../src/full_fm_index.cpp): packed full SA, two-base rank, configurable prefix table, and sidecar validation.
+- [`tools/full_index.cpp`](../tools/full_index.cpp): offline legacy-index converter.
+- [`FMI_search.h`](../src/FMI_search.h): backend ownership, SMEM, and prefix-entry declarations.
+- [`FMI_search.cpp`](../src/FMI_search.cpp): full/legacy loading, coordinate lookup, legacy projection, and row reuse.
 - [`paired_fm_index.h`](../src/paired_fm_index.h) and [`paired_fm_index.cpp`](../src/paired_fm_index.cpp): `TextSamples`, two-base tiles/directories, and one-/two-step extension prototype.
-- [`FMI_smem_batch.cpp`](../src/FMI_smem_batch.cpp): K10/K11 construction, SMEM state machine, SIMD rank, and witness gates.
+- [`FMI_smem_batch.cpp`](../src/FMI_smem_batch.cpp): prefix-table dispatch, two-step SMEM state machine, legacy SIMD rank, and witness gates.
 - [`repeat_prefix.h`](../src/repeat_prefix.h) and [`cross_witness.h`](../src/cross_witness.h): retained repeat annotation and reuse structures.
 - [`fastmap.cpp`](../src/fastmap.cpp) and [`bwamem.cpp`](../src/bwamem.cpp): batch/workspace allocation, reference lifetime, and cached alignment buffers.
 - [`OPTIMIZATIONS.md`](OPTIMIZATIONS.md): current runtime profile, sidecars, and SAM compatibility contract.

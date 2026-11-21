@@ -63,6 +63,9 @@
 #include <thread>
 #endif
 #include "FMI_search.h"
+#ifdef BWAOPT_FULL_SA_INDEX
+#include "full_fm_index.h"
+#endif
 #ifdef BWAOPT_CROSS_WITNESS_PILOT
 #include "cross_witness.h"
 #endif
@@ -178,6 +181,39 @@ namespace {
 
 enum { KIND_ALLPOS = 0, KIND_ONEPOS = 1, KIND_SEED = 2 };
 enum { PH_FWD = 0, PH_BWD = 1, PH_SEED_TABLE = 2, PH_REPEAT = 3, PH_WITNESS = 4, PH_ANNOTATION = 5, PH_FULL_LOCATE = 10, PH_FULL_TEXT = 11 };
+#ifdef BWAOPT_FULL_SA_INDEX
+enum { PH_PREFIX_P1 = 15, PH_PREFIX_SEED = 16 };
+
+// The second result is consumed only by a later, otherwise ordinary step.
+// Matching the complete numeric interval and base makes reuse independent of
+// parent compaction, query coordinates, and intervening phase transitions.
+struct FullPairCache {
+    paired_fm::Interval input{}, second{};
+    unsigned base = 0;
+    bool valid = false;
+};
+
+static inline bool full_pair_matches(const FullPairCache &cache, const SMEM &input,
+                                     unsigned base, bool reverse = false)
+{
+    return cache.valid && cache.base == base && cache.input.size == uint64_t(input.s) &&
+           cache.input.k == uint64_t(reverse ? input.l : input.k) &&
+           cache.input.l == uint64_t(reverse ? input.k : input.l);
+}
+
+static bool full_prefix_code(const uint8_t *query, unsigned width, uint32_t &code)
+{
+    code = 0;
+    for (unsigned i = 0; i < width; ++i) {
+        if (query[i] >= 4) return false;
+        code = (code << 2) | query[i];
+    }
+    return true;
+}
+#define HAVE_INTERNAL_TABLE (pass3_table || (pass3_k == 10 && full_index_ && full_index_->seed_table_k() == 10))
+#else
+#define HAVE_INTERNAL_TABLE (pass3_table != nullptr)
+#endif
 
 #if SMEM_HAVE_SHORT_PARENT
 constexpr int short_word = 10;
@@ -266,6 +302,9 @@ struct RoundRec {
 };
 
 struct SmemSlot {
+#ifdef BWAOPT_FULL_SA_INDEX
+    FullPairCache forward_pair, pivot_pair, repeat_pair;
+#endif
     SMEM smem;              // current forward SMEM / pass-3 seed
     SMEM *prev;             // prev array (passes 1/2), sized for the current item
     std::vector<SMEM> *out; // per-slot outputs of the current item
@@ -300,6 +339,9 @@ template<typename T> static inline void vfree(std::vector<T> &v)
 }
 
 struct SmemScratch {
+#ifdef BWAOPT_FULL_SA_INDEX
+    std::vector<std::vector<FullPairCache> > slotPairs;
+#endif
     std::vector<std::vector<SMEM> > slotPrev;     // passes 1/2 only, sized per item
     std::vector<std::vector<SMEM> > slotOut;
     std::vector<std::vector<RoundRec> > slotRounds; // pass 1 only
@@ -321,6 +363,10 @@ struct SmemScratch {
         for (size_t i = 0; i < slotPrev.size(); i++) b += vbytes(slotPrev[i]);
         for (size_t i = 0; i < slotOut.size(); i++) b += vbytes(slotOut[i]);
         for (size_t i = 0; i < slotRounds.size(); i++) b += vbytes(slotRounds[i]);
+#ifdef BWAOPT_FULL_SA_INDEX
+        b += vbytes(slotPairs);
+        for (const auto &pairs : slotPairs) b += vbytes(pairs);
+#endif
         return b;
     }
     void trim() {
@@ -328,6 +374,9 @@ struct SmemScratch {
         vfree(slotPrev); vfree(slotOut); vfree(slotRounds); vfree(arena);
         vfree(itemStart); vfree(itemCount); vfree(roundArena); vfree(itemRoundStart);
         vfree(itemNumRounds); vfree(activeList); vfree(cursor); vfree(roundCursor);
+#ifdef BWAOPT_FULL_SA_INDEX
+        vfree(slotPairs);
+#endif
     }
 };
 
@@ -480,6 +529,12 @@ public:
     bool start(repeat_prefix::TruePositionWalk &walk, uint64_t row) const {
         if (row >= uint64_t(fmi.reference_seq_len)) return false;
         walk = {row, 0, 0, repeat_prefix::TruePositionWalk::Stage::Start};
+#ifdef BWAOPT_FULL_SA_INDEX
+        if (fmi.full_index_) {
+            fmi.full_index_->prefetch(row);
+            return true;
+        }
+#endif
 #ifdef BWAOPT_TEXT_SA_INDEX
         if (samples) {
             samples->start_true_position(legacy, walk);
@@ -493,6 +548,12 @@ public:
 
     repeat_prefix::LocateResult step(repeat_prefix::TruePositionWalk &walk, uint64_t &position) const {
         using Result = repeat_prefix::LocateResult;
+#ifdef BWAOPT_FULL_SA_INDEX
+        if (fmi.full_index_) {
+            position = fmi.full_index_->true_position(walk.row);
+            return Result::Found;
+        }
+#endif
 #ifdef BWAOPT_TEXT_SA_INDEX
         if (samples) return samples->step_true_position(legacy, walk, position);
 #endif
@@ -603,10 +664,21 @@ static inline SMEM bwd_ext_rank(const CP_OCC *cp_occ, const uint64_t *masks,
 void FMI_search::build_pass3_table(int nthreads, int min_seed_len)
 {
     const char *setting = getenv("BWAOPT_PASS3_TABLE");
-    if (!setting || pass3_table) return;
-    const int k = !strcmp(setting, "10") ? 10 : !strcmp(setting, "11") ? 11 : 0;
+    if (pass3_table) return;
+    int k = setting && !strcmp(setting, "10") ? 10 : setting && !strcmp(setting, "11") ? 11 : 0;
+#ifdef BWAOPT_FULL_SA_INDEX
+    // Keep the short-parent/witness K10 capability independent of the selected
+    // prefix width. A selected K10 shares the persisted payload, not a copy.
+    if (full_index_) k = 10;
+#endif
     if (!k || min_seed_len < k || reference_seq_len <= 0 ||
         uint64_t(reference_seq_len) > pass3_mask) return;
+#ifdef BWAOPT_FULL_SA_INDEX
+    if (full_index_ && full_index_->seed_table_k() == 10) {
+        pass3_k = 10;
+        return;
+    }
+#endif
     static_assert(sizeof(Pass3Entry) == 16, "pass-3 entry layout");
     const auto start = std::chrono::steady_clock::now();
     const uint32_t entries = uint32_t(1) << (2 * k);
@@ -642,6 +714,16 @@ void FMI_search::build_pass3_table(int nthreads, int min_seed_len)
                            uint64_t(l_start) | (uint64_t(width) >> 24 << 40)};
             return;
         }
+#ifdef BWAOPT_FULL_SA_INDEX
+        if (full_index_) {
+            for (unsigned a = 0; a < 4; ++a) {
+                const auto child = full_index_->extend(
+                    {uint64_t(l_start), uint64_t(k_start), uint64_t(width)}, 3 - a);
+                self(self, depth + 1, code * 4 + a, child.l, child.k, child.size);
+            }
+            return;
+        }
+#endif
         const int64_t sp = l_start, ep = l_start + width;
         const CP_OCC &low = cp_occ[sp >> CP_SHIFT];
         const CP_OCC &high = cp_occ[ep >> CP_SHIFT];
@@ -749,6 +831,44 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
     const int K = SMEM_BATCH_K_DEFAULT;
 #endif
     const CP_OCC *cp = cp_occ;
+#ifdef BWAOPT_FULL_SA_INDEX
+    const auto *full = full_index_.get();
+    const unsigned prefix_width = full ? full->seed_table_k() : 0;
+    auto fullExtend = [&](SMEM interval, unsigned base, int next_base, FullPairCache &cache) SMEM_INLINE {
+        const paired_fm::Interval input{uint64_t(interval.k), uint64_t(interval.l), uint64_t(interval.s)};
+        paired_fm::Interval result;
+        if (full_pair_matches(cache, interval, base)) {
+            result = cache.second;
+            cache.valid = false;
+        } else if (next_base >= 0 && next_base < 4) {
+            const auto pair = full->extend_two(input, base, unsigned(next_base));
+            result = pair.first;
+            cache.input = pair.first;
+            cache.second = pair.second;
+            cache.base = unsigned(next_base);
+            cache.valid = true;
+        } else {
+            result = full->extend(input, base);
+            cache.valid = false;
+        }
+        interval.k = result.k; interval.l = result.l; interval.s = result.size;
+        return interval;
+    };
+#endif
+    auto prefetchRank = [&](int64_t row) SMEM_INLINE {
+#ifdef BWAOPT_FULL_SA_INDEX
+        if (full) { full->prefetch_rank(row); return; }
+#endif
+        PF_LINE(cp, row);
+    };
+#ifdef BWAOPT_PASS3_TABLE
+    auto prefetchShort = [&](uint32_t code) SMEM_INLINE {
+#ifdef BWAOPT_FULL_SA_INDEX
+        if (!pass3_table && full) { full->prefetch_seed(code); return; }
+#endif
+        _mm_prefetch(reinterpret_cast<const char *>(pass3_table + code), _MM_HINT_T0);
+    };
+#endif
 #ifdef BWAOPT_P2_PIVOT_PILOT
     constexpr bool pivot_build = SMEM_HAVE_SHORT_PARENT && KIND == KIND_ONEPOS && TABLE_K == 10;
     struct PivotJob {
@@ -771,9 +891,17 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         std::fprintf(stderr, "[P2-PIVOT-ITEMS] count=%d\n", numItems);
 #endif
     auto pivot_transition = [&](const SmemSlot &t, bool right) SMEM_INLINE {
+#ifdef BWAOPT_FULL_SA_INDEX
+        if (full) {
+            const int position = right ? int(t.smem.n) + 1 : t.j;
+            const unsigned base = enc_qdb[t.offset + position];
+            if (full_pair_matches(t.forward_pair, t.smem, right ? 3 - base : base, right))
+                return false;
+        }
+#endif
         const int64_t bound = right ? t.smem.l : t.smem.k;
-        PF_LINE(cp, bound);
-        PF_LINE(cp, bound + t.smem.s);
+        prefetchRank(bound);
+        prefetchRank(bound + t.smem.s);
         return false;
     };
     auto pivot_prepare_left = [&](SmemSlot &t) SMEM_INLINE {
@@ -785,6 +913,15 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         t.phase = PIVOT_LEFT;
         return pivot_transition(t, false);
     };
+    auto prefetchPivotAnchor = [&](const SmemSlot &t, const SMEM &anchor) SMEM_INLINE {
+#ifdef BWAOPT_FULL_SA_INDEX
+        const int position = int(anchor.m) - 1;
+        if (full && position >= 0 && position < t.len &&
+            full_pair_matches(t.pivot_pair, anchor, enc_qdb[t.offset + position])) return;
+#endif
+        prefetchRank(anchor.k);
+        prefetchRank(anchor.k + anchor.s);
+    };
 #endif
 #ifdef SMEM_STATS
     uint64_t st[ST_N] = {0};
@@ -793,6 +930,9 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
     (void)max_readlength;  // prev arrays are sized per item
     if ((int)S.slotOut.size() < K) S.slotOut.resize(K);
     if (KIND != KIND_SEED && (int)S.slotPrev.size() < K) S.slotPrev.resize(K);
+#ifdef BWAOPT_FULL_SA_INDEX
+    if (full && KIND != KIND_SEED && (int)S.slotPairs.size() < K) S.slotPairs.resize(K);
+#endif
     if (KIND == KIND_ALLPOS && (int)S.slotRounds.size() < K) S.slotRounds.resize(K);
     S.arena.clear();
     if ((int)S.itemStart.size() < numItems) {
@@ -820,6 +960,9 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         std::vector<SMEM> &v = S.slotPrev[t.sid];
         if ((int64_t)v.size() < (int64_t)need) v.resize(need);
         t.prev = v.data();
+#ifdef BWAOPT_FULL_SA_INDEX
+        if (full && int64_t(S.slotPairs[t.sid].size()) < need) S.slotPairs[t.sid].resize(need);
+#endif
     };
 
     // ------------------------------------------------------------------
@@ -840,11 +983,18 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
 #if SMEM_HAVE_SHORT_PARENT
     constexpr bool defer = KIND != KIND_SEED && TABLE_K == short_word;
     auto shortInterval = [&](int code, int rid, int begin) SMEM_INLINE {
-        const Pass3Entry &entry = pass3_table[code];
         SMEM interval{};
         interval.rid = rid;
         interval.m = begin;
         interval.n = begin + short_word - 1;
+#ifdef BWAOPT_FULL_SA_INDEX
+        if (!pass3_table && full) {
+            const auto entry = full->seed_interval(code);
+            interval.k = entry.k; interval.l = entry.l; interval.s = entry.size;
+            return interval;
+        }
+#endif
+        const Pass3Entry &entry = pass3_table[code];
         interval.k = entry.start_low_width & pass3_mask;
         interval.l = entry.opposite_high_width & pass3_mask;
         interval.s = (entry.start_low_width >> 40) |
@@ -877,7 +1027,7 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
                         code = word;
                     }
                     if (code >= 0)
-                        _mm_prefetch(reinterpret_cast<const char *>(pass3_table + code), _MM_HINT_T0);
+                        prefetchShort(code);
                 }
                 // Forward state is dead. Keep the lookup code and last viable end here.
                 t.smem.k = code;
@@ -890,8 +1040,11 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         }
         const int pT = t.numPrev;
         for (int p = 0; p < pT; p++) {
-            PF_LINE(cp, t.prev[p].k);
-            PF_LINE(cp, t.prev[p].k + t.prev[p].s);
+#ifdef BWAOPT_FULL_SA_INDEX
+            if (full && full_pair_matches(S.slotPairs[t.sid][p], t.prev[p], q[t.j])) continue;
+#endif
+            prefetchRank(t.prev[p].k);
+            prefetchRank(t.prev[p].k + t.prev[p].s);
         }
 #ifdef SMEM_STATS
         {
@@ -946,6 +1099,10 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         }
         SMEM *prev = t.prev;
         int numPrev = t.numPrev;
+#ifdef BWAOPT_FULL_SA_INDEX
+        if (full)
+            for (int p = 0; p < numPrev; ++p) S.slotPairs[t.sid][p].valid = false;
+#endif
         for (int p = 0; p < (numPrev / 2); p++) {
             SMEM temp = prev[p];
             prev[p] = prev[numPrev - p - 1];
@@ -980,7 +1137,13 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
     }
     const bool full_enabled = KIND == KIND_ALLPOS && TABLE_K == 10 && reuse &&
         K == SMEM_BATCH_K_DEFAULT && minSeedLen == 19 && max_readlength <= 255 &&
-        pass3_k == 10 && text_samples_ && text_samples_->stride() == 8 && repeat_annotation;
+        pass3_k == 10 &&
+#ifdef BWAOPT_FULL_SA_INDEX
+        (full || (text_samples_ && text_samples_->stride() == 8)) &&
+#else
+        text_samples_ && text_samples_->stride() == 8 &&
+#endif
+        repeat_annotation;
     const bool partial_enabled = full_enabled && cross_witness_partial_enabled();
     constexpr int min_partial_gain = 24;
 #ifdef BWAOPT_CROSS_WITNESS_PARTIAL_TRACE
@@ -1017,8 +1180,11 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             const uint8_t *q = enc_qdb + t.offset;
             t.nextX = t.j + 1;
             if (q[t.j] < 4) {
-                PF_LINE(cp, t.smem.l);
-                PF_LINE(cp, t.smem.l + t.smem.s);
+#ifdef BWAOPT_FULL_SA_INDEX
+                if (full && full_pair_matches(t.forward_pair, t.smem, 3 - q[t.j], true)) return false;
+#endif
+                prefetchRank(t.smem.l);
+                prefetchRank(t.smem.l + t.smem.s);
                 return false;
             }
         }
@@ -1041,6 +1207,21 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             t.numPrev = 0;
             t.phase = PH_FWD;
             t.j = x + 1;
+#ifdef BWAOPT_FULL_SA_INDEX
+            t.forward_pair.valid = false;
+            if constexpr (KIND == KIND_ALLPOS) {
+                uint32_t code;
+                // At x=0 there is no backward sweep. A nonempty prefix can
+                // skip shorter parents because only the longest can emit.
+                if (full && x == 0 && t.minIntv == 1 && t.len - x >= int(prefix_width) &&
+                    full_prefix_code(q + x, prefix_width, code)) {
+                    t.phase = PH_PREFIX_P1;
+                    t.j = code;
+                    full->prefetch_seed(code);
+                    return false;
+                }
+            }
+#endif
 #if SMEM_HAVE_SHORT_PARENT
             if constexpr (defer) {
                 if (t.minIntv > 0 && t.smem.s >= t.minIntv) {
@@ -1049,7 +1230,7 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
                     if (t.len - x >= short_word && pass3_code<short_word>(q + x, code)) {
                         t.phase = PH_SHORT_TABLE;
                         t.j = code;
-                        _mm_prefetch(reinterpret_cast<const char *>(pass3_table + code), _MM_HINT_T0);
+                        prefetchShort(code);
                         return false;
                     }
                 }
@@ -1060,6 +1241,13 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         return true;
     };
     auto fwdExtend = [&](SMEM interval, int a) SMEM_INLINE {
+#ifdef BWAOPT_FULL_SA_INDEX
+        if (full) {
+            const auto result = full->extend({uint64_t(interval.k), uint64_t(interval.l), uint64_t(interval.s)}, a);
+            interval.k = result.k; interval.l = result.l; interval.s = result.size;
+            return interval;
+        }
+#endif
         if constexpr (KIND == KIND_ALLPOS) {
             if (interval.s == 1) {
                 STAT(ST_FWD_SINGLETON, 1);
@@ -1090,7 +1278,14 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             // Forward extension is backward extension with the BWT of reverse complement
             smem_.k = t.smem.l;
             smem_.l = t.smem.k;
-            SMEM newSmem_ = fwdExtend(smem_, 3 - a);
+            SMEM newSmem_;
+#ifdef BWAOPT_FULL_SA_INDEX
+            if (full) {
+                const int next = j + 1 < t.len && q[j + 1] < 4 ? 3 - q[j + 1] : -1;
+                newSmem_ = fullExtend(smem_, 3 - a, next, t.forward_pair);
+            } else
+#endif
+                newSmem_ = fwdExtend(smem_, 3 - a);
             SMEM newSmem = newSmem_;
             newSmem.k = newSmem_.l;
             newSmem.l = newSmem_.k;
@@ -1129,7 +1324,13 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             STAT(ST_BWDSTEP, 1);
             STAT(ST_BWDOPS, numPrev);
             auto extendPrev = [&](auto base) SMEM_INLINE {
-                auto extend = [&](SMEM smem) SMEM_INLINE {
+                auto extend = [&](SMEM smem, int parent) SMEM_INLINE {
+#ifdef BWAOPT_FULL_SA_INDEX
+                    if (full) {
+                        const int next = j > 0 && q[j - 1] < 4 ? q[j - 1] : -1;
+                        return fullExtend(smem, a, next, S.slotPairs[t.sid][parent]);
+                    }
+#endif
                     if constexpr (KIND == KIND_ONEPOS) {
                         return bwd_ext_rank<decltype(base)::value>(
                             cp, one_hot_mask_array, count, sentinel_index, smem);
@@ -1143,7 +1344,7 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
                 int p;
                 for (p = 0; p < numPrev; p++) {
                     SMEM smem = prev[p];
-                    SMEM newSmem = extend(smem);
+                    SMEM newSmem = extend(smem, p);
                     newSmem.m = j;
                     if ((newSmem.s < t.minIntv) && ((smem.n - smem.m + 1) >= minSeedLen)) {
                         t.out->push_back(smem);
@@ -1151,17 +1352,25 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
                     }
                     if ((newSmem.s >= t.minIntv) && (newSmem.s != curr_s)) {
                         curr_s = newSmem.s;
-                        prev[numCurr++] = newSmem;
+                        prev[numCurr] = newSmem;
+#ifdef BWAOPT_FULL_SA_INDEX
+                        if (full) S.slotPairs[t.sid][numCurr] = S.slotPairs[t.sid][p];
+#endif
+                        ++numCurr;
                         break;
                     }
                 }
                 p++;
                 for (; p < numPrev; p++) {
-                    SMEM newSmem = extend(prev[p]);
+                    SMEM newSmem = extend(prev[p], p);
                     newSmem.m = j;
                     if ((newSmem.s >= t.minIntv) && (newSmem.s != curr_s)) {
                         curr_s = newSmem.s;
-                        prev[numCurr++] = newSmem;
+                        prev[numCurr] = newSmem;
+#ifdef BWAOPT_FULL_SA_INDEX
+                        if (full) S.slotPairs[t.sid][numCurr] = S.slotPairs[t.sid][p];
+#endif
+                        ++numCurr;
                     }
                 }
             };
@@ -1181,8 +1390,13 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
                 if (t.phase == PH_BWD_SHORT) {
                     if (t.smem.k >= 0) {
                         const SMEM candidate = shortInterval(t.smem.k, t.rid, j);
-                        if (candidate.s >= t.minIntv && (numCurr == 0 || candidate.s != prev[numCurr - 1].s))
-                            prev[numCurr++] = candidate;
+                        if (candidate.s >= t.minIntv && (numCurr == 0 || candidate.s != prev[numCurr - 1].s)) {
+                            prev[numCurr] = candidate;
+#ifdef BWAOPT_FULL_SA_INDEX
+                            if (full) S.slotPairs[t.sid][numCurr].valid = false;
+#endif
+                            ++numCurr;
+                        }
                     }
                     t.numPrev = numCurr;
                     t.j = j - 1;
@@ -1210,7 +1424,13 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             t.out->clear();  // Uncommitted, private output for this item only.
             return startOnePos(t);
         };
-        const auto prepend = [&](const SMEM &value, int a) SMEM_INLINE {
+        const auto prepend = [&](const SMEM &value, int a, int position, bool anchor) SMEM_INLINE {
+#ifdef BWAOPT_FULL_SA_INDEX
+            if (full) {
+                const int next = position > 0 && q[position - 1] < 4 ? q[position - 1] : -1;
+                return fullExtend(value, a, next, anchor ? t.pivot_pair : t.forward_pair);
+            }
+#endif
             switch (a) {
                 case 0: return bwd_ext_rank<0>(cp, one_hot_mask_array, count, sentinel_index, value);
                 case 1: return bwd_ext_rank<1>(cp, one_hot_mask_array, count, sentinel_index, value);
@@ -1219,7 +1439,7 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             }
         };
         if (t.phase == PIVOT_LEFT) {
-            SMEM next = prepend(t.smem, q[t.j]);
+            SMEM next = prepend(t.smem, q[t.j], t.j, false);
             if (next.s >= t.minIntv) {
                 next.m = t.j--;
                 t.smem = next;
@@ -1232,20 +1452,18 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             if (t.smem.n == t.x) return true;
             job.right_limit = t.smem.n - 1;
             t.phase = PIVOT_CATCH_UP;
-            PF_LINE(cp, job.pivot.k);
-            PF_LINE(cp, job.pivot.k + job.pivot.s);
+            prefetchPivotAnchor(t, job.pivot);
             return false;
         }
         if (t.phase == PIVOT_CATCH_UP) {
             const int j = job.pivot.m - 1;
             if (j < t.j || q[j] >= 4) return restart();
-            SMEM next = prepend(job.pivot, q[j]);
+            SMEM next = prepend(job.pivot, q[j], j, true);
             if (next.s < t.minIntv) return true;
             next.m = j;
             job.pivot = next;
             if (j > t.j) {
-                PF_LINE(cp, next.k);
-                PF_LINE(cp, next.k + next.s);
+                prefetchPivotAnchor(t, next);
                 return false;
             }
             t.smem = next;
@@ -1261,7 +1479,14 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         if (j > job.right_limit || j >= t.len || q[j] >= 4) return restart();
         SMEM reverse = t.smem;
         std::swap(reverse.k, reverse.l);
-        SMEM next = fwdExtend(reverse, 3 - q[j]);
+        SMEM next;
+#ifdef BWAOPT_FULL_SA_INDEX
+        if (full) {
+            const int following = j < job.right_limit && j + 1 < t.len && q[j + 1] < 4 ? 3 - q[j + 1] : -1;
+            next = fullExtend(reverse, 3 - q[j], following, t.forward_pair);
+        } else
+#endif
+            next = fwdExtend(reverse, 3 - q[j]);
         if (next.s >= t.minIntv) {
             std::swap(next.k, next.l);
             next.n = j;
@@ -1273,6 +1498,22 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
     };
 #endif
     auto stepOnePos = [&](SmemSlot &t) SMEM_INLINE -> bool {
+#ifdef BWAOPT_FULL_SA_INDEX
+        if (t.phase == PH_PREFIX_P1) {
+            const auto candidate = full->seed_interval(t.j);
+            t.phase = PH_FWD;
+#if SMEM_HAVE_SHORT_PARENT
+            if constexpr (defer) t.phase = PH_FWD_SHORT;
+#endif
+            t.j = t.x + 1;
+            if (candidate.size >= uint64_t(t.minIntv)) {
+                t.smem.k = candidate.k; t.smem.l = candidate.l; t.smem.s = candidate.size;
+                t.smem.n = t.x + prefix_width - 1;
+                t.j = t.nextX = t.x + prefix_width;
+            }
+            return fwdPrepare(t);
+        }
+#endif
 #ifdef BWAOPT_P2_PIVOT_PILOT
         if constexpr (pivot_build) {
             if (t.phase >= PIVOT_LEFT && t.phase <= PIVOT_RIGHT) return pivot_step(t);
@@ -1357,8 +1598,11 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             if (t.j < t.len) {
                 t.nextX = t.j + 1;
                 if (q[t.j] < 4) {
-                    PF_LINE(cp, t.smem.l);
-                    PF_LINE(cp, t.smem.l + t.smem.s);
+#ifdef BWAOPT_FULL_SA_INDEX
+                    if (full && full_pair_matches(t.forward_pair, t.smem, 3 - q[t.j], true)) return false;
+#endif
+                    prefetchRank(t.smem.l);
+                    prefetchRank(t.smem.l + t.smem.s);
                     return false;
                 }
             }
@@ -1394,13 +1638,24 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
                 if (a < 4) {
                     t.smem.rid = t.rid;
                     t.smem.m = t.x;
+#ifdef BWAOPT_FULL_SA_INDEX
+                    t.forward_pair.valid = false;
+                    uint32_t prefix_code;
+                    if (full && minSeedLen >= int(prefix_width) && t.len - t.x >= int(prefix_width) &&
+                        full_prefix_code(q + t.x, prefix_width, prefix_code)) {
+                        t.phase = PH_PREFIX_SEED;
+                        t.j = prefix_code;
+                        full->prefetch_seed(prefix_code);
+                        return false;
+                    }
+#endif
 #ifdef BWAOPT_PASS3_TABLE
                     if constexpr (KIND == KIND_SEED && TABLE_K != 0) {
                         uint32_t code;
                         if (t.len - t.x >= TABLE_K && pass3_code<TABLE_K>(q + t.x, code)) {
                             t.phase = PH_SEED_TABLE;
                             t.j = code;  // Native next position is restored after the lookup.
-                            _mm_prefetch((const char *)(pass3_table + code), _MM_HINT_T0);
+                            prefetchShort(code);
                             return false;
                         }
                     }
@@ -1432,7 +1687,13 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         smem_.k = t.smem.l;
         smem_.l = t.smem.k;
         SMEM newSmem_;
-        BWD_EXT_INLINE(newSmem_, smem_, 3 - a);
+#ifdef BWAOPT_FULL_SA_INDEX
+        if (full) {
+            const int next = j + 1 < t.len && q[j + 1] < 4 ? 3 - q[j + 1] : -1;
+            newSmem_ = fullExtend(smem_, 3 - a, next, t.forward_pair);
+        } else
+#endif
+            BWD_EXT_INLINE(newSmem_, smem_, 3 - a);
         SMEM newSmem = newSmem_;
         newSmem.k = newSmem_.l;
         newSmem.l = newSmem_.k;
@@ -1448,15 +1709,39 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         return seedPrepare(t);
     };
     auto stepSeed = [&](SmemSlot &t) SMEM_INLINE -> bool {
+#ifdef BWAOPT_FULL_SA_INDEX
+        if (t.phase == PH_PREFIX_SEED) {
+            const auto entry = full->seed_interval(t.j);
+            t.phase = PH_FWD;
+            t.smem.k = entry.k; t.smem.l = entry.l; t.smem.s = entry.size;
+            t.nextX = t.x + prefix_width;
+            t.smem.n = t.nextX - 1;
+            t.j = t.nextX;
+            // Stock never tests termination on the initial single base.
+            if (prefix_width > 1 && minSeedLen == int(prefix_width) && t.smem.s < t.minIntv) {
+                if (t.smem.s > 0) t.out->push_back(t.smem);
+                t.j = t.len;
+            }
+            return seedPrepare(t);
+        }
+#endif
 #ifdef BWAOPT_PASS3_TABLE
         if constexpr (KIND == KIND_SEED && TABLE_K != 0) {
             if (t.phase == PH_SEED_TABLE) {
-                const Pass3Entry &entry = pass3_table[t.j];
                 t.phase = PH_FWD;
+#ifdef BWAOPT_FULL_SA_INDEX
+                if (!pass3_table && full) {
+                    const auto entry = full->seed_interval(t.j);
+                    t.smem.k = entry.k; t.smem.l = entry.l; t.smem.s = entry.size;
+                } else
+#endif
+                {
+                const Pass3Entry &entry = pass3_table[t.j];
                 t.smem.k = entry.start_low_width & pass3_mask;
                 t.smem.l = entry.opposite_high_width & pass3_mask;
                 t.smem.s = (entry.start_low_width >> 40) |
                     ((entry.opposite_high_width >> 40) << 24);
+                }
                 t.nextX = t.x + TABLE_K;
                 t.smem.n = t.nextX - 1;
                 t.j = t.nextX;
@@ -1545,8 +1830,11 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         return true;
     };
 
-    auto repeatExtend = [&](SMEM interval, int base) {
+    auto repeatExtend = [&](SmemSlot &t, SMEM interval, int base, int next_base) {
         STAT(ST_REP_REBUILD, 1);
+#ifdef BWAOPT_FULL_SA_INDEX
+        if (full) return fullExtend(interval, base, next_base, t.repeat_pair);
+#endif
         switch (base) {
             case 0: return bwd_ext_rank<0>(cp, one_hot_mask_array, count, sentinel_index, interval);
             case 1: return bwd_ext_rank<1>(cp, one_hot_mask_array, count, sentinel_index, interval);
@@ -1555,10 +1843,16 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         }
     };
 
-    auto prefetchRepeat = [&](RepeatBuild &job) {
+    auto prefetchRepeat = [&](SmemSlot &t, RepeatBuild &job) {
+#ifdef BWAOPT_FULL_SA_INDEX
+        if (full) {
+            const unsigned base = enc_qdb[t.offset + job.next];
+            if (full_pair_matches(t.repeat_pair, job.node.interval, job.forward ? 3 - base : base)) return;
+        }
+#endif
         // A forward edge stores the reverse-complement interval while it runs.
-        PF_LINE(cp, job.node.interval.k);
-        PF_LINE(cp, job.node.interval.k + job.node.interval.s);
+        prefetchRank(job.node.interval.k);
+        prefetchRank(job.node.interval.k + job.node.interval.s);
     };
 
     // An output subtree reuses the exact interval for the intersection of
@@ -1586,7 +1880,7 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             job.forward = false;
             node.first = mid + 1;
         }
-        prefetchRepeat(job);
+        prefetchRepeat(t, job);
         return false;
     };
 
@@ -1620,20 +1914,27 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
 #endif
         if (job.next > job.end) return scheduleRepeatChild(t, job);
         std::swap(job.node.interval.k, job.node.interval.l);
-        prefetchRepeat(job);
+        prefetchRepeat(t, job);
         return false;
     };
 
     auto stepRepeat = [&](SmemSlot &t) -> bool {
         RepeatBuild &job = repeat_builds[t.sid];
         const int base = enc_qdb[t.offset + job.next];
-        job.node.interval = repeatExtend(job.node.interval, job.forward ? 3 - base : base);
+        int next_base = -1;
+#ifdef BWAOPT_FULL_SA_INDEX
+        if (full && job.next != job.end) {
+            const int next = enc_qdb[t.offset + job.next + (job.forward ? 1 : -1)];
+            if (next < 4) next_base = job.forward ? 3 - next : next;
+        }
+#endif
+        job.node.interval = repeatExtend(t, job.node.interval, job.forward ? 3 - base : base, next_base);
         if (job.next == job.end) {
             if (job.forward) std::swap(job.node.interval.k, job.node.interval.l);
             return scheduleRepeatChild(t, job);
         }
         job.next += job.forward ? 1 : -1;
-        prefetchRepeat(job);
+        prefetchRepeat(t, job);
         return false;
     };
 
@@ -1928,7 +2229,7 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
 #if SMEM_HAVE_SHORT_PARENT
 #define SMEM_SHORT_PARENT_DISPATCH(KIND_, TABLE_, REPEAT_, ...)     \
     if constexpr (KIND_ != KIND_SEED) {                             \
-        if (pass3_table && short_parent_enabled(count, pass3_k, minSeedLen, max_readlength)) { \
+        if (HAVE_INTERNAL_TABLE && short_parent_enabled(count, pass3_k, minSeedLen, max_readlength)) { \
             SMEM_RANK_DISPATCH(KIND_, short_word, REPEAT_, __VA_ARGS__); \
             break;                                                  \
         }                                                           \
@@ -2009,7 +2310,7 @@ int64_t FMI_search::bwtSeedStrategyBatched(const uint8_t *enc_qdb,
         if (seq_[i].l_seq > max_readlength) max_readlength = seq_[i].l_seq;
     int64_t n = 0;
 #ifdef BWAOPT_PASS3_TABLE
-    if (pass3_table && minSeedLen >= pass3_k) {
+    if (HAVE_INTERNAL_TABLE && minSeedLen >= pass3_k) {
         const auto run = [&](auto table_k) {
             constexpr int width = decltype(table_k)::value;
             SMEM_DISPATCH(KIND_SEED, width, false, enc_qdb, NULL, max_intv_array, NULL,

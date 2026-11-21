@@ -7,31 +7,50 @@ usage() {
     cat <<'HELP'
 Usage: tools/nubwa index [-p PREFIX] REFERENCE.fa
        tools/nubwa mem [OPTIONS] INDEX_PREFIX READS.fq[.gz] [MATES.fq[.gz]]
-       tools/nubwa prepare INDEX_PREFIX SIDECAR_DIR SCRATCH_DIR SCRATCH_BYTES [WORKERS]
+       tools/nubwa prepare INDEX_PREFIX SIDECAR_DIR SCRATCH_DIR SCRATCH_BYTES [WORKERS] [--seed-table-k K]
        tools/nubwa version
 
 Set NUBWA_SIDECARS to a prepared directory for mem. Set NUBWA_BIN to select
 another built bwa-mem2 executable.
+The full index uses K=14 by default (supported range: 1..14). Smaller genomes
+usually benefit from a smaller prefix table; K=10 uses 16 MiB, K=14 uses 4 GiB.
+K changes the acceleration table, not the minimum seed length or sensitivity.
 HELP
 }
 
 prepare() {
-    if [[ $# -lt 4 || $# -gt 5 || ! $4 =~ ^[1-9][0-9]*$ || ! ${5:-4} =~ ^[1-8]$ ]]; then
+    if [[ $# -lt 4 || ! $4 =~ ^[1-9][0-9]*$ ]]; then
         usage >&2
         return 2
     fi
-    local index=$1 output=$2 scratch=$3 limit=$4 workers=${5:-4}
+    local index=$1 output=$2 scratch=$3 limit=$4 workers=4 seed_k=14
+    shift 4
+    if [[ $# -gt 0 && $1 != --seed-table-k ]]; then
+        workers=$1
+        shift
+    fi
+    if [[ $# -gt 0 ]]; then
+        if [[ $# -ne 2 || $1 != --seed-table-k || ! $2 =~ ^([1-9]|1[0-4])$ ]]; then
+            usage >&2
+            return 2
+        fi
+        seed_k=$2
+    fi
+    if [[ ! $workers =~ ^[1-8]$ ]]; then
+        usage >&2
+        return 2
+    fi
     if [[ ! -d $(dirname -- "$output") || -e $output || -L $output || ! -d $scratch ]]; then
         echo "nubwa: use a new sidecar directory and an existing scratch directory" >&2
         return 2
     fi
-    if [[ ! -x $tools/nubwa-text-sa || ! -x $tools/nubwa-repeat-prefix ]]; then
+    if [[ ! -x $tools/nubwa-full-index || ! -x $tools/nubwa-repeat-prefix ]]; then
         echo "nubwa: run 'make sidecars' before preparing sidecars" >&2
         return 2
     fi
     sidecar_stage=$(mktemp -d -- "$(dirname -- "$output")/.nubwa-sidecars.XXXXXX")
     trap 'rm -rf -- "$sidecar_stage"' EXIT
-    "$tools/nubwa-text-sa" "$index" "$sidecar_stage/reference.text-sa" "$workers"
+    "$tools/nubwa-full-index" "$index" "$sidecar_stage/reference.full-index" --seed-table-k "$seed_k"
     "$tools/nubwa-repeat-prefix" "$index" "$sidecar_stage/reference.repeat-prefix" "$scratch" 24 "$workers" "$limit" \
         --mmap-receipt "$sidecar_stage/reference.repeat-prefix.mmap"
     "$tools/nubwa-repeat-prefix" --witness-binding "$index" "$sidecar_stage/reference.cross-witness"
@@ -68,14 +87,22 @@ if [[ $1 == mem ]]; then
         BWAOPT_RESCUE_QUERY_FAMILY=1 BWAOPT_RESCUE_REVERSE_BAND=1 BWAOPT_RESCUE_ORIENTATION_SCAN=1
     )
     if [[ -n ${NUBWA_SIDECARS:-} ]]; then
-        for sidecar in text-sa repeat-prefix repeat-prefix.mmap cross-witness; do
+        for sidecar in repeat-prefix repeat-prefix.mmap cross-witness; do
             if [[ ! -r $NUBWA_SIDECARS/reference.$sidecar ]]; then
                 echo "nubwa: missing $NUBWA_SIDECARS/reference.$sidecar" >&2
                 exit 2
             fi
         done
+        if [[ -r $NUBWA_SIDECARS/reference.full-index ]]; then
+            defaults+=("BWAOPT_FULL_INDEX=$NUBWA_SIDECARS/reference.full-index")
+        elif [[ -r $NUBWA_SIDECARS/reference.text-sa ]]; then
+            # Existing bundles remain readable for comparison and migration.
+            defaults+=("BWAOPT_TEXT_SA=$NUBWA_SIDECARS/reference.text-sa")
+        else
+            echo "nubwa: missing $NUBWA_SIDECARS/reference.full-index" >&2
+            exit 2
+        fi
         defaults+=(
-            "BWAOPT_TEXT_SA=$NUBWA_SIDECARS/reference.text-sa"
             "BWAOPT_REPEAT_PREFIX=$NUBWA_SIDECARS/reference.repeat-prefix"
             "BWAOPT_REPEAT_PREFIX_MMAP=$NUBWA_SIDECARS/reference.repeat-prefix.mmap"
             "BWAOPT_CROSS_WITNESS=$NUBWA_SIDECARS/reference.cross-witness"
@@ -83,7 +110,7 @@ if [[ $1 == mem ]]; then
     fi
     for setting in "${defaults[@]}"; do
         name=${setting%%=*}
-        if [[ ! -v $name ]]; then export "$setting"; fi
+        if [[ -z ${!name+x} ]]; then export "$setting"; fi
     done
 fi
 

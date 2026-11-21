@@ -10,11 +10,11 @@ NuBWA accelerates SMEM search by interleaving independent FM-index operations, a
 
 ## Prepare a reference
 
-The standard index is enough for alignment. For the fastest paths, the `prepare` command builds four additional files from an existing index.
+The standard index is enough for alignment. The `prepare` command builds four additional files from an existing index. New bundles use the full-SA backend; existing text-SA bundles remain readable. See [Uncompressed Suffix Array](UNCOMPRESSED_SUFFIX_ARRAY.md) for its memory budget and validation limits.
 
 | File | Purpose |
 | --- | --- |
-| `reference.text-sa` | Stride-8 samples used for suffix-array coordinate lookup |
+| `reference.full-index` | Packed full SA, two-base rank, and configurable K-mer table |
 | `reference.repeat-prefix` | Capped repeat lengths used during seeding |
 | `reference.repeat-prefix.mmap` | Receipt for the annotation produced by the builder |
 | `reference.cross-witness` | Binding of the verified indexed text to its FM-index |
@@ -27,9 +27,9 @@ NUBWA_SIDECARS=reference-sidecars ./tools/nubwa mem -t 16 \
     reference.fa reads_R1.fq.gz reads_R2.fq.gz > alignments.sam
 ```
 
-The arguments after the index prefix are a new output directory, an existing scratch directory, a byte limit for the repeat-prefix spool, and an optional worker count from 1 to 8. The example allows 60 GB of scratch for a GRCh38-sized index. Smaller indexes need less. The builder checks available space before spooling, needs additional room for final sidecars, and publishes the bundle only after all builders succeed. The text-SA builder reads the compressed BWT and stock SA samples into memory while building its arrays. Prepare the sidecars on a machine with enough memory for the index and construction buffers.
+The arguments after the index prefix are a new output directory, an existing scratch directory, a byte limit for the repeat-prefix spool, and an optional worker count from 1 to 8. The example allows 60 GB of scratch for a GRCh38-sized index. Smaller indexes need less. The builder checks available space before spooling, needs additional room for final sidecars, and publishes the bundle only after all builders succeed. The full-index builder reads legacy checkpoints and stock SA samples while building its packed arrays. `--seed-table-k K` selects K in 1..14, with default 14; a small genome may use 10 or less. Each increment quadruples the table size: K10 is 16 MiB, K14 is 4 GiB. The parameter changes acceleration, not seeding sensitivity. Prepare the sidecars on a machine with enough memory for the index and construction buffers.
 
-Keep the reference index and sidecars immutable while mapping. Sidecars bind to the files they were generated against, including filesystem identity. Rebuild them after replacing or copying the index or sidecar files. If an index binding or mmap check fails, the mapper logs its fallback to a validated or standard index path. Linux systems with `MADV_POPULATE_READ` can use the mapped repeat annotation, and others use the copied annotation.
+Keep the reference index and sidecars immutable while mapping. Sidecars bind to the files they were generated against, including filesystem identity. Rebuild them after replacing or copying the index or sidecar files. An explicitly requested full index with an invalid binding or payload is rejected. Older optional text-SA/repeat mmap paths retain their validated fallback behavior. Linux systems with `MADV_POPULATE_READ` can use the mapped repeat annotation, and others use the copied annotation.
 
 ## SAM compatibility
 
