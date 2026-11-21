@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
-# Build test/bsw/bsw_test: the reference BandedPairWiseSW and the one in src/,
-# linked side by side.  The reference is stock (upstream 97978f9, from git) with
-# F[ncol] zeroed in the AVX-512 16-bit kernel, as in build/stock-z (the
-# test oracle); stock-z writes
-# "j <= ncol", here an explicit store (no int16 wrap at ncol = 32767).
+# Link the stock and NuBWA BandedPairWiseSW implementations for comparison.
+# The stock test oracle explicitly zeroes F[ncol] without an int16 loop overflow.
 # Usage: test/bsw/build.sh [outdir]   (default: test/bsw/build)
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)

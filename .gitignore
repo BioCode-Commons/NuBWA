@@ -9,3 +9,8 @@ __pycache__/
 /bwa-mem2.*
 /tools/nubwa-text-sa
 /tools/nubwa-repeat-prefix
+/test/bwt_seed_strategy_test
+/test/fmi_test
+/test/sa2ref_test
+/test/xeonbsw
+/test/bsw/build/

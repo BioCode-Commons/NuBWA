@@ -34,13 +34,13 @@ CXXFLAGS += -std=c++17 -O2 -fopenmp -fpermissive -mavx512bw
 CPPFLAGS += -DENABLE_PREFETCH -DV17=1 -DMATE_SORT=0 -DSAIS=1 -I../src -I../ext/safestringlib/include
 LDLIBS += ../libbwa.a ../ext/safestringlib/libsafestring.a -lz -lpthread -lm
 
-PROGRAMS := fmi_test smem2_test bwt_seed_strategy_test sa2ref_test xeonbsw
+PROGRAMS := fmi_test bwt_seed_strategy_test sa2ref_test xeonbsw
 
 .DEFAULT_GOAL := all
 .PHONY: all clean
 all: $(PROGRAMS)
 
-%: %.o ../libbwa.a ../ext/safestringlib/libsafestring.a
+$(filter-out xeonbsw,$(PROGRAMS)): %: %.o ../libbwa.a ../ext/safestringlib/libsafestring.a
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
 
 xeonbsw: main_banded.o ../libbwa.a ../ext/safestringlib/libsafestring.a
