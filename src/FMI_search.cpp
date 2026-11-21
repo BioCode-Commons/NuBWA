@@ -97,6 +97,13 @@ void FMI_search::release_checkpoints(bool during_aln)
 {
     if (!cp_occ) return;
     CP_OCC *checkpoints = cp_occ;
+    if (index_checkpoint_labels()) {
+        const size_t bytes = sizeof(CP_OCC) * ((reference_seq_len >> CP_SHIFT) + 1);
+        std::fprintf(stderr, "[CP-THP] stage=before_release pid=%ld base=%p bytes=%zu rounded=%zu "
+                     "time_ns=%llu release_phase=%s\n",
+                     long(getpid()), static_cast<void *>(checkpoints), bytes, index_rounded_bytes(bytes),
+                     static_cast<unsigned long long>(index_checkpoint_label_clock()), during_aln ? "aln" : "normal");
+    }
     cp_occ = nullptr;
     teardown::release(checkpoints, "cp_occ", during_aln ? "aln" : "normal");
 }
@@ -562,7 +569,8 @@ void FMI_search::load_index(int nthreads)
         exit(EXIT_FAILURE);
     }
 
-    index_read(cpstream, cp_occ, sizeof(CP_OCC) * cp_occ_size, nthreads);
+    index_read(cpstream, cp_occ, sizeof(CP_OCC) * cp_occ_size, nthreads,
+               index_default_max_fault_ns, IndexReadRole::checkpoints);
     int64_t ii = 0;
     for(ii = 0; ii < 5; ii++)// update read count structure
     {

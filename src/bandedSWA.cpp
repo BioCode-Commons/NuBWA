@@ -1979,6 +1979,56 @@ inline void sortPairsId(SeqPair *pairArray, int32_t first, int32_t count,
         pairArray[i] = tempArray[i];
 }
 
+#ifdef BWAOPT_NATIVE8_GEOMETRY_PILOT
+#include <type_traits>
+
+namespace {
+bool native8_app_enabled()
+{
+    static const bool enabled = [] {
+        const char *value = getenv("BWAOPT_NATIVE8_GEOMETRY");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+
+// A translation-unit-local view of the original object and its scratch.
+struct Native8Geometry {
+    BandedPairWiseSW &stock;
+    int8_t *F8_, *H8_, *H8__;
+    int8_t w_match, w_mismatch, w_ambig, w_open, w_extend;
+    int o_del, e_del, o_ins, e_ins;
+
+    __attribute__((noipa))
+    void smithWaterman512_8_geometry(uint8_t *seq1SoA, uint8_t *seq2SoA,
+                                    uint8_t nrow, uint8_t ncol, SeqPair *p,
+                                    uint8_t *h0, uint16_t tid, int32_t numPairs,
+                                    int zdrop, int32_t w, uint8_t *qlen, uint8_t *myband,
+                                    unsigned geometry_mode);
+};
+
+#ifdef BWAOPT_NATIVE8_GEOMETRY_DIAGNOSTIC
+enum class Native8Route { off, admitted, fallback };
+thread_local Native8Route native8_app_route;
+
+void native8_app_fields(const SeqPair *p, int physical, int real, int nrow, int ncol, int width)
+{
+    const char *route = native8_app_route == Native8Route::admitted ? "admit" :
+                        native8_app_route == Native8Route::fallback ? "fallback" : "off";
+    flockfile(stderr);
+    fprintf(stderr, "[NATIVE8-GEOMETRY] route=%s physical=%d real=%d R=%d Q=%d w=%d",
+            route, physical, real, nrow, ncol, width);
+    for (int lane = 0; lane < physical; ++lane) {
+        const auto &x = p[lane];
+        fprintf(stderr, " %d,%d,%d,%d,%d,%d", x.score, x.tle, x.gtle, x.qle, x.gscore, x.max_off);
+    }
+    fputc('\n', stderr);
+    funlockfile(stderr);
+}
+#endif
+}
+
+#endif
 // ____________________________ AVX512 - getScore() _______________________________________
 #define PFD8 5
 void BandedPairWiseSW::getScores8(SeqPair *pairArray,
@@ -2068,6 +2118,9 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
     st3 = ___rdtsc();
 #endif
 
+#ifdef BWAOPT_NATIVE8_GEOMETRY_PILOT
+    const bool native8_geometry_enabled = native8_app_enabled();
+#endif
     int eb = end_bonus;
 //#pragma omp parallel num_threads(numThreads)
     {
@@ -2215,6 +2268,27 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
                 }
             }
 
+#ifdef BWAOPT_NATIVE8_GEOMETRY_PILOT
+#ifdef BWAOPT_NATIVE8_GEOMETRY_DIAGNOSTIC
+            native8_app_route = native8_geometry_enabled ? Native8Route::fallback : Native8Route::off;
+#endif
+            if (native8_geometry_enabled) {
+                Native8Geometry view{*this, F8_, H8_, H8__, w_match, w_mismatch, w_ambig, w_open, w_extend,
+                                     o_del, e_del, o_ins, e_ins};
+                view.smithWaterman512_8_geometry(mySeq1SoA,
+                                   mySeq2SoA,
+                                   maxLen1,
+                                   maxLen2,
+                                   pairArray + i,
+                                   h0,
+                                   tid,
+                                   numPairs,
+                                   zdrop,
+                                   bsize,
+                                   qlen,
+                                   myband, 7);
+            } else
+#endif
             smithWaterman512_8(mySeq1SoA,
                                mySeq2SoA,
                                maxLen1,
@@ -2227,6 +2301,12 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
                                bsize,
                                qlen,
                                myband);
+#ifdef BWAOPT_NATIVE8_GEOMETRY_PILOT
+#ifdef BWAOPT_NATIVE8_GEOMETRY_DIAGNOSTIC
+            const int real = nend - i < SIMD_WIDTH8 ? nend - i : SIMD_WIDTH8;
+            native8_app_fields(pairArray + i, SIMD_WIDTH8, real, maxLen1, maxLen2, bsize);
+#endif
+#endif
         }
     }
 
@@ -2759,6 +2839,601 @@ void BandedPairWiseSW::smithWaterman512_8(uint8_t seq1SoA[],
     
     return;
 }
+#ifdef BWAOPT_NATIVE8_GEOMETRY_PILOT
+#include "native8_geometry.h"
+
+template <int SUB, bool GS, bool OCCUPANCY, bool TRIM>
+static inline __attribute__((always_inline))
+void bsw8_fresh_cols(Bsw8FreshRow &r, int8_t *H_h, int8_t *F, const uint8_t *seq2SoA, int jb, int je)
+{
+    const __m512i one = _mm512_set1_epi8(1);
+    const __m512i zero = _mm512_setzero_si512();
+    __m512i jv = r.jv, e11 = r.e11, h10m = r.h10m, maxRS1 = r.maxRS1, y1 = r.y1;
+    __m512i gscore = r.gscore, max_ie = r.max_ie;
+    __mmask64 lehead = r.lehead, incur = r.incur;
+    __m512i first, last;
+    if constexpr (OCCUPANCY) { first = r.first; last = r.last; }
+    for (int j = jb; j < je; j++)
+    {
+        __m512i s2  = _mm512_load_si512((__m512i *)(seq2SoA + j * SIMD_WIDTH8));
+        __m512i j1  = _mm512_add_epi8(jv, one);
+        __mmask64 lehn   = _mm512_cmple_epi8_mask(r.head, j1);
+        __mmask64 innext = _mm512_mask_cmple_epi8_mask(lehn, j1, r.tail);
+        __mmask64 inb    = _mm512_mask_cmple_epi8_mask(lehead, j1, r.tail);
+        const auto *hp = H_h + j * SIMD_WIDTH8;
+        const auto *fp = F + j * SIMD_WIDTH8;
+        const __m512i h00 = TRIM ? _mm512_maskz_loadu_epi8(inb, hp) : _mm512_load_si512(hp);
+        const __m512i f11 = TRIM ? _mm512_maskz_loadu_epi8(inb, fp) : _mm512_load_si512(fp);
+        __mmask64 nz     = _mm512_test_epi8_mask(h00, h00);
+        __m512i m11, e_new, f21;
+        if (SUB == 2) {
+            __mmask64 c = _mm512_cmpeq_epi8_mask(r.s10, s2);
+            __m512i sbt = _mm512_mask_blend_epi8(c, r.mismatch_s, r.match_s);
+            c = _mm512_movepi8_mask(_mm512_max_epu8(r.s10, s2));
+            sbt = _mm512_mask_blend_epi8(c, sbt, r.ambig_s);
+            m11 = _mm512_maskz_add_epi8(nz, h00, sbt);
+            __m512i t = _mm512_max_epi8(m11, e11);
+            __m512i h11 = _mm512_maskz_max_epi8(innext, t, f11);
+            __m512i val = _mm512_max_epi8(_mm512_sub_epi8(m11, r.oe_ins), zero);
+            e_new = _mm512_max_epi8(val, _mm512_sub_epi8(e11, r.e_ins));
+            val = _mm512_max_epi8(_mm512_sub_epi8(m11, r.oe_del), zero);
+            f21 = _mm512_maskz_max_epi8(incur, val, _mm512_sub_epi8(f11, r.e_del));
+            m11 = h11;  // reuse the name below
+        } else {
+            __m512i a = _mm512_maskz_subs_epu8(nz, h00, r.mis);
+            __mmask64 eqm = nz;
+            if (SUB == 1) {
+                __mmask64 amb = r.ramb | _mm512_movepi8_mask(s2);
+                a = _mm512_mask_subs_epu8(a, nz & amb, h00, r.ambp);
+                eqm = nz & ~amb;
+            }
+            __mmask64 eq = _mm512_mask_cmpeq_epi8_mask(eqm, r.s10, s2);
+            __m512i mc = _mm512_mask_add_epi8(a, eq, h00, r.match);
+            __m512i t = _mm512_max_epi8(mc, e11);
+            m11 = _mm512_maskz_max_epi8(innext, t, f11);   // h11, zeroed outside in(j+1)
+            __m512i mo = _mm512_subs_epu8(mc, r.oe_ins);
+            e_new = _mm512_max_epu8(mo, _mm512_subs_epu8(e11, r.e_ins));
+            f21 = _mm512_maskz_max_epu8(incur, mo, _mm512_subs_epu8(f11, r.e_del));
+        }
+        __m512i h11 = m11;
+#ifdef NATIVE8_AUDIT
+        native8_cell(j, h00, f11, h10m, f21, h11);
+#endif
+        e11 = e_new;
+        _mm512_store_si512((__m512i *)(F + j * SIMD_WIDTH8), f21);
+        _mm512_store_si512((__m512i *)(H_h + j * SIMD_WIDTH8), h10m);
+        if constexpr (OCCUPANCY) {
+            const auto stored = _mm512_or_si512(h10m, f21);
+            const auto occupied = _mm512_test_epi8_mask(stored, stored);
+            asm("vpminsb %[column], %[first], %[first]%{%[occupied]%}\n\t"
+                "vmovdqu8 %[column], %[last]%{%[occupied]%}"
+                : [first] "+&v"(first), [last] "+&v"(last)
+                : [column] "v"(j1), [occupied] "Yk"(occupied));
+        }
+        // maxRS1 only through a masked max (short dependency chain); the
+        // compare that moves y1 uses the previous maxRS1.
+        __mmask64 upd = _mm512_mask_cmpge_epi8_mask(inb, h11, maxRS1);
+        y1 = _mm512_mask_mov_epi8(y1, upd, j1);
+        maxRS1 = _mm512_mask_max_epi8(maxRS1, inb, maxRS1, h11);
+        if (GS) {
+            __mmask64 g = _mm512_mask_cmpeq_epi8_mask(r.mex0, j1, r.qlen);
+            g = _mm512_mask_cmple_epi8_mask(g, j1, r.tail);
+            __mmask64 gt = _mm512_mask_cmpgt_epi8_mask(g, gscore, h11);
+            max_ie = _mm512_mask_mov_epi8(max_ie, g & ~gt, r.i1);
+            gscore = _mm512_mask_max_epi8(gscore, g, gscore, h11);
+        }
+        h10m = h11; lehead = lehn; incur = innext; jv = j1;
+    }
+    r.jv = jv; r.e11 = e11; r.h10m = h10m; r.maxRS1 = maxRS1; r.y1 = y1;
+    if constexpr (OCCUPANCY) { r.first = first; r.last = last; }
+    r.gscore = gscore; r.max_ie = max_ie; r.lehead = lehead; r.incur = incur;
+}
+
+#include "native8_segments.h"
+
+void Native8Geometry::smithWaterman512_8_geometry(uint8_t seq1SoA[],
+                                          uint8_t seq2SoA[],
+                                          uint8_t nrow,
+                                          uint8_t ncol,
+                                          SeqPair *p,
+                                          uint8_t h0[],
+                                          uint16_t tid,
+                                          int32_t numPairs,
+                                          int zdrop,
+                                          int32_t w,
+                                          uint8_t qlen[],
+                                          uint8_t myband[], unsigned geometry_mode)
+{
+    const auto fallback = [&] {
+#ifdef NATIVE8_AUDIT
+        native8_count("fallback_groups", 1);
+#endif
+        stock.smithWaterman512_8(seq1SoA, seq2SoA, nrow, ncol, p, h0, tid, numPairs, zdrop, w, qlen, myband);
+    };
+    if (this->o_ins + this->e_ins != this->o_del + this->e_del ||
+        nrow > 127 || ncol > 127 || w < 0 || w > 127) {
+        fallback();
+        return;
+    }
+    const bool occupancy = geometry_mode & 1;
+    const bool gather = geometry_mode & 2;
+    const bool fuse_trim = geometry_mode & 4;
+    __m512i match512     = _mm512_set1_epi8(this->w_match);
+    __m512i mismatch512  = _mm512_set1_epi8(this->w_mismatch);
+    __m512i gapOpen512   = _mm512_set1_epi8(this->w_open);
+    __m512i gapExtend512 = _mm512_set1_epi8(this->w_extend);
+    __m512i gapOE512     = _mm512_set1_epi8(this->w_open + this->w_extend);
+    __m512i w_ambig_512  = _mm512_set1_epi8(this->w_ambig); // ambig penalty
+    __m512i five512      = _mm512_set1_epi8(5);
+
+    __m512i e_del512    = _mm512_set1_epi8(this->e_del);
+    __m512i oe_del512   = _mm512_set1_epi8(this->o_del + this->e_del);
+    __m512i e_ins512    = _mm512_set1_epi8(this->e_ins);
+    __m512i oe_ins512   = _mm512_set1_epi8(this->o_ins + this->e_ins);
+
+    int8_t  *F   = F8_ + tid * SIMD_WIDTH8 * MAX_SEQ_LEN8;
+    int8_t  *H_h = H8_ + tid * SIMD_WIDTH8 * MAX_SEQ_LEN8;
+    int8_t  *H_v = H8__ + tid * SIMD_WIDTH8 * MAX_SEQ_LEN8;
+
+    int lane = 0;
+
+    int8_t lowInitValue = LOW_INIT_VALUE;
+    int16_t i, j;
+
+    alignas(64) uint8_t tlen[SIMD_WIDTH8];
+    uint8_t tail[SIMD_WIDTH8] __attribute((aligned(64)));
+    uint8_t head[SIMD_WIDTH8] __attribute((aligned(64)));
+
+    int32_t minq = 10000000;
+    for (int l=0; l<SIMD_WIDTH8; l++) {
+        if (p[l].len1 < 0 || p[l].len1 > nrow || p[l].len2 < 0 || p[l].len2 > ncol) {
+            fallback();
+            return;
+        }
+        tlen[l] = p[l].len1;
+        qlen[l] = p[l].len2;
+        if (p[l].len2 < minq) minq = p[l].len2;
+    }
+    minq -= 1; // for gscore
+
+    __m512i tlen512   = _mm512_load_si512((__m512i *) tlen);
+    __m512i qlen512   = _mm512_load_si512((__m512i *) qlen);
+    __m512i myband512 = _mm512_load_si512((__m512i *) myband);
+    __m512i zero512   = _mm512_setzero_si512();
+    __m512i one512    = _mm512_set1_epi8(1);
+    __m512i two512    = _mm512_set1_epi8(2);
+    __m512i i512_1    = _mm512_set1_epi8(1);
+    __m512i max_ie512 = zero512;
+    __m512i ff512     = _mm512_set1_epi8(0xFF);
+
+    __m512i tail512 = qlen512, head512 = zero512;
+    _mm512_store_si512((__m512i *) head, head512);
+    _mm512_store_si512((__m512i *) tail, tail512);
+
+    __m512i mlen512 = _mm512_add_epi8(qlen512, myband512);
+    mlen512 = _mm512_min_epu8(mlen512, tlen512);
+
+    uint8_t temp[SIMD_WIDTH8]  __attribute((aligned(64)));
+    uint8_t temp1[SIMD_WIDTH8]  __attribute((aligned(64)));
+    uint8_t temp2[SIMD_WIDTH8]  __attribute((aligned(64)));
+    uint8_t temp3[SIMD_WIDTH8]  __attribute((aligned(64)));
+
+    __m512i s00  = _mm512_load_si512((__m512i *)(seq1SoA));
+    __m512i hval = _mm512_load_si512((__m512i *)(H_v));
+    __mmask64 dmask = 0xFFFFFFFFFFFFFFFF;
+
+///////
+    __m512i maxScore512 = hval;
+
+    // Constants of the column loop (bsw8_cols).
+    Bsw8FreshRow r;
+    r.qlen = qlen512;
+    r.match = _mm512_set1_epi8(this->w_match);
+    r.mis = _mm512_set1_epi8(-this->w_mismatch);
+    r.ambp = _mm512_set1_epi8(-this->w_ambig);
+    r.match_s = match512; r.mismatch_s = mismatch512; r.ambig_s = w_ambig_512;
+    r.oe_ins = oe_ins512; r.e_ins = e_ins512; r.oe_del = oe_del512; r.e_del = e_del512;
+    // The fast modes (unsigned saturating arithmetic, see bsw8_cols) equal the stock
+    // signed wrapping arithmetic only if no stock intermediate wraps.  The
+    // parameters must be non-negative and fit the lane type, and:
+    //  - m11 - (o+e) >= -128: m11 >= 1 - mismatch (or 1 - ambig) when h00 > 0;
+    //  - per lane, no value exceeds 127: every H/E/F value is at most the
+    //    largest boundary value that enters the arithmetic (H_h rows 0..ncol,
+    //    H_v rows 0..nrow-1; H_v[nrow] is only stored) plus match times the
+    //    number of matches on a path, at most min(len1, len2) (padding bases
+    //    and N never count as matches).  The boundary rows are taken from
+    //    memory, so a stock wrap during their initialisation is accounted for.
+    // Otherwise the group runs in generic mode, which is the stock arithmetic.
+    bool generic = !(this->w_match >= 0 && this->w_mismatch <= 0 && this->w_ambig <= 0 &&
+                     this->e_ins >= 0 && this->o_ins + this->e_ins >= 0 &&
+                     this->e_del >= 0 && this->o_del + this->e_del >= 0 &&
+                     this->w_match <= 127 && -this->w_mismatch <= 127 && -this->w_ambig <= 127 &&
+                     this->o_ins + this->e_ins <= 127 && this->o_del + this->e_del <= 127 &&
+                     this->e_ins <= 127 && this->e_del <= 127 &&
+                     1 - (-this->w_mismatch) - (this->o_ins + this->e_ins) >= -128 &&
+                     1 - (-this->w_mismatch) - (this->o_del + this->e_del) >= -128 &&
+                     1 - (-this->w_ambig) - (this->o_ins + this->e_ins) >= -128 &&
+                     1 - (-this->w_ambig) - (this->o_del + this->e_del) >= -128);
+    if (!generic)
+    {
+        __m512i m0 = zero512;
+        for (int rr = 0; rr <= ncol; rr++)
+            m0 = _mm512_max_epi8(m0, _mm512_load_si512((__m512i *)(H_h + rr * SIMD_WIDTH8)));
+        for (int rr = 0; rr < nrow; rr++)
+            m0 = _mm512_max_epi8(m0, _mm512_load_si512((__m512i *)(H_v + rr * SIMD_WIDTH8)));
+        int8_t m0a[SIMD_WIDTH8] __attribute__((aligned(64)));
+        _mm512_store_si512((__m512i *) m0a, m0);
+        for (int l = 0; l < SIMD_WIDTH8 && !generic; l++) {
+            int ml = p[l].len1 < p[l].len2 ? p[l].len1 : p[l].len2;
+            if (m0a[l] < 0 || (int64_t)m0a[l] + (int64_t)this->w_match * ml > 127) generic = true;
+        }
+    }
+    if (generic) {
+        fallback();
+        return;
+    }
+#ifdef BWAOPT_NATIVE8_GEOMETRY_DIAGNOSTIC
+    native8_app_route = Native8Route::admitted;
+#endif
+#ifdef NATIVE8_AUDIT
+    native8_count("geometry_groups", 1);
+#endif
+    for(j = 0; j < ncol; j++)
+        _mm512_store_si512((__m512i *)(F + j * SIMD_WIDTH8), zero512);
+    Bsw8QueryEnds query_ends;
+    if (gather) {
+        query_ends.init(qlen, qlen512);
+#ifdef NATIVE8_AUDIT
+        native8_count("distinct_query_lengths",
+                      __builtin_popcountll(query_ends.represented[0]) +
+                      __builtin_popcountll(query_ends.represented[1]));
+#endif
+    }
+    bool qamb = false;  // any ambiguous query base in this group
+    {
+        __m512i acc = zero512;
+        for(j = 0; j < ncol; j++)
+            acc = _mm512_or_si512(acc, _mm512_load_si512((__m512i *)(seq2SoA + j * SIMD_WIDTH8)));
+        qamb = _mm512_movepi8_mask(acc) != 0;
+    }
+
+    __m512i x512       = zero512;
+    __m512i y512       = zero512;
+    __m512i i512       = zero512;
+    __m512i gscore     = _mm512_set1_epi8(-1);
+    __m512i max_off512 = zero512;
+    __m512i exit0      = _mm512_set1_epi8(0xFF);
+    __m512i zdrop512   = _mm512_set1_epi8(zdrop);
+
+    int beg = 0, end = ncol;
+    int nbeg = beg, nend = end;
+
+#if RDT
+    uint64_t tim = __rdtsc();
+#endif
+
+    for(i = 0; i < nrow; i++)
+    {
+        __m512i e11 = zero512;
+        __m512i h00, h11, h10;
+        __m512i s10 = _mm512_load_si512((__m512i *)(seq1SoA + (i + 0) * SIMD_WIDTH8));
+
+        beg = nbeg; end = nend;
+        int pbeg = beg;
+        if (beg < i - w) beg = i - w;
+        if (end > i + w + 1) end = i + w + 1;
+        if (end > ncol) end = ncol;
+
+        h10 = zero512;
+        if (beg == 0)
+            h10 = _mm512_load_si512((__m512i *)(H_v + (i+1) * SIMD_WIDTH8));
+
+        __m512i j512 = zero512;
+        __m512i maxRS1, maxRS2, maxRS3, maxRS4;
+        maxRS1 = zero512;
+
+        __m512i i1_512 = _mm512_set1_epi8(i+1);
+        __m512i y1_512 = zero512;
+
+#if RDT
+        uint64_t tim1 = __rdtsc();
+#endif
+
+#ifdef NATIVE8_AUDIT
+        const auto old_gscore = gscore;
+        const auto old_max_ie = max_ie512;
+        native8_count("rows", 1);
+        native8_count("columns", beg < end ? end - beg : 0);
+#endif
+
+        /* Banding */
+        __m512i i512, cache512, max512;
+        __m512i phead512 = head512, ptail512 = tail512;
+        i512 = _mm512_set1_epi8(i);
+        cache512 = _mm512_sub_epi8(i512, myband512);
+        head512  = _mm512_max_epi8(head512, cache512);
+        cache512 = _mm512_add_epi8(i1_512, myband512);
+        tail512  = _mm512_min_epu8(tail512, cache512);
+        tail512  = _mm512_min_epu8(tail512, qlen512);
+        /* Banding ends */
+
+        // NEW, trimming.
+        __mmask64 cmph = _mm512_cmpeq_epi8_mask(head512, phead512);
+        __mmask64 cmpt = _mm512_cmpeq_epi8_mask(tail512, ptail512);
+        cmph &= cmpt;
+
+        // Same stores as the stock loop (see smithWaterman512_16).
+        int trim_end = beg;
+        if (fuse_trim && cmph != dmask && beg < end &&
+            _mm512_cmpgt_epi8_mask(head512, _mm512_set1_epi8(beg))) {
+            const int max_head = bsw8_max_head(head512);
+            trim_end = max_head < end ? max_head : end;
+#ifdef NATIVE8_AUDIT
+            native8_count("fused_trim_slots", trim_end - beg);
+#endif
+        }
+        if (!fuse_trim && cmph != dmask)
+        {
+            __m512i lv = _mm512_set1_epi8(beg);
+            for (int l = beg; l < end; l++)
+            {
+                __mmask64 le = _mm512_cmple_epi8_mask(head512, lv);
+                if (le == dmask) break;
+#ifdef NATIVE8_AUDIT
+                native8_count("old_trim_slots", 1);
+#endif
+                __m512i l1 = _mm512_add_epi8(lv, one512);
+                __mmask64 clr = _knot_mask64(_mm512_mask_cmple_epi8_mask(le, l1, tail512));
+                _mm512_mask_storeu_epi8(F + l * SIMD_WIDTH8, clr, zero512);
+                _mm512_mask_storeu_epi8(H_h + l * SIMD_WIDTH8, clr, zero512);
+                lv = l1;
+            }
+        }
+
+#if RDT
+        prof[DP3][0] += __rdtsc() - tim1;
+#endif
+
+        // beg = nbeg; end = nend;
+        __mmask64 cmp512_1 = _mm512_cmpgt_epi8_mask(i1_512, tlen512);
+
+        /* Updating row exit status */
+        __mmask64 cmpim = _mm512_cmpgt_epi8_mask(i1_512, mlen512);
+        __mmask64 cmpht = _mm512_cmpeq_epi8_mask(tail512, head512);
+        cmpim = cmpim | cmpht;
+        // NEW
+        cmpht = _mm512_cmpgt_epi8_mask(head512, tail512);
+        cmpim = cmpim |  cmpht;
+
+        exit0 = _mm512_mask_blend_epi8(cmpim, exit0, zero512);
+
+#if RDT
+        tim1 = __rdtsc();
+#endif
+
+        {
+            // Column loop: see bsw16_cols / bsw8_cols.
+            r.s10 = s10; r.head = head512; r.tail = tail512; r.i1 = i1_512;
+            r.ramb = _mm512_movepi8_mask(s10);
+            r.mex0 = _mm512_movepi8_mask(exit0);
+            r.jv = _mm512_set1_epi8(beg);
+            r.lehead = _mm512_cmple_epi8_mask(head512, r.jv);
+            r.incur = _mm512_mask_cmple_epi8_mask(r.lehead, r.jv, tail512);
+            r.h10m = _mm512_maskz_mov_epi8(r.incur, h10);
+            r.e11 = zero512; r.maxRS1 = maxRS1; r.y1 = y1_512;
+            r.gscore = gscore; r.max_ie = max_ie512;
+            int jg = minq < beg ? beg : (minq > end ? end : minq);
+#ifdef NATIVE8_AUDIT
+            if (!gather && jg < end) native8_count("old_query_slots", end - jg);
+#endif
+            if (occupancy) {
+                // Use j+1 so the old j vector can die before the recurrence body.
+                // A first-column sentinel of 128 is unavailable to signed min.
+                r.first = _mm512_set1_epi8(end < 127 ? end + 1 : end);
+                r.last = _mm512_set1_epi8(beg);
+#ifdef NATIVE8_AUDIT
+                native8_count("occupancy_slots", beg < end ? end - beg : 0);
+#endif
+            }
+            const auto run = [&](auto sub) {
+                constexpr int SUB = decltype(sub)::value;
+                if (occupancy) {
+                    if (gather) bsw8_fresh_row<SUB, true, true>(r, H_h, F, seq2SoA, beg, jg, end, trim_end);
+                    else bsw8_fresh_row<SUB, true, false>(r, H_h, F, seq2SoA, beg, jg, end, trim_end);
+                } else if (gather) {
+                    bsw8_fresh_row<SUB, false, true>(r, H_h, F, seq2SoA, beg, jg, end, trim_end);
+                } else {
+                    bsw8_fresh_row<SUB, false, false>(r, H_h, F, seq2SoA, beg, jg, end, trim_end);
+                }
+            };
+            const bool ambiguous = qamb || r.ramb;
+#ifdef NATIVE8_AUDIT
+            if (beg < end)
+                native8_count(ambiguous ? "ambiguous_rows" : "canonical_rows", 1);
+#endif
+            if (ambiguous) run(std::integral_constant<int, 1>{});
+            else run(std::integral_constant<int, 0>{});
+            maxRS1 = r.maxRS1; y1_512 = r.y1;
+            j = beg < end ? end : beg;
+            _mm512_store_si512((__m512i *)(H_h + j * SIMD_WIDTH8), r.h10m);
+            _mm512_store_si512((__m512i *)(F + j * SIMD_WIDTH8), zero512);
+            if (gather) query_ends.update(r, H_h, beg, end);
+            gscore = r.gscore; max_ie512 = r.max_ie;
+        }
+
+        /* exit due to zero score by a row */
+        __mmask64 cval = dmask;
+        __m512i bmaxScore512 = maxScore512;
+        __mmask64 tmp = _mm512_cmpeq_epi8_mask(maxRS1, zero512);
+        if (cval == tmp) {
+#ifdef NATIVE8_AUDIT
+            native8_row(i, beg, end, nbeg, nend, j, true, r.mex0, _mm512_movepi8_mask(exit0),
+                        H_h, F, qlen, ncol, head512, tail512, maxRS1, y1_512, maxScore512,
+                        x512, y512, max_off512, gscore, max_ie512, old_gscore, old_max_ie);
+#endif
+            break;
+        }
+
+        exit0 = _mm512_mask_blend_epi8(tmp, exit0, zero512);
+        //_mm512_store_si512((__m512i *)(temp1), exit0);
+
+        __m512i score512 = _mm512_max_epi8(maxScore512, maxRS1);
+        __mmask64 mex0 = _mm512_movepi8_mask(exit0);
+        maxScore512 = _mm512_mask_blend_epi8(mex0, maxScore512, score512);
+
+        __mmask64 cmp = _mm512_cmpgt_epi8_mask(maxScore512, bmaxScore512);
+        y512 = _mm512_mask_blend_epi8(cmp, y512, y1_512);
+        x512 = _mm512_mask_blend_epi8(cmp, x512, i1_512);
+
+        /* max_off calculations */
+        __m512i ind512 = _mm512_sub_epi8(y1_512, i1_512);
+        ind512 = _mm512_abs_epi8(ind512);
+        __m512i bmax_off512 = max_off512;
+        ind512 = _mm512_max_epi8(max_off512, ind512);
+        max_off512 = _mm512_mask_blend_epi8(cmp, bmax_off512, ind512);
+
+        /* Z-score condition for exit */
+        ZSCORE8(i1_512, y1_512);
+
+#if RDT
+        prof[DP1][0] += __rdtsc() - tim1;
+#endif
+
+        /* Narrowing of the band */
+        /* Part 1: From beg */
+        cval = dmask;
+        int l;
+        for (l = beg; l < end; l++)
+        {
+            __m512i f512 = _mm512_load_si512((__m512i *)(F + l * SIMD_WIDTH8));
+            __m512i h512 = _mm512_load_si512((__m512i *)(H_h + l * SIMD_WIDTH8));
+            __m512i tmp = _mm512_or_si512(f512, h512);
+            __mmask64 val = _mm512_cmpeq_epi8_mask(tmp, zero512);
+            if (cval == val) nbeg = l;
+            else
+                break;
+        }
+
+        /* From end */
+        bool flg = 1;
+        for (l = end; l >= beg; l--)
+        {
+            __m512i f512 = _mm512_load_si512((__m512i *)(F + l * SIMD_WIDTH8));
+            __m512i h512 = _mm512_load_si512((__m512i *)(H_h + l * SIMD_WIDTH8));
+            __m512i tmp = _mm512_or_si512(f512, h512);
+            __mmask64 val = _mm512_cmpeq_epi8_mask(tmp, zero512);
+            if (val != cval && flg)
+                break;
+        }
+        nend = l + 2 < ncol? l + 2: ncol;
+
+#if RDT
+        tim1 = __rdtsc();
+#endif
+        /* Setting of head and tail for each pair */
+        // Per-lane zero runs from beg / from end, as in smithWaterman512_16
+        // (here over the row's own beg/end, like the stock 8-bit kernel).
+        __mmask64 live = _mm512_movepi8_mask(exit0);
+        __m512i index512 = tail512;
+        if (occupancy) {
+            // A shifted last value equal to beg proves there was no interior hit,
+            // including when a real shifted first equals the clamped 127 sentinel.
+            const auto absent = _mm512_cmpeq_epi8_mask(r.last, _mm512_set1_epi8(beg));
+            r.first = _mm512_mask_mov_epi8(_mm512_sub_epi8(r.first, one512), absent,
+                                          _mm512_set1_epi8(end));
+            r.last = _mm512_sub_epi8(r.last, one512);
+            if (beg < end) {
+                const auto terminal = _mm512_test_epi8_mask(r.h10m, r.h10m);
+                r.last = _mm512_mask_mov_epi8(r.last, terminal, _mm512_set1_epi8(end));
+            }
+            const auto take_first = _mm512_mask_cmpgt_epi8_mask(live, r.first, _mm512_set1_epi8(beg));
+            head512 = _mm512_mask_mov_epi8(head512, take_first, r.first);
+            const auto take_last = _mm512_mask_cmplt_epi8_mask(live, r.last, _mm512_set1_epi8(end));
+            index512 = _mm512_mask_mov_epi8(index512, take_last, r.last);
+        } else {
+        {
+            __m512i fn = _mm512_set1_epi8(end);
+            __m512i lv = _mm512_set1_epi8(beg);
+            __mmask64 need = live;
+            for (l = beg; l < end && need; l++)
+            {
+#ifdef NATIVE8_AUDIT
+                native8_count("old_first_slots", 1);
+#endif
+                __mmask64 n0 = bsw8_nz(F + l * SIMD_WIDTH8, H_h + l * SIMD_WIDTH8);
+                fn = _mm512_mask_min_epi8(fn, n0, fn, lv);
+                need &= ~n0;
+                lv = _mm512_add_epi8(lv, one512);
+            }
+            __mmask64 m = _mm512_mask_cmpgt_epi8_mask(live, fn, _mm512_set1_epi8(beg));
+            head512 = _mm512_mask_mov_epi8(head512, m, fn);
+        }
+        {
+            __m512i ln = _mm512_set1_epi8(beg - 1);
+            __m512i lv = _mm512_set1_epi8(end);
+            __mmask64 need = live;
+            for (l = end; l >= beg && need; l--)
+            {
+#ifdef NATIVE8_AUDIT
+                native8_count("old_last_slots", 1);
+#endif
+                __mmask64 n0 = bsw8_nz(F + l * SIMD_WIDTH8, H_h + l * SIMD_WIDTH8);
+                ln = _mm512_mask_max_epi8(ln, n0, ln, lv);
+                need &= ~n0;
+                lv = _mm512_sub_epi8(lv, one512);
+            }
+            __mmask64 m = _mm512_mask_cmplt_epi8_mask(live, ln, _mm512_set1_epi8(end));
+            index512 = _mm512_mask_mov_epi8(index512, m, ln);
+        }
+        }
+        index512 = _mm512_add_epi8(index512, two512);
+        tail512 = _mm512_min_epi8(index512, qlen512);
+#ifdef NATIVE8_AUDIT
+        native8_row(i, beg, end, nbeg, nend, j, false, r.mex0, live,
+                    H_h, F, qlen, ncol, head512, tail512, maxRS1, y1_512, maxScore512,
+                    x512, y512, max_off512, gscore, max_ie512, old_gscore, old_max_ie);
+#endif
+
+#if RDT
+        prof[DP2][0] += __rdtsc() - tim1;
+#endif
+    }
+
+#if RDT
+    prof[DP][0] += __rdtsc() - tim;
+#endif
+
+    int8_t score[SIMD_WIDTH8]  __attribute((aligned(64)));
+    _mm512_store_si512((__m512i *) score, maxScore512);
+
+    int8_t maxi[SIMD_WIDTH8]  __attribute((aligned(64)));
+    _mm512_store_si512((__m512i *) maxi, x512);
+
+    int8_t maxj[SIMD_WIDTH8]  __attribute((aligned(64)));
+    _mm512_store_si512((__m512i *) maxj, y512);
+
+    int8_t max_off_ar[SIMD_WIDTH8]  __attribute((aligned(64)));
+    _mm512_store_si512((__m512i *) max_off_ar, max_off512);
+
+    int8_t gscore_ar[SIMD_WIDTH8]  __attribute((aligned(64)));
+    _mm512_store_si512((__m512i *) gscore_ar, gscore);
+
+    int8_t maxie_ar[SIMD_WIDTH8]  __attribute((aligned(64)));
+    _mm512_store_si512((__m512i *) maxie_ar, max_ie512);
+
+    for(i = 0; i < SIMD_WIDTH8; i++)
+    {
+        p[i].score = score[i];
+        p[i].tle = maxi[i];
+        p[i].qle = maxj[i];
+        p[i].max_off = max_off_ar[i];
+        p[i].gscore = gscore_ar[i];
+        p[i].gtle = maxie_ar[i];
+    }
+
+    return;
+}
+#endif
 //----------------------------AVX512 vec 16 bit SIMD lane -------------------------------------
 #define PFD16 2
 #if !SORT_PAIRS

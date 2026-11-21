@@ -14,10 +14,36 @@
 #include <time.h>
 #include <cstring>
 
-static inline bool index_thp_enabled()
+enum class IndexReadRole { ordinary, checkpoints };
+static constexpr uint64_t index_default_max_fault_ns = 5000000;
+
+static inline bool index_thp_enabled(IndexReadRole role = IndexReadRole::ordinary)
 {
     const char *value = std::getenv("BWAOPT_THP");
-    return value && std::strcmp(value, "1") == 0;
+    return value && (std::strcmp(value, "1") == 0 ||
+                     (role == IndexReadRole::checkpoints && std::strcmp(value, "cp") == 0));
+}
+
+static inline bool index_checkpoint_labels()
+{
+    static const bool enabled = [] {
+        const char *value = std::getenv("BWAOPT_CP_THP_LABELS");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
+static inline size_t index_rounded_bytes(size_t bytes)
+{
+    constexpr size_t huge = 2UL << 20;
+    return bytes ? ((bytes + huge - 1) / huge) * huge : huge;
+}
+
+static inline uint64_t index_checkpoint_label_clock()
+{
+    timespec now{};
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) return 0;
+    return uint64_t(now.tv_sec) * 1000000000ULL + now.tv_nsec;
 }
 
 static inline void *index_malloc(size_t bytes)
@@ -34,15 +60,17 @@ static inline void *index_malloc(size_t bytes)
 
 // Disjoint, huge-page-aligned chunks let several workers fault/read the index.
 // pread leaves stdio state alone; reposition the stream once after joining.
-static inline void index_read(FILE *file, void *dst, size_t bytes, int nthreads, uint64_t max_fault_ns = 5000000)
+static inline void index_read(FILE *file, void *dst, size_t bytes, int nthreads, uint64_t max_fault_ns = index_default_max_fault_ns,
+                              IndexReadRole role = IndexReadRole::ordinary)
 {
     const size_t huge = 2UL << 20;
     // Record advice success before first touch. Unsupported advice is optional;
     // it must neither enable the fault guard nor fail an otherwise valid read.
     const size_t rounded = ((bytes + huge - 1) / huge) * huge;
-    const bool thp_requested = index_thp_enabled();
+    const bool thp_requested = index_thp_enabled(role);
     const bool advised = !madvise(dst, rounded ? rounded : huge,
                                   thp_requested ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
+    const int advice_error = advised ? 0 : errno;
     const bool guard = thp_requested && advised;
     int nt = std::max(1, std::min(nthreads, 8));
     off_t start = ftello(file);
@@ -118,6 +146,13 @@ static inline void index_read(FILE *file, void *dst, size_t bytes, int nthreads,
     if (failed || fseeko(file, start + bytes, SEEK_SET)) {
         fprintf(stderr, "Unable to read complete index array (%zu bytes)\n", bytes);
         exit(EXIT_FAILURE);
+    }
+    if (role == IndexReadRole::checkpoints && index_checkpoint_labels()) {
+        std::fprintf(stderr, "[CP-THP] stage=checked_read pid=%ld base=%p bytes=%zu rounded=%zu "
+                     "time_ns=%llu requested=%d advice_errno=%d guard=%d fallback_bytes=%zu worst_fault_ns=%llu\n",
+                     long(getpid()), dst, bytes, index_rounded_bytes(bytes),
+                     static_cast<unsigned long long>(index_checkpoint_label_clock()), thp_requested,
+                     advice_error, guard, ordinary, static_cast<unsigned long long>(worst));
     }
 }
 #endif

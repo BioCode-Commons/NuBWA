@@ -2,13 +2,12 @@
  *
  * ks_introsort is not stable, so callers that depend on the exact permutation
  * produced for equal keys must use the same algorithm.  The functions below
- * perform exactly the same sequence of comparisons and swaps as
- * ks_introsort_##name / ks_combsort_##name / __ks_insertsort_##name in
- * ksort.h; the only differences are that the partition stack lives on the
- * C stack instead of being malloc'ed, and that the element type is a template
- * parameter.  Sorting small proxy records (key fields + index) with this code
- * therefore yields the very same permutation that ks_introsort would apply to
- * the full records, as long as the comparator reads only the proxied keys.
+ * pass the same ordered value pairs to the comparators and produce the same
+ * permutation as the corresponding algorithm in ksort.h. The partition
+ * stack lives on the C stack. Insertion holds one element and shifts its
+ * predecessors one position at a time. A comparator must read only the
+ * values of its arguments, so it also works on small proxy records that
+ * contain the compared fields and the original index.
  */
 #ifndef KSORT_EXACT_H
 #define KSORT_EXACT_H
@@ -24,11 +23,17 @@ extern long combsort_calls; // test/p5: proves the depth-limit fallback is exerc
 template <class T, class LT>
 static inline void insertsort(T *s, T *t, LT lt)
 {
-    T *i, *j, swap_tmp;
-    for (i = s + 1; i < t; ++i)
-        for (j = i; j > s && lt(*j, *(j-1)); --j) {
-            swap_tmp = *j; *j = *(j-1); *(j-1) = swap_tmp;
-        }
+    T value;
+    for (T *i = s + 1; i < t; ++i) {
+        if (!lt(*i, *(i - 1))) continue;
+        value = *i;
+        T *j = i;
+        do {
+            *j = *(j - 1);
+            --j;
+        } while (j > s && lt(value, *(j - 1)));
+        *j = value;
+    }
 }
 
 template <class T, class LT>

@@ -48,11 +48,11 @@ OBJS=		src/fastmap.o src/bwtindex.o src/utils.o src/memcpy_bwamem.o src/kthread.
 			src/kstring.o src/ksw.o src/bntseq.o src/bwamem.o src/profiling.o src/bandedSWA.o \
 			src/FMI_search.o src/read_index_ele.o src/bwamem_pair.o src/kswv.o src/bwa.o \
 			src/bwamem_extra.o src/kopen.o src/FMI_smem_batch.o src/pipeio.o
-ifeq ($(BWAOPT_TEXT_SA_INDEX),1)
+ifneq ($(filter 1,$(BWAOPT_TEXT_SA_INDEX) $(BWAOPT_NATIVE8)),)
 CPPFLAGS+=      -DBWAOPT_TEXT_SA_INDEX
 OBJS+=          src/paired_fm_index.o src/paired_fm_index_sidecar.o
 endif
-ifeq ($(BWAOPT_REPEAT_PREFIX),1)
+ifneq ($(filter 1,$(BWAOPT_REPEAT_PREFIX) $(BWAOPT_NATIVE8)),)
 CPPFLAGS+=      -DBWAOPT_REPEAT_PREFIX
 endif
 BWA_LIB=    libbwa.a
@@ -97,11 +97,31 @@ else
 myall:multi
 endif
 
+# Start from a clean build tree when changing BWAOPT_NATIVE8 or arch.
+ifeq ($(BWAOPT_NATIVE8),1)
+BWAOPT_CIGAR_ANTIDIAGONAL ?= 1
+CPPFLAGS += -DBWAOPT_PASS3_TABLE
+src/fastmap.o: CPPFLAGS += -DBWAOPT_FIRST_BWT_PILOT -DBWAOPT_REF0123_MMAP -DBWAOPT_CROSS_WITNESS_PILOT
+src/kthread.o src/pipeio.o: CPPFLAGS += -DBWAOPT_FIRST_BWT_PILOT
+src/bwamem.o: CPPFLAGS += -DBWAOPT_RETAINED_PURGE_PILOT -DBWAOPT_COMPACT_CHAIN_PILOT \
+	-DBWAOPT_FIRST_BWT_PILOT -DBWAOPT_CROSS_WITNESS_PILOT
+src/bandedSWA.o: CPPFLAGS += -DBWAOPT_BSW_TAIL_PILOT -DBWAOPT_BSW_GEOMETRY_PILOT -DBWAOPT_BSW_ROW_ENDPOINTS_PILOT
+src/FMI_search.o: CPPFLAGS += -DBWAOPT_CROSS_WITNESS_PILOT
+src/bwamem_pair.o: CPPFLAGS += -DBWAOPT_PESTAT_HIST
+src/kswv.o: CPPFLAGS += -DBWAOPT_RESCUE_LAZY_QE -DBWAOPT_RESCUE_GAPFREE -DBWAOPT_RESCUE_QUERY_FAMILY
+src/FMI_smem_batch.o: CPPFLAGS += -DBWAOPT_FM_VPOPCNTDQ_PILOT -DBWAOPT_SHORT_PARENT_PILOT \
+	-DBWAOPT_CROSS_WITNESS_PILOT -DBWAOPT_P2_PIVOT_PILOT
 ifeq ($(arch),avx512)
-ifeq ($(BWAOPT_CIGAR_ANTIDIAGONAL),1)
+src/bandedSWA.o: CPPFLAGS += -DBWAOPT_BSW_ROW_RANGE_MASK -DBWAOPT_NATIVE8_GEOMETRY_PILOT
+src/bwa.o src/pipeio.o: CPPFLAGS += -DBWAOPT_P4_PACKED_RECORDS
+endif
+endif
+
+ifeq ($(arch)-$(BWAOPT_CIGAR_ANTIDIAGONAL),avx512-1)
 OBJS += src/cigar_antidiagonal.o
 src/bwa.o: CPPFLAGS += -DBWAOPT_CIGAR_BAND_PILOT -DBWAOPT_CIGAR_ANTIDIAGONAL_PILOT
-endif
+else ifeq ($(BWAOPT_NATIVE8),1)
+src/bwa.o: CPPFLAGS += -DBWAOPT_CIGAR_BAND_PILOT
 endif
 
 CXXFLAGS+=	-std=c++17 -g -O3 -fpermissive $(ARCH_FLAGS) #-Wall ##-xSSE2

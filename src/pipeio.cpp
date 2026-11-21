@@ -24,6 +24,10 @@
 #include <sys/stat.h>
 #include <vector>
 #include "fastmap.h"
+#if defined(BWAOPT_P4_PACKED_RECORDS) && defined(__AVX512BW__)
+#define BWAOPT_P4_PACKED_ENABLED
+#include "owner.h"
+#endif
 #include "profiling.h"
 #include "teardown_overlap.h"
 #ifdef BWAOPT_FIRST_BWT_PILOT
@@ -60,20 +64,46 @@ static inline double now_s()
 
 namespace {
 
-struct Ev { bseq1_t r; int rc; bool clean_eof; }; // rc >= 0: record; rc < 0: kseq_read result
+struct Ev {
+    bseq1_t r;
+    int rc;  // rc >= 0: record; rc < 0: kseq_read result
+    bool clean_eof;
+#ifdef BWAOPT_P4_PACKED_ENABLED
+    bool packed;
+#endif
+};
 struct Block { std::vector<Ev> v; size_t bytes; Block() : bytes(0) {} };
+
+#ifdef BWAOPT_P4_PACKED_ENABLED
+static_assert(sizeof(Ev) == 56 && sizeof(bseq1_t) == 48);
+struct Packet { ktp_data_t data; const unsigned char *owners; };
+static inline ktp_data_t *packet_data(Packet *packet) { return &packet->data; }
+
+static inline void append(bseq1_t *seqs, int64_t &n, int64_t &size, Ev &event,
+                          unsigned char *owners)
+{
+    event.r.id = n;
+    seqs[n] = event.r;
+    if (event.packed) p4_owner::mark(owners, n);
+    ++n;
+    size += event.r.l_seq;
+}
+#else
+using Packet = ktp_data_t;
+static inline ktp_data_t *packet_data(Packet *packet) { return packet; }
+#endif
 
 #ifdef BWAOPT_FIRST_BWT_PILOT
 struct ComputeEvent {
-    union { ktp_data_t *packet; bseq1_t *snapshot; };
+    union { Packet *packet; bseq1_t *snapshot; };
     int begin = 0, count = 0;
-    ComputeEvent(ktp_data_t *p = nullptr) : packet(p) {}
+    ComputeEvent(Packet *p = nullptr) : packet(p) {}
     ComputeEvent(bseq1_t *p, int first, int n) : snapshot(p), begin(first), count(n) {}
 };
 constexpr size_t prefix_budget = 60ull << 20;
 constexpr int prefix_stripes = 4;
 #else
-using ComputeEvent = ktp_data_t *;
+using ComputeEvent = Packet *;
 #endif
 
 #ifdef BWAOPT_FIRST_BWT_MARKERS
@@ -86,15 +116,21 @@ struct ParserSample {
 };
 #endif
 
-static void free_rec(bseq1_t &r)
+static void free_rec(Ev &event)
 {
+    bseq1_t &r = event.r;
+#ifdef BWAOPT_P4_PACKED_ENABLED
+    p4_owner::release(r, event.packed);
+    event.packed = false;
+#else
     free(r.name); free(r.comment); free(r.seq); free(r.qual); free(r.sam);
+#endif
     memset(&r, 0, sizeof(r));
 }
 static void free_block(Block *b)
 {
     if (!b) return;
-    for (size_t i = 0; i < b->v.size(); ++i) if (b->v[i].rc >= 0) free_rec(b->v[i].r);
+    for (size_t i = 0; i < b->v.size(); ++i) if (b->v[i].rc >= 0) free_rec(b->v[i]);
     delete b;
 }
 
@@ -203,6 +239,9 @@ template <class T> struct BQ {
 struct Stream {
     void *ks;
     int copy_comment;
+#ifdef BWAOPT_P4_PACKED_ENABLED
+    bool packed = false;
+#endif
     Gate *gate;
     BQ<Block*> q;
     pthread_t th; bool started;
@@ -218,7 +257,7 @@ struct Stream {
     /* free everything unconsumed; call after the parser thread has been joined */
     void drain() {
         if (cur) {
-            for (size_t i = idx; i < cur->v.size(); ++i) if (cur->v[i].rc >= 0) free_rec(cur->v[i].r);
+            for (size_t i = idx; i < cur->v.size(); ++i) if (cur->v[i].rc >= 0) free_rec(cur->v[i]);
             delete cur; cur = 0;
         }
         Block *b;
@@ -259,6 +298,11 @@ void *stream_thread(void *arg)
     bool run = true;
     while (run) {
         memset(&e, 0, sizeof(e));
+#ifdef BWAOPT_P4_PACKED_ENABLED
+        if (s->packed)
+            e.rc = bseq_read_one_packed(s->ks, &e.r, s->copy_comment, e.packed, p4_owner::force_fallback());
+        else
+#endif
         e.rc = bseq_read_one(s->ks, &e.r, s->copy_comment);
         if (e.rc >= 0)
             b->bytes += (e.r.name ? strlen(e.r.name) : 0) + (e.r.comment ? strlen(e.r.comment) : 0) + 2 * (size_t) e.r.l_seq + 64;
@@ -312,7 +356,7 @@ struct Ctx {
     ktp_aux_t *aux;
     Stream *s1, *s2;
     BQ<ComputeEvent> *to_compute;
-    BQ<ktp_data_t*> *to_write;
+    BQ<Packet*> *to_write;
 #ifdef BWAOPT_FIRST_BWT_PILOT
     int prefix_limit;
 #endif
@@ -423,13 +467,23 @@ void *batcher_thread(void *arg)
                 if (e2.rc < 0) {
                     input_ok = false;
                     fprintf(stderr, "[W::%s] the 2nd file has fewer sequences.\n", "bseq_read_orig");
-                    free_rec(e1.r);
+                    free_rec(e1);
                     break;
                 }
             }
+#ifdef BWAOPT_P4_PACKED_ENABLED
+            if (n + 2 > m) {
+                if (c->s1->packed) p4_owner::grow(seqs, m, n);
+                else { m = m ? m << 1 : 256; seqs = (bseq1_t*) realloc(seqs, m * sizeof(bseq1_t)); }
+            }
+            auto *owners = c->s1->packed ? p4_owner::bitmap(seqs, m) : nullptr;
+            append(seqs, n, size, e1, owners);
+            if (c->s2) append(seqs, n, size, e2, owners);
+#else
             if (n + 2 > m) { m = m ? m << 1 : 256; seqs = (bseq1_t*) realloc(seqs, m * sizeof(bseq1_t)); }
             e1.r.id = n; seqs[n++] = e1.r; size += e1.r.l_seq;
             if (c->s2) { e2.r.id = n; seqs[n++] = e2.r; size += e2.r.l_seq; }
+#endif
             if (size >= aux->task_size && (n & 1) == 0) break;
 #ifdef BWAOPT_FIRST_BWT_PILOT
             if (divisor >= 2 && n % BATCH_SIZE == 0) {
@@ -474,7 +528,7 @@ void *batcher_thread(void *arg)
                 c->s2->next(&tmp);
                 if (tmp.rc >= 0) {
                     fprintf(stderr, "[W::%s] the 1st file has fewer sequences.\n", "bseq_read_orig");
-                    free_rec(tmp.r);
+                    free_rec(tmp);
                 }
                 if (tmp.rc != -1) input_ok = false;
             }
@@ -493,8 +547,14 @@ void *batcher_thread(void *arg)
             for (int i = 0; i < n; ++i) sz += seqs[i].l_seq;
             fprintf(stderr, "\t[0000][ M::%s] read %d sequences (%ld bp)...\n", "kt_pipeline", (int) n, (long) sz);
         }
-        ktp_data_t *d = (ktp_data_t*) calloc(1, sizeof(ktp_data_t));
-        d->n_seqs = (int) n; d->seqs = seqs;
+        auto *packet = static_cast<Packet *>(calloc(1, sizeof(Packet)));
+#ifdef BWAOPT_P4_PACKED_ENABLED
+        if (!packet) p4_owner::allocation_failure();
+        packet->owners = c->s1->packed ? p4_owner::bitmap(seqs, m) : nullptr;
+#endif
+        auto *d = packet_data(packet);
+        d->n_seqs = (int) n;
+        d->seqs = seqs;
 #ifdef BWAOPT_FIRST_BWT_PILOT
         divisor = 1;
 #endif
@@ -505,7 +565,7 @@ void *batcher_thread(void *arg)
             trace_first = false;
         }
 #endif
-        c->to_compute->push(ComputeEvent(d));
+        c->to_compute->push(ComputeEvent(packet));
     }
     // release parsers that may be blocked on full queues (e.g. unequal mate counts)
     c->s1->q.cancel();
@@ -523,10 +583,11 @@ void *writer_thread(void *arg)
     if (c->gate->wait() < 0) return 0;
     char *buf = (char*) malloc(WBUF_SZ);
     size_t used = 0;
-    ktp_data_t *d;
+    Packet *packet;
     for (;;) {
     P4_MEASURE(double tw = now_s();)
-        if (!c->to_write->pop(d)) break;
+        if (!c->to_write->pop(packet)) break;
+        const auto *d = packet_data(packet);
     P4_MEASURE(double t0 = now_s();)
     P4_MEASURE(c->writer_wait += t0 - tw;)
         uint64_t tim = __rdtsc();
@@ -542,13 +603,21 @@ void *writer_thread(void *arg)
         }
         if (used) { fwrite(buf, 1, used, fp); used = 0; }
     P4_MEASURE(double t1 = now_s();)
-        for (int i = 0; i < d->n_seqs; ++i) {
-            free(d->seqs[i].name); free(d->seqs[i].comment);
-            free(d->seqs[i].seq); free(d->seqs[i].qual);
-            free(d->seqs[i].sam);
+#ifdef BWAOPT_P4_PACKED_ENABLED
+        if (packet->owners) {
+            for (int i = 0; i < d->n_seqs; ++i)
+                p4_owner::release(d->seqs[i], p4_owner::marked(packet->owners, i));
+        } else
+#endif
+        {
+            for (int i = 0; i < d->n_seqs; ++i) {
+                free(d->seqs[i].name); free(d->seqs[i].comment);
+                free(d->seqs[i].seq); free(d->seqs[i].qual);
+                free(d->seqs[i].sam);
+            }
         }
         free(d->seqs);
-        free(d);
+        free(packet);
     P4_MEASURE(double t2 = now_s();)
     P4_MEASURE(c->write_only += t1 - t0; c->free_only += t2 - t1;)
     P4_MEASURE(c->writer_busy += t2 - t0;)
@@ -606,6 +675,11 @@ int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w, teardown::ExpandedRe
     Gate gate;
     Stream s1(aux->ks, aux->copy_comment, &gate);
     Stream *s2 = aux->ks2 ? new Stream(aux->ks2, aux->copy_comment, &gate) : 0;
+#ifdef BWAOPT_P4_PACKED_ENABLED
+    const char *owner_option = getenv("BWAOPT_P4_PACKED_OWNER");
+    s1.packed = owner_option && strcmp(owner_option, "1") == 0;
+    if (s2) s2->packed = s1.packed;
+#endif
     const bool paired = s2 && (opt->flag & MEM_F_PE) && !(opt->flag & MEM_F_SMARTPE);
 #ifdef BWAOPT_FIRST_BWT_PILOT
     const bool enabled = paired && named_inputs && aux->task_size > 0 && w.nreads >= BATCH_SIZE && option_enabled();
@@ -617,7 +691,7 @@ int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w, teardown::ExpandedRe
 #else
     BQ<ComputeEvent> toc(PIPEIO_MAX_LIVE);
 #endif
-    BQ<ktp_data_t*> tow(PIPEIO_MAX_LIVE + 1);
+    BQ<Packet*> tow(PIPEIO_MAX_LIVE + 1);
     Tokens tokens(PIPEIO_MAX_LIVE);
     Ctx c; memset((void*)&c, 0, sizeof(c));
     c.aux = aux; c.s1 = &s1; c.s2 = s2; c.to_compute = &toc; c.to_write = &tow; c.tokens = &tokens; c.gate = &gate;
@@ -681,10 +755,11 @@ int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w, teardown::ExpandedRe
             free(event.snapshot);
             continue;
         }
-        ktp_data_t *d = event.packet;
+        Packet *packet = event.packet;
 #else
-        ktp_data_t *d = event;
+        Packet *packet = event;
 #endif
+        auto *d = packet_data(packet);
         const bool final = paired && d->n_seqs > 0 && (d->n_seqs & 1) == 0 && ready.final();
         const bool valid_pairs = final && valid_final_pairs(*d);
         const bool armed = valid_pairs && overlap;
@@ -708,10 +783,15 @@ int pipeio_run(ktp_aux_t *aux, mem_opt_t *opt, worker_t &w, teardown::ExpandedRe
 #else
             d = kt_pipeline(aux, 1, d, opt, w, armed ? &reference : nullptr);
 #endif
+#ifdef BWAOPT_P4_PACKED_ENABLED
+            if (d != &packet->data) std::abort();
+#else
+            packet = d;
+#endif
         }
     P4_MEASURE(compute_busy += now_s() - t1;)
         c.nbatches++;
-        tow.push(d);
+        tow.push(packet);
     }
     tow.close();
     pthread_join(tb, 0);

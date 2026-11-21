@@ -113,6 +113,11 @@ int bseq_read_one(void *ks_, bseq1_t *s, int copy_comment)
     return 0;
 }
 
+#if defined(BWAOPT_P4_PACKED_RECORDS) && defined(__AVX512BW__)
+#include "owner.h"
+#include "packed_record.inc"
+#endif
+
 /* Customized for MPI processing */
 bseq1_t *bseq_read(int64_t chunk_size, int *n_, void *ks1_, void *ks2_,
                    FILE* fpp, int len, int64_t *s)
