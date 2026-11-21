@@ -127,6 +127,8 @@ Each increment of K multiplies table size by four, independently of genome size.
 
 Retain the existing internal K10 table (**16 MiB / 0.016777 GB**). Current short-parent and cross-witness paths include K10-specific conditions. Simply replacing the existing global table width would disable or invalidate some of those paths. The configurable table needs independent capability routing, plus updated construction, verification, and dispatch support. When the selected K is 10, share the matching K10 payload rather than allocate a duplicate.
 
+The size table above describes the selected table alone. With internal K10 retained, K=8 uses 1 MiB plus 16 MiB, or 17 MiB of total prefix-table payload; K=10 shares one 16 MiB table. Smaller K can reduce the selected lookup working set without reducing total resident prefix memory below the shared K10 configuration.
+
 ### Safe initial uses
 
 - Pass-3 initialization when the configured minimum seed length is at least K and the query word is canonical. Preserve the existing empty-interval and `nextX` behavior.
