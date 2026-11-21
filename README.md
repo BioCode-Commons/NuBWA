@@ -43,6 +43,10 @@ Run `make check` for a generated paired-end fixture. It tests indexing and align
 
 The [benchmark guide](bench/README.md) shows how to compare against your own stock executable, including the `@PG` header. The qualified Native8 binary achieved **4.075× median paired wall-time speedup** against original BWA-MEM2 in its GRCh38 L benchmark on 16 physical cores. That measurement applies to the archived binary and workload. [Performance and compatibility details](docs/OPTIMIZATIONS.md).
 
+## Design proposals
+
+[Uncompressed Suffix Array](docs/UNCOMPRESSED_SUFFIX_ARRAY.md) describes a proposed full packed SA, two-base rank backend, and configurable K-mer interval table (default K=14), including memory budgets and exact-output validation. It is a design document; the combined backend is not enabled by this change.
+
 ## Repository layout
 
 | Path | Contents |
