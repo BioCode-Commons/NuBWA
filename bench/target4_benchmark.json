@@ -1,0 +1,163 @@
+{
+  "stock": {
+    "path": "build/stock/bwa-mem2.avx512bw",
+    "sha256": "a5de780729475b811d8bbc7ef36dfe8755fe488dfe241c0e60a29a8f4a3a5690",
+    "git_commit": "97978f950c3aa240a168bb688908b6a3e1e7644e"
+  },
+  "historical_candidate_sha256": "cb20dd89e80965b341f58b64d3f0108600ba333f24cfb05e97d200318020057d",
+  "reference": "ref/GRCh38_no_alt.fa",
+  "canonical_sha256": {
+    "bench/run_bwa.sh": "e83680c8e87e7d30577c1fd597c5bc8264b07ccd971e0e8094430280c7581d25",
+    "bench/run_bwa.py": "f54dc48a66fae3effd14aac61ccb218e0eac58af78d4aee0386f9442596de089",
+    "bench/policy.py": "3bcfcf7b8321277ec596db4b3b596ab7e6293e9767e183de86baa4be72fb922c"
+  },
+  "candidate_env": {
+    "BWAOPT_TEXT_SA_IO": "mmap",
+    "BWAOPT_TEXT_SA_IO_THREADS": "8",
+    "BWAOPT_PASS3_TABLE": "10",
+    "BWAOPT_BSW_GEOMETRY": "1",
+    "BWAOPT_RESCUE_GAPFREE": "1",
+    "BWAOPT_TEARDOWN_REPORT": "1",
+    "BWAOPT_TEARDOWN_OVERLAP": "1",
+    "BWAOPT_CIGAR_BAND": "1",
+    "BWAOPT_RESCUE_INSERT": "1",
+    "BWAOPT_RETAINED_PURGE": "1",
+    "BWAOPT_BSW_ROW_ENDPOINTS": "1",
+    "BWAOPT_COMPACT_CHAIN": "1",
+    "BWAOPT_FIRST_BWT": "1",
+    "BWAOPT_FM_VPOPCNTDQ": "1",
+    "BWAOPT_SHORT_PARENT": "1",
+    "BWAOPT_REF0123_MMAP": "1",
+    "BWAOPT_PESTAT_HIST": "1",
+    "BWAOPT_CROSS_WITNESS_PARTIAL": "1",
+    "BWAOPT_RESCUE_QUERY_FAMILY": "1",
+    "BWAOPT_TEXT_SA_PARALLEL_VERIFY": "1",
+    "BWAOPT_P2_PIVOT": "1",
+    "BWAOPT_CHAIN_DIRECTORY": "1",
+    "BWAOPT_RESCUE_REVERSE_BAND": "1",
+    "BWAOPT_BSW_FRESH_FUSION": "1",
+    "BWAOPT_RESCUE_ORIENTATION_SCAN": "1",
+    "BWAOPT_CIGAR_ANTIDIAGONAL": "1",
+    "BWAOPT_NATIVE8_GEOMETRY": "1",
+    "BWAOPT_P4_PACKED_OWNER": "1",
+    "BWAOPT_THP": "cp"
+  },
+  "candidate_paths": {
+    "BWAOPT_TEXT_SA": "tmp/target4-paired-index/staged/full-review/GRCh38_no_alt.stride8.v1.text-sa",
+    "BWAOPT_REPEAT_PREFIX": "tmp/target4-repeat-prefix/full-lead/GRCh38_no_alt.repeat-prefix.v1",
+    "BWAOPT_CROSS_WITNESS": "tmp/target4/GRCh38_no_alt.cross-witness.v1",
+    "BWAOPT_REPEAT_PREFIX_MMAP": "tmp/target4-repeat-annotation-mmap/approved/GRCh38_no_alt.repeat-prefix.mmap.receipt"
+  },
+  "workloads": {
+    "l16": {
+      "set": "L",
+      "threads": 16,
+      "cpu": "46-48,53-55,60-62,67-69,74-77",
+      "extra": [],
+      "reads": [
+        "data/L_R1.fq.gz",
+        "data/L_R2.fq.gz"
+      ],
+      "golden": "bench/golden/defK/L.t16.sam",
+      "golden_bytes": 3464245069,
+      "compare": "file",
+      "pairs": 3975198,
+      "purpose": "paired_timing",
+      "batch_reads": [
+        1059604,
+        1059604,
+        1059604,
+        1059604,
+        1059604,
+        1059604,
+        1059604,
+        533168
+      ],
+      "golden_file_id": [
+        66307,
+        4577189,
+        3464245069,
+        1794911353537861417,
+        1794911353665396665
+      ],
+      "golden_sha256": "e1b3476affb85b2fe8433a535573ec6f8019448e2b00a8ba4e01761e725aa67b"
+    },
+    "l32": {
+      "set": "L",
+      "threads": 32,
+      "cpu": "46-48,53-55,60-62,67-69,74-79,130-132,137-139,144-146,151-153,158-159",
+      "extra": [],
+      "reads": [
+        "data/L_R1.fq.gz",
+        "data/L_R2.fq.gz"
+      ],
+      "golden": "bench/golden/defK/L.t32.sam",
+      "golden_bytes": 3464245178,
+      "compare": "file",
+      "pairs": 3975198,
+      "purpose": "qualification",
+      "batch_reads": [
+        2119206,
+        2119206,
+        2119206,
+        1592778
+      ],
+      "golden_file_id": [
+        66307,
+        4577209,
+        3464245178,
+        1794911489473252158,
+        1794911489621227329
+      ]
+    },
+    "c20": {
+      "set": "c20",
+      "threads": 16,
+      "cpu": "46-48,53-55,60-62,67-69,74-77",
+      "extra": [
+        "-R",
+        "@RG\\tID:e\\tSM:HG002"
+      ],
+      "reads": [
+        "eval/reads/c20_R1.fq.gz",
+        "eval/reads/c20_R2.fq.gz"
+      ],
+      "golden": "tmp/target4/short-parent-map-pestat-c20-raw-stock/out.sam",
+      "golden_bytes": 10610812234,
+      "compare": "stream",
+      "pairs": 11518296,
+      "purpose": "qualification",
+      "batch_reads": [
+        1059604,
+        1059604,
+        1059604,
+        1059604,
+        1059604,
+        1059604,
+        1059604,
+        1059604,
+        1059604,
+        1059604,
+        1059604,
+        1059604,
+        1059604,
+        1059604,
+        1059604,
+        1059604,
+        1059604,
+        1059604,
+        1059604,
+        1059604,
+        1059604,
+        784908
+      ],
+      "golden_file_id": [
+        66307,
+        6076349,
+        10610812234,
+        1795157713642371945,
+        1795157713642371945
+      ]
+    }
+  }
+}

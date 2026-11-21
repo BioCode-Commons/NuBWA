@@ -14,6 +14,10 @@ Build with `make arch=avx512` or `make multi` using gcc with C++17, and do not
 change floating-point flags. Options, the exact output guarantee, memory use
 and benchmarks are described in [docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md).
 
+The [Native8 benchmark guide](bench/TARGET4_BENCHMARK.md) covers the opt-in
+AVX512BW profile and the full stock SAM gate. The gate uses the same original
+command line for both binaries so the comparison includes `@PG`.
+
 ## Important Information
 
 ***We are happy to announce that the index size on disk is down by 8 times and in memory by 4 times due to moving to only one type of FM-index (2bit.64 instead of 2bit.64 and 8bit.32) and 8x compression of suffix array. For example, for human genome, index size on disk is down to ~10GB from ~80GB and memory footprint is down to ~10GB from ~40GB.***
