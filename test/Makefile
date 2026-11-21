@@ -29,48 +29,27 @@
 ##*****************************************************************************************/
 
 
-EXE=		fmi_test smem2_test bwt_seed_strategy_test sa2ref_test xeonbsw
-CXX=		icpc
-CXXFLAGS=	-std=c++11 -fopenmp -mtune=native -march=native
-CPPFLAGS=	-DENABLE_PREFETCH
-INCLUDES=	-I../src
-LIBS=		-L.. -fopenmp -lz -lbwa ../ext/safestringlib/libsafestring.a
+# These diagnostics link against a plain AVX-512BW libbwa.a from the root build.
+CXXFLAGS += -std=c++17 -O2 -fopenmp -fpermissive -mavx512bw
+CPPFLAGS += -DENABLE_PREFETCH -DV17=1 -DMATE_SORT=0 -DSAIS=1 -I../src -I../ext/safestringlib/include
+LDLIBS += ../libbwa.a ../ext/safestringlib/libsafestring.a -lz -lpthread -lm
 
-.PHONY:all clean depend
-.SUFFIXES:.cpp .o
+PROGRAMS := fmi_test smem2_test bwt_seed_strategy_test sa2ref_test xeonbsw
 
-.cpp.o:
-	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $< -o $@
+.DEFAULT_GOAL := all
+.PHONY: all clean
+all: $(PROGRAMS)
 
-all:$(EXE)
+%: %.o ../libbwa.a ../ext/safestringlib/libsafestring.a
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
 
-fmi_test:fmi_test.o
-	$(CXX) -o $@ $^ $(LIBS)
+xeonbsw: main_banded.o ../libbwa.a ../ext/safestringlib/libsafestring.a
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $< $(LDLIBS) -o $@
 
-smem2_test: smem2_test.o
-	$(CXX) -o $@ $^ $(LIBS)
-
-sa2ref_test: sa2ref_test.o
-	$(CXX) -o $@ $^ $(LIBS)
-
-bwt_seed_strategy_test:bwt_seed_strategy_test.o
-	$(CXX) -o $@ $^ $(LIBS)
-
-xeonbsw:main_banded.o
-	$(CXX) -o $@ $^ $(LIBS)
+%.o: %.cpp
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -MMD -MP -c $< -o $@
 
 clean:
-	rm -fr *.o $(EXE)
+	rm -f *.o *.d $(PROGRAMS)
 
-
-# DO NOT DELETE
-
-bwt_seed_strategy_test.o: ../src/FMI_search.h ../src/bntseq.h ../src/read_index_ele.h
-bwt_seed_strategy_test.o: ../src/bwa.h ../src/bwt.h ../src/utils.h ../src/macro.h
-fmi_test.o: ../src/FMI_search.h ../src/bntseq.h ../src/read_index_ele.h
-fmi_test.o: ../src/bwa.h ../src/bwt.h ../src/utils.h ../src/macro.h
-main_banded.o: ../src/bandedSWA.h ../src/macro.h
-sa2ref_test.o: ../src/FMI_search.h ../src/bntseq.h ../src/read_index_ele.h
-sa2ref_test.o: ../src/bwa.h ../src/bwt.h ../src/utils.h ../src/macro.h
-smem2_test.o: ../src/FMI_search.h ../src/bntseq.h ../src/read_index_ele.h
-smem2_test.o: ../src/bwa.h ../src/bwt.h ../src/utils.h ../src/macro.h
+-include $(PROGRAMS:%=%.d) main_banded.d

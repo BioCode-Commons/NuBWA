@@ -1,11 +1,11 @@
 *.o
 *.a
-*.dSYM
+*.d
+*.dSYM/
 .*.swp
 a.out
-bwa-mem2*
-!bwa-mem2*/
-*.o
-
-# Compiler-generated dependency files
-*.d
+__pycache__/
+/bwa-mem2
+/bwa-mem2.*
+/tools/nubwa-text-sa
+/tools/nubwa-repeat-prefix

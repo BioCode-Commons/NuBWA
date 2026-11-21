@@ -13,7 +13,7 @@ for f in "$a" "$b"; do
   awk 'BEGIN{r=0} /^@/{ if(r){print "ERROR header after records line " NR; exit 3} next } {r=1}' "$f" \
     || { echo "ERROR malformed $f"; exit 2; }
 done
-d=$(mktemp -d "${TMPDIR:-/home/wxedward/bwa-opt/tmp}/cmpstrict.XXXXXX") || exit 2
+d=$(mktemp -d "${TMPDIR:-/tmp}/cmpstrict.XXXXXX") || exit 2
 pa=; pb=
 cleanup() { [ -n "$pa" ] && kill "$pa" 2>/dev/null; [ -n "$pb" ] && kill "$pb" 2>/dev/null; rm -rf "$d"; }
 trap cleanup EXIT

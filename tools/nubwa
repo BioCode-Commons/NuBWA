@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+tools=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+
+usage() {
+    cat <<'HELP'
+Usage: tools/nubwa index [-p PREFIX] REFERENCE.fa
+       tools/nubwa mem [OPTIONS] INDEX_PREFIX READS.fq[.gz] [MATES.fq[.gz]]
+       tools/nubwa prepare INDEX_PREFIX SIDECAR_DIR SCRATCH_DIR SCRATCH_BYTES [WORKERS]
+       tools/nubwa version
+
+Set NUBWA_SIDECARS to a prepared directory for mem. Set NUBWA_BIN to select
+another built bwa-mem2 executable.
+HELP
+}
+
+prepare() {
+    if [[ $# -lt 4 || $# -gt 5 || ! $4 =~ ^[1-9][0-9]*$ || ! ${5:-4} =~ ^[1-8]$ ]]; then
+        usage >&2
+        return 2
+    fi
+    local index=$1 output=$2 scratch=$3 limit=$4 workers=${5:-4}
+    if [[ ! -d $(dirname -- "$output") || -e $output || -L $output || ! -d $scratch ]]; then
+        echo "nubwa: use a new sidecar directory and an existing scratch directory" >&2
+        return 2
+    fi
+    if [[ ! -x $tools/nubwa-text-sa || ! -x $tools/nubwa-repeat-prefix ]]; then
+        echo "nubwa: run 'make sidecars' before preparing sidecars" >&2
+        return 2
+    fi
+    sidecar_stage=$(mktemp -d -- "$(dirname -- "$output")/.nubwa-sidecars.XXXXXX")
+    trap 'rm -rf -- "$sidecar_stage"' EXIT
+    "$tools/nubwa-text-sa" "$index" "$sidecar_stage/reference.text-sa" "$workers"
+    "$tools/nubwa-repeat-prefix" "$index" "$sidecar_stage/reference.repeat-prefix" "$scratch" 24 "$workers" "$limit" \
+        --mmap-receipt "$sidecar_stage/reference.repeat-prefix.mmap"
+    "$tools/nubwa-repeat-prefix" --witness-binding "$index" "$sidecar_stage/reference.cross-witness"
+    mv -T -n -- "$sidecar_stage" "$output"
+    if [[ -d $sidecar_stage ]]; then
+        echo "nubwa: sidecar destination already exists: $output" >&2
+        return 2
+    fi
+    trap - EXIT
+    printf 'Sidecars ready in %s\n' "$output"
+}
+
+case ${1:-} in
+    ''|-h|--help) usage; exit 0 ;;
+    prepare) shift; prepare "$@"; exit ;;
+esac
+
+binary=${NUBWA_BIN:-$tools/../bwa-mem2}
+if [[ ! -x $binary ]]; then
+    echo "nubwa: binary not found at $binary. Build NuBWA with make first." >&2
+    exit 2
+fi
+
+if [[ $1 == mem ]]; then
+    defaults=(
+        BWAOPT_TEXT_SA_IO=mmap BWAOPT_TEXT_SA_IO_THREADS=8 BWAOPT_TEXT_SA_PARALLEL_VERIFY=1
+        BWAOPT_PASS3_TABLE=10 BWAOPT_REF0123_MMAP=1 BWAOPT_THP=cp
+        BWAOPT_FIRST_BWT=1 BWAOPT_FM_VPOPCNTDQ=1 BWAOPT_SHORT_PARENT=1 BWAOPT_P2_PIVOT=1
+        BWAOPT_CROSS_WITNESS_PARTIAL=1 BWAOPT_COMPACT_CHAIN=1 BWAOPT_CHAIN_DIRECTORY=1
+        BWAOPT_RETAINED_PURGE=1 BWAOPT_TEARDOWN_OVERLAP=1 BWAOPT_P4_PACKED_OWNER=1
+        BWAOPT_BSW_GEOMETRY=1 BWAOPT_BSW_ROW_ENDPOINTS=1 BWAOPT_BSW_FRESH_FUSION=1
+        BWAOPT_NATIVE8_GEOMETRY=1 BWAOPT_CIGAR_BAND=1 BWAOPT_CIGAR_ANTIDIAGONAL=1
+        BWAOPT_PESTAT_HIST=1 BWAOPT_RESCUE_INSERT=1 BWAOPT_RESCUE_GAPFREE=1
+        BWAOPT_RESCUE_QUERY_FAMILY=1 BWAOPT_RESCUE_REVERSE_BAND=1 BWAOPT_RESCUE_ORIENTATION_SCAN=1
+    )
+    if [[ -n ${NUBWA_SIDECARS:-} ]]; then
+        for sidecar in text-sa repeat-prefix repeat-prefix.mmap cross-witness; do
+            if [[ ! -r $NUBWA_SIDECARS/reference.$sidecar ]]; then
+                echo "nubwa: missing $NUBWA_SIDECARS/reference.$sidecar" >&2
+                exit 2
+            fi
+        done
+        defaults+=(
+            "BWAOPT_TEXT_SA=$NUBWA_SIDECARS/reference.text-sa"
+            "BWAOPT_REPEAT_PREFIX=$NUBWA_SIDECARS/reference.repeat-prefix"
+            "BWAOPT_REPEAT_PREFIX_MMAP=$NUBWA_SIDECARS/reference.repeat-prefix.mmap"
+            "BWAOPT_CROSS_WITNESS=$NUBWA_SIDECARS/reference.cross-witness"
+        )
+    fi
+    for setting in "${defaults[@]}"; do
+        name=${setting%%=*}
+        if [[ ! -v $name ]]; then export "$setting"; fi
+    done
+fi
+
+exec "$binary" "$@"

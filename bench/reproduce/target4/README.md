@@ -1,4 +1,4 @@
-# Checkpoint-only GRCh38 benchmark
+# Historical checkpoint-only GRCh38 benchmark
 
 The default suite runs the existing HG002 L read set on 16 physical cores with BWA-MEM2's default chunk size. It runs original stock then candidate, followed by candidate then original stock. Each arm compares the complete ordered SAM with the same original stock oracle through EOF. Both executables receive the original stock command line, including `argv[0]`, so the comparison also covers `@PG`.
 
@@ -44,7 +44,7 @@ The original benchmark workspace provides the reference and index, paired FASTQs
 
 ```sh
 output="$workspace/tmp/target4-benchmark-l16"
-python3 -B bench/target4_benchmark.py \
+python3 -B bench/reproduce/target4/target4_benchmark.py \
   --workspace "$workspace" --candidate "$candidate" \
   --candidate-manifest "$manifest" --output "$output" --dry-run
 ```

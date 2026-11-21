@@ -1,15 +1,20 @@
 #!/bin/bash
-# Regression tests for the pipelined I/O (P4): stock vs new binary, strict byte identity
-# (bench/cmp_strict.sh) for success; equal exit status and fatal diagnostics for
-# input/data errors (partial stdout is unspecified), timeouts and long-read RSS.
+# Differential tests for file, pipe and malformed FASTQ handling.
 # Usage: test/p4_io_regress.sh STOCK_BIN NEW_BIN REF.fa SRC_R1.fq SRC_R2.fq WORKDIR [CPULIST]
-# Env: ONLY=regex restricts the generated cases. WORKDIR must be under /home/wxedward/bwa-opt (never /tmp). Env: QUICK=1 runs a sample of the malformed cases.
+# ONLY=regex selects generated cases. QUICK=1 samples malformed cases.
 set -u
-STOCK=$1; NEW=$2; REF=$3; S1=$4; S2=$5; W=$6; CPUS=${7:-160,161}
+if [[ $# -lt 6 || $# -gt 7 ]]; then
+  echo "Usage: $0 STOCK_BIN NEW_BIN REF.fa SRC_R1.fq SRC_R2.fq WORKDIR [CPULIST]" >&2
+  exit 2
+fi
+STOCK=$(realpath -e -- "$1") && NEW=$(realpath -e -- "$2") && REF=$(realpath -e -- "$3") &&
+  S1=$(realpath -e -- "$4") && S2=$(realpath -e -- "$5") || exit 2
+mkdir -p -- "$6" && W=$(realpath -e -- "$6") || exit 2
+CPUS=${7:-$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:2])))')}
 HERE=$(cd "$(dirname "$0")" && pwd)
-CMP=${CMP:-/home/wxedward/bwa-opt/bench/cmp_strict.sh}
+CMP=${CMP:-$HERE/../bench/cmp_strict.sh}
 TO=${TO:-900}
-mkdir -p "$W"; cd "$W" || exit 2
+cd "$W" || exit 2
 pass=0; failn=0; fails=()
 rss_note=""
 
@@ -36,7 +41,7 @@ verdict() { # name
     fi
     msg="ERROR-DIAGNOSTIC stock=$(cat st.fatal) new=$(cat nw.fatal)"
   else
-    msg=$($CMP st.sam nw.sam 2>&1); local c=$?
+    msg=$("$CMP" st.sam nw.sam 2>&1); local c=$?
     if [ $c -ne 0 ]; then
       # both may legitimately produce nothing (e.g. stock aborts before the header): then require both empty
       if [ ! -s st.sam ] && [ ! -s nw.sam ]; then msg=BOTH_EMPTY; c=0; fi

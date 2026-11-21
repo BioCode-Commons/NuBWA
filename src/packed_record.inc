@@ -1,4 +1,4 @@
-// Included in the private bwa.cpp overlay beside the original converter.
+// Included in bwa.cpp alongside the original converter.
 int bseq_read_one_packed(void *ks_, bseq1_t *s, int copy_comment, bool &packed,
                         bool force_fallback)
 {

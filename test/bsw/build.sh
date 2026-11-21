@@ -2,12 +2,10 @@
 # Build test/bsw/bsw_test: the reference BandedPairWiseSW and the one in src/,
 # linked side by side.  The reference is stock (upstream 97978f9, from git) with
 # F[ncol] zeroed in the AVX-512 16-bit kernel, as in build/stock-z (the
-# project's reference semantics, bench/FNCOL0_EVIDENCE.md); stock-z writes
+# test oracle); stock-z writes
 # "j <= ncol", here an explicit store (no int16 wrap at ncol = 32767).
 # Usage: test/bsw/build.sh [outdir]   (default: test/bsw/build)
 set -euo pipefail
-# compiler temporaries stay in the workspace (not /tmp)
-[ -d "$(dirname "$0")/../../../../tmp" ] && export TMPDIR=${TMPDIR:-$(cd "$(dirname "$0")/../../../../tmp" && pwd)}
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 out=${1:-$here/build}

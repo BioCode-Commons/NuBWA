@@ -322,7 +322,7 @@ static uint64_t spool_repeats(const Input &in, const Buckets &rows, Buckets &rep
     return matched_bases;
 }
 
-static void encode(const Input &in, const Buckets &buckets, File &out)
+static Header encode(const Input &in, const Buckets &buckets, File &out)
 {
     Header h{};
     out.write_all(&h, sizeof(h));
@@ -386,10 +386,10 @@ static void encode(const Input &in, const Buckets &buckets, File &out)
     h.payload_crc = crc32_z(crc, directory.data(), directory.size());
     require(lseek(out.get(), 0, SEEK_SET) == 0, "cannot seek to sidecar header");
     out.write_all(&h, sizeof(h));
+    return h;
 }
 
-// This proof-only mode reuses the builder's actual BWT/text LF check.
-// A single complete walk from the empty suffix visits every text coordinate.
+// One complete LF walk from the empty suffix verifies every text coordinate.
 static void publish_binding(const char *prefix, const char *target)
 {
     Input in(prefix);
@@ -441,8 +441,9 @@ int main(int argc, char **argv)
             return 1;
         }
     }
-    if (argc != 7) {
-        fprintf(stderr, "usage: %s index-prefix output scratch-dir bucket-bits workers scratch-limit-bytes\n"
+    const bool write_receipt = argc == 9 && std::strcmp(argv[7], "--mmap-receipt") == 0;
+    if (argc != 7 && !write_receipt) {
+        fprintf(stderr, "usage: %s index-prefix output scratch-dir bucket-bits workers scratch-limit-bytes [--mmap-receipt path]\n"
                         "       %s --witness-binding index-prefix output\n", argv[0], argv[0]);
         return 2;
     }
@@ -467,6 +468,7 @@ int main(int argc, char **argv)
         require(!statvfs(output_dir.c_str(), &space) &&
                 sidecar_bytes <= uint64_t(space.f_bavail) * space.f_frsize, "output capacity too small");
         require(!fs::exists(target), "output already exists");
+        if (write_receipt) require(!fs::exists(argv[8]), "receipt already exists");
 
         const auto start = Clock::now();
         TempDirectory temp(argv[3]);
@@ -476,9 +478,26 @@ int main(int argc, char **argv)
         const uint64_t lcp_sum = spool_repeats(in, rows, repeats);
         const auto compared = Clock::now();
         Publication output(target);
-        encode(in, repeats, output.output());
+        const Header header = encode(in, repeats, output.output());
         in.check_unchanged();
         output.publish();
+        if (write_receipt) {
+            struct stat annotation{};
+            require(!fstat(output.output().get(), &annotation), "cannot identify published annotation");
+            Receipt receipt{};
+            memcpy(receipt.magic, receipt_magic, sizeof(receipt.magic));
+            receipt.version = receipt_version;
+            receipt.endian = receipt_endian;
+            receipt.rows = header.rows;
+            receipt.sentinel = header.sentinel;
+            receipt.payload_crc = header.payload_crc;
+            receipt.index = header.index;
+            receipt.annotation = IndexIdentity::from(annotation);
+            Publication proof(argv[8]);
+            proof.output().write_all(&receipt, sizeof(receipt));
+            in.check_unchanged();
+            proof.publish();
+        }
         const auto finished = Clock::now();
         auto seconds = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count(); };
         printf("rows=%lu buckets=%lu workers=%lu bytes=%lu scratch_bound=%lu writer_bound=%lu "
