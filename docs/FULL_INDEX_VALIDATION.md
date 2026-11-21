@@ -140,6 +140,82 @@ No native AVX-512 or human-reference performance conclusion follows from
 these local timings. Benchmark scripts, fixtures, logs, and binary hashes
 are retained locally and are excluded from this PR.
 
+## Follow-up: SMEM cost versus SA-locate savings
+
+A second run changed only the shared profiler's output precision to nine
+decimal places in both local binaries. It added no inner-loop counters and
+used the same fixture, indexes, runtime settings, and compiler options.
+Four alternating paired rounds followed one warmup per arm; all ten complete
+SAM outputs matched.
+
+| Stage median | Original | Full backend | Difference of medians |
+| --- | ---: | ---: | ---: |
+| SMEM | 93.485 ms | 128.302 ms | +34.817 ms |
+| P1 SMEM | 59.211 ms | 86.288 ms | +27.077 ms |
+| P2 SMEM | 15.866 ms | 17.985 ms | +2.119 ms |
+| P3 SMEM | 11.622 ms | 17.174 ms | +5.552 ms |
+| SA lookup (`MEM_SA`) | 9.229 ms | 3.229 ms | −6.000 ms |
+| SAL including chaining | 23.687 ms | 17.227 ms | −6.460 ms |
+
+The median paired differences were −5.950 ms for MEM_SA, −6.218 ms for SAL,
+and +35.787 ms for SMEM. The paired SMEM-plus-SAL difference was +29.693 ms.
+MEM_SA is nested inside SAL and must not be added to it. It times
+`get_sa_entries_prefetch`, including request enumeration, witness reuse,
+row deduplication, internal request scratch, prefetching, locate, and duplicate
+scatter. The outer coordinate-buffer allocation is outside that timer. SAL
+also includes chain construction and materialization; it is not pure lookup.
+
+SA location therefore improved by about 65%, or 2.9x, in this local experiment.
+Its original nine milliseconds were only about 0.35% of the roughly 2.6-second
+whole run; saving six milliseconds is about 0.23% of that total. A separate
+untimed coordinate trace showed 805,417 coordinate requests in each arm, of
+which 420,726 (52.2%) were already answered directly by witness reuse. Only
+the remaining 384,691 pre-deduplication requests can need ordinary row
+location, and deduplication reduces that work further. The trace does not
+measure the number of unique locate calls or LF steps. Coordinate traces and
+complete SAM outputs were identical across the two arms.
+
+### Controlled local ablations
+
+1. **Disable new paired extension/cache reuse.** Keep the new full SA, rank
+   storage, K10 table, witness path, scratch allocation, and every state-machine
+   event. Use single-base `extend` and disallow cached second-step matches.
+   Four clean alternating paired rounds plus warmups produced identical SAM.
+   SMEM medians fell from 127.863 to 115.842 ms; the median paired reduction was
+   12.130 ms. P1 medians fell from 86.231 to 76.891 ms. This measures the combined
+   paired-computation/cache/prefetch path, not a separate cost for each part.
+   A preliminary run overlapping a diagnostic trace was discarded. External
+   wall time did not demonstrate an improvement: the paired single/paired
+   ratio was 1.0033, with variation in the much larger extension stage.
+2. **Disable only the original P1 singleton shortcut.** Route that original
+   case through its existing general rank fallback. Three paired rounds plus
+   warmups produced identical SAM. Median paired increases were only 1.316 ms
+   for P1 and 1.268 ms for total SMEM. Losing this shortcut is therefore not the
+   main explanation for the original/full SMEM difference in this fixture.
+
+The measured paired-path cost explains part of the SMEM increase. The
+remaining difference has not been causally divided among the other changes,
+and the independent ablation deltas should not be treated as an additive
+cost model. Source inspection identifies further candidates:
+
+- The full backend uses scalar bit-plane decoding and local-count reductions,
+  plus a rank directory, instead of the old inlined SIMD/base-specialized rank.
+- Object inspection confirms cross-translation-unit calls for full extension,
+  prefetching, and table access. The original hot helpers are inlined.
+- At K10, the new generic prefix encoder loops over bases, whereas the old
+  specialized encoder validates and packs eight bases together plus a tail.
+- `prefetch_rank` prefetches the beginning of a directory entry, but the always
+  used `first` and `first_greater` arrays begin at offsets 256 and 288. The entry
+  has no guaranteed 64-byte alignment. Better field placement/alignment or
+  targeted prefetching is a concrete improvement candidate; its contribution
+  was not measured here, and the directory is only about 50 KB in this fixture.
+
+These observations support improving the new rank implementation before
+claiming a pipeline speedup. They do not show that two-base rank is inherently
+slower for a human-reference, native AVX-512 workload. All ablations and
+precision/trace changes were local only; production code was not changed by
+this investigation, and no test or benchmark files were added to the PR.
+
 ## Limits
 
 - No human-reference SAM comparison or representative native AVX-512 timing
