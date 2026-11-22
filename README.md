@@ -27,7 +27,7 @@ Use `CC=gcc CXX=g++` if your GCC 15 installation uses unversioned commands. The 
 
 ## Optional reference sidecars
 
-Prepare sidecars once to enable the packed full suffix array, two-base rank, configurable prefix table, repeat-prefix annotation, and cross-pass seeding reuse. The full backend targets reads shorter than 250 bases. Choose `--seed-table-k 10` (or smaller) for a small genome; the default K=14 table alone uses 4 GiB. Alignment works immediately with the standard index. [Sidecar setup, storage requirements, and runtime settings](docs/OPTIMIZATIONS.md).
+Prepare sidecars once to build the packed full suffix array, two-base rank layout, selected prefix table, internal K10 table, repeat-prefix annotation, and cross-pass seeding bindings offline. The full backend targets reads shorter than 250 bases. Choose `--seed-table-k 10` (or smaller) for a small genome; the default K=14 table alone uses 4 GiB. Alignment works immediately with the standard index. [Sidecar setup, storage requirements, and runtime settings](docs/OPTIMIZATIONS.md).
 
 ```sh
 make -j4 CC=gcc-15 CXX=g++-15 sidecars
@@ -46,6 +46,8 @@ The [benchmark guide](bench/README.md) shows how to compare against your own sto
 ## Full suffix-array backend
 
 [Uncompressed Suffix Array](docs/UNCOMPRESSED_SUFFIX_ARRAY.md) describes the opt-in backend, configurable K, memory budgets, and exact-output tests. New sidecar bundles use it without retaining the old checkpoint or sampled-SA arrays in mapping memory. Human-reference speed and peak RSS remain to be measured; the archived performance result above does not apply to this new backend.
+
+The full backend retains the original SMEM SIMD/scalar kernel selection and singleton shortcut, using single-step SMEM calls after local A/B testing. Block prefix encoding covers every K from 8 through 14, with K1 through K7 also supported. Final local simulation measured 3.448x faster SA lookup, but SMEM remained slower and end-to-end time was essentially unchanged; the no-regression target is not met. The [validation report](docs/FULL_INDEX_VALIDATION.md) records the final correctness checks, stage timings, and native-hardware limitations.
 
 ## Repository layout
 

@@ -1,232 +1,203 @@
 # Full-index validation
 
-This report covers the implementation of the packed full SA, two-base rank,
-and configurable prefix table in **Uncompressed Suffix Array**. The comparison
-baseline is NuBWA commit `fa985dbf6de39488be223b00eaa6e42dc0332219`.
-The production checks establish bounded correctness results. A separate local simulation timing experiment is reported below; it is not a native x86 throughput or human-reference RAM benchmark.
+The comparison baseline is original NuBWA commit
+`fa985dbf6de39488be223b00eaa6e42dc0332219`, not stock BWA-MEM2.
+The frozen production source is local commit `063ade1`; the GitHub publication
+contains its production files and updated English documentation, without the
+local test or benchmark files.
 
-## Completed checks
+**The requested performance condition is not yet met.** Final local simulation
+achieved a median paired **3.448x SA-lookup speedup**, with all six pairs above
+3x, but SMEM was slower in every pair. End-to-end time was essentially unchanged.
+Startup is reported separately and is not a no-regression acceptance gate.
+These are ARM64/SIMDe simulation results, not native AVX-512 or human-reference
+performance measurements.
 
-| Check | Environment | Result |
-| --- | --- | --- |
-| Full backend differential tests | ARM64 macOS, Apple Clang 21.0.0 | Passed |
-| Full backend ASan + UBSan | Same host, production backend with test ABI adapter | Passed |
-| Production SSE4.1 build | Linux x86-64 container under emulation, GCC 15.3.0 | Passed |
-| AVX-512 seeding translation unit | GCC 15.3.0, production Native8 feature macros, syntax check | Passed |
-| Complete SAM, original vs candidate legacy vs candidate full, K=8 | Production Linux SSE4.1 executables; 14 cases, two I/O/thread configurations | 56/56 comparisons passed |
-| Complete SAM with repeat/witness sidecars, K=8 | ARM64 functional simulation of the AVX-512 seeding route; 14 cases, two configurations | 56/56 comparisons passed |
-| Complete SAM and mandatory witness activity, K=1, K=10, and K=11 | Same functional simulation; normal-seeding SE/PE cases | 8/8 comparisons per K passed |
-| Complete SAM, K=1 table with `mem -k1` | Same functional simulation; first-base stopping special case | 4/4 comparisons passed |
-| A/B orchestration self-tests | Python; deliberate output mismatch and missing-marker rejection | 4/4 passed |
-| Complete sidecar prepare/load/profile smoke | Production Linux SSE4.1, K=8 | 64 alignments; complete SAM equal |
-| Launcher argument/environment/publication checks | Stub builders; no large allocation | 21/21 checks passed |
+## Frozen implementation
 
-The backend differential suite uses 36 double-stranded reference fixtures,
-including 65,535/65,537/65,539 rows around a rank-directory boundary. It compares
-full SA coordinates, the legacy locate projection, every single-base and pair
-rank, and both intermediate/final intervals of two-base extension in both
-directions. It exhaustively checks K=1 through K=8 table entries, including
-empty intervals. Packing tests cover widths 1 through 57 and tail padding.
-Serialization checks include round trips, truncation, CRC failures, foreign
-reference stamps, and structurally invalid payloads with recomputed CRCs.
+- Full, unsampled SA with width computed from the actual indexed reference:
+  `max(1, bit_width(N - 1))`. Human-scale 33-bit storage is an example, not a
+  format constant. The final tiny and timing fixtures use 17 and 24 bits.
+- Two-base rank storage with aligned directories and inline hot accessors.
+  P1/P3 retain the original SIMD population-count selection and BW fallback;
+  P2 uses base-specialized scalar calls. The original P1 singleton shortcut
+  remains. The SIMD route shares endpoint work within a tile.
+- The SMEM driver uses single-step calls at the original state-machine events.
+  Speculative second-step caches and their slot maintenance were removed.
+  The two-base storage/API remains available; its theoretical paired-access
+  saving is not a measured benefit of the selected single-step driver.
+- Full-SA locate uses a bounded 32-request prefetch queue and direct packed
+  loads. Witness reuse, legacy coordinate projection, duplicate output slots,
+  and occurrence order remain intact. This backend avoids the old hash/dedup
+  work; the legacy locate backend retains its existing behavior.
+- Every K8 through K14 query encoder uses block encoding, including partial
+  tails. K1 through K7 are specialized too. K remains configurable, default 14;
+  small references should use a smaller table, such as K10.
+- New v2 sidecars store the selected prefix table, internal K10, and complete
+  terminal rank metadata offline. K10 shares the selected table when K=10;
+  other K values add a 16 MiB internal table. The v2 header is 1,024 bytes.
+  Rank masks are compile-time constants.
+- The reader accepts v1 sidecars with their 808-byte header. A v1 K10 table is
+  reused directly; v1 with another K retains the explicitly logged runtime
+  K10 compatibility build. Re-preparing the bundle removes that work.
+- Reference identity, geometry, CRC, and semantic verification remain at load.
+  Large payload validation uses at most eight workers with bounded state and
+  a serial fallback. It does not reconstruct acceleration tables. Reference
+  annotation decoding and optional editable `.alt` handling remain compatible.
 
-The SAM fixture covers valid reads shorter than 250 bases, single/paired-end
-input, ambiguous bases, repeats, reverse complements, substitutions, indels,
-clipping, altered seeding/occurrence thresholds, non-default alignment scores,
-a narrow band, and pairing/rescue switches. Both arms use identical arguments,
-thread count, batch size, and I/O settings. No header or alignment field is
-removed or normalized. The full arm must report that no legacy checkpoint or
-sampled-SA payload is allocated; missing backend activation fails the runner.
+The full backend allocates no legacy checkpoint, sampled-SA, or `TextSamples`
+payload. Chaining decisions, DP, scoring/ties, shared SMEM and SeqPair layouts,
+and floating-point options were not changed. No global LTO was introduced.
 
-## Architecture-gated seeding coverage
+## Final correctness results
 
-The ARM host cannot execute native AVX-512. A separate functional build used
-SIMDe 0.8.2 for the AVX-512 seeding translation unit while retaining the
-unchanged SSE DP/chaining algorithms in both original and candidate. Test-only
-platform adapters supplied Darwin timestamp names, CPU/timer substitutes, and
-consistent cross-witness capability gates in all consumers. The original and
-candidate received the same adaptations; candidate-only atomic counters
-observed new prefix and paired-extension activity without changing decisions.
-These adapted binaries are validation artifacts, not production releases.
+| Check | Result |
+| --- | --- |
+| Production Linux x86-64 SSE4.1 build, GCC 15.3 under emulation | Passed |
+| Production AVX-512 seeding object compilation, GCC 15.3 | Passed; compilation, not native execution |
+| Linux complete SAM, original vs candidate legacy/full v2 K8; 14 cases and two I/O/thread configurations | 56/56 comparisons passed |
+| Adapted AVX-512 route, full v2 K8 | 20/20 comparisons passed |
+| Adapted AVX-512 route, full v2 K10 | 12/12 comparisons passed |
+| Adapted AVX-512 route, v1 K8 runtime-K10 compatibility | 8/8 comparisons passed |
+| Adapted AVX-512 route, v1 K10 shared-table compatibility | 4/4 comparisons passed |
+| Adapted AVX-512 route, actual v2 K14 | 4/4 comparisons passed |
+| Existing sidecar prepare/load/profile smoke recipe | Passed |
+| Final counter-free timing outputs, including warmups | All 14 complete SAM outputs identical |
 
-The K=8 suite recorded 5,610 P1 prefix initializations, 9,422 pass-3 prefix
-initializations, 306,772 paired-extension calls, and 277,306 cached second-step
-hits. Cross-witness recorded 2,904 witnesses, 2,004 probes, and 19,400 direct
-SA-locate reuses. These nonzero counts show that the tested new and retained
-fast paths ran; they are not performance measurements. K=1 and the shared K=10
-configuration also passed SE/PE comparisons requiring verified binding and
-nonzero witness/probe counts in every arm. K=11 exercised a configured prefix
-longer than the internal K10 table, with 1,198 P1 prefix initializations and
-1,288 pass-3 initializations. A separate K=1 table plus `mem -k1` run covered
-the initial-single-base stopping special case. The functional simulation
-passed 84 comparisons; combined with the 56 production Linux comparisons,
-this gives 140 complete-SAM comparisons.
+The final production revision passed **104 complete-SAM comparisons**, in
+addition to the timing-output checks. Comparisons include headers and record
+order, with no field normalization. Fixtures cover valid short reads, SE/PE,
+repeats, reverse complements, substitutions, indels, Ns, clipping, seeding and
+occurrence thresholds, non-default scoring, narrow bands, and pairing/rescue
+options. Identical argv, thread count, batch size, and I/O settings are used
+within each comparison. Backend activation and zero legacy payload allocation
+are required. Offline/shared K10 markers are checked where K10 is applicable;
+`mem -k1` correctly does not use the internal K10 shortcut.
 
-## Validation setup
+The actual final K14 sidecar is **4,311,986,368 bytes**. Its fifth section starts
+at byte 4,295,209,152, beyond 4 GiB, and contains the 16,777,216-byte internal K10
+payload. Construction, loading, and complete SAM were exercised. This is a
+small reference with a real 4 GiB prefix table, not a human-reference build.
 
-The test runners and generated fixtures were retained locally and are not
-included in this repository change. Original and candidate were built with
-the same compiler, flags, and ISA within each comparison. The existing
-`make check` command remains available for ordinary indexing/profile smoke
-coverage. Full-backend results above came from the separate local tools.
+Focused final-v2 backend checks passed natively and under ASan/UBSan: every-row
+SA/rank on K1/K8/K10 fixtures; all 1,048,576 internal K10 states, including empty
+insertion states; move construction/assignment; v1 compatibility; and 29
+malformed-v2 cases covering geometry, CRC, and section seams. Packed-width
+helpers cover widths 1 through 57. Earlier retained-kernel checks include
+8,730,192 SIMD same-tile differential intervals and 39,988 K1-through-K14 encoder
+checks, including N/255 at every position and exact-K guard-page buffers.
+The actual queue class passed sanitizer tests for wraparound, duplicates,
+and witness gaps; a coordinate trace matched 805,417 values and their order.
+These component checks do not replace complete mapper comparisons.
 
-A native follow-up should use AVX-512 executables to cover the full
-seeding/witness route; SSE checks alone do not exercise those
-architecture-gated paths. Use identical reference/input files, argv, thread
-count, batch size, and runtime settings; compare every SAM byte without
-header normalization. Require explicit full-index activation and actual
-prefix, paired-extension, and witness activity when checking those routes.
+Test sources, runners, fixtures, logs, binaries, and manifests are retained
+locally and excluded from the PR. The runtime container lacks `make`, so the
+existing smoke recipe was invoked directly as
+`python3 -B test/smoke.py ./bwa-mem2.sse41` after the successful production build.
+Strict sidecar file binding was preserved; successful Linux runs built and
+consumed their indexes on the container-local filesystem.
 
-The local Docker bind mount changed source ctime shortly after creating the
-reference, despite unchanged bytes and CRCs. The strict binding correctly
-rejected that run. The successful Linux run built the index, sidecars, and
-results on the container's local filesystem, and copied results out only
-after all comparisons completed. No production binding check was relaxed.
+## Final K10 A/B timing
 
-## Local simulation timing
+Configuration: macOS ARM64, Clang 21 `-O3`, SIMDe AVX-512 seeding with identical
+platform adaptations in both arms, and unchanged SSE DP algorithms lowered
+for ARM. The synthetic reference has 5,131,072 bases; input is 30,000 PE150 pairs
+including repeats, exact reads, mismatches, indels, Ns, and clipping. Both arms
+use K10, one mapping thread, and fixed `-K 1000000`, with identical auxiliary
+sidecars and argv. The full arm uses the final v2 index. Index construction is
+excluded. No diagnostic atomics or witness tracing are present in timed loops.
 
-The new backend did **not show an end-to-end speedup** in this experiment.
-The median paired full/original wall-time ratio was **1.0174**, a 1.7% higher
-point estimate for the full backend. The effect is small relative to the
-observed run-to-run variation; it does not establish a stable native-hardware
-regression or improvement.
+Each arm has one warmup, followed by six alternating AB/BA pairs. A sleep
+inhibitor and internal/external clock plausibility guards are active; all
+final rounds passed. Shared stage counters print nine decimal places, but
+that precision does not remove timer/scheduling noise. External wall time
+includes startup, validation, mapping, SAM output, and teardown.
 
-Configuration: macOS ARM64; Apple Clang 21 with `-O3`; the same hybrid SIMDe
-AVX-512 seeding and SSE DP adaptations in both arms; K=10; one mapping thread;
-`-K 1000000`; a 5,131,072-base synthetic reference and 30,000 PE150 read pairs.
-The data include repeat-derived pairs, exact reads, mismatches, short indels,
-Ns, and clipping. Candidate-only diagnostic atomics and cross-witness tracing
-were removed before timing. Both arms used the same launcher, command line,
-reference, reads, and repeat/witness sidecars.
-
-Each arm had one warmup, followed by six alternating AB/BA paired rounds.
-External wall time includes startup, index loading/validation, table setup,
-mapping, SAM output, and teardown. Index construction is excluded. All 14
-complete SAM outputs, including headers and record order, were identical.
-
-| Metric | Original NuBWA | Full backend |
-| --- | ---: | ---: |
-| External wall-time median | 2.6152 s | 2.6791 s |
-| External wall-time range | 2.6063–2.7091 s | 2.6582–2.8264 s |
-| Index-read median | 0.010 s | 0.030 s |
-| Processing median | 2.590 s | 2.635 s |
-| SMEM median | 0.090 s | 0.130 s |
-| SAL including chaining median | 0.020 s | 0.020 s |
-| Alignment-extension median | 2.395 s | 2.410 s |
-
-Stage medians are calculated from logs rounded to 0.01 seconds. Stages can
-be nested and must not be summed. The nested SA-lookup timer changed from a
-0.01-second median to a displayed 0.00 seconds; that is below the display
-resolution, not zero lookup cost. Extension remains the dominant work in
-this fixture. Increased SMEM and index-loading time offset any visible locate
-savings in the complete run.
-
-| Pair | Run order | Original wall | Full wall | Full / original |
-| --- | --- | ---: | ---: | ---: |
-| 1 | Original, full | 2.6218 s | 2.6582 s | 1.0139 |
-| 2 | Full, original | 2.6063 s | 2.8264 s | 1.0844 |
-| 3 | Original, full | 2.6085 s | 2.7265 s | 1.0452 |
-| 4 | Full, original | 2.7091 s | 2.6921 s | 0.9937 |
-| 5 | Original, full | 2.6563 s | 2.6662 s | 1.0037 |
-| 6 | Full, original | 2.6081 s | 2.6627 s | 1.0209 |
-
-The ratio of the two arm medians is 1.0245; the median of the six paired
-ratios is 1.0174. These are different summaries, not conflicting measurements.
-The reference uses 24-bit SA coordinates and K10. Human-reference coordinates
-would use 33 bits in the design example, with a much larger working set and
-K14 table. The original vector-popcount route is simulated while the new rank
-route is scalar code; SIMDe can bias their relative costs in either direction.
-No native AVX-512 or human-reference performance conclusion follows from
-these local timings. Benchmark scripts, fixtures, logs, and binary hashes
-are retained locally and are excluded from this PR.
-
-## Follow-up: SMEM cost versus SA-locate savings
-
-A second run changed only the shared profiler's output precision to nine
-decimal places in both local binaries. It added no inner-loop counters and
-used the same fixture, indexes, runtime settings, and compiler options.
-Four alternating paired rounds followed one warmup per arm; all ten complete
-SAM outputs matched.
-
-| Stage median | Original | Full backend | Difference of medians |
+| Metric | Original median | Full v2 median | Median paired full minus original |
 | --- | ---: | ---: | ---: |
-| SMEM | 93.485 ms | 128.302 ms | +34.817 ms |
-| P1 SMEM | 59.211 ms | 86.288 ms | +27.077 ms |
-| P2 SMEM | 15.866 ms | 17.985 ms | +2.119 ms |
-| P3 SMEM | 11.622 ms | 17.174 ms | +5.552 ms |
-| SA lookup (`MEM_SA`) | 9.229 ms | 3.229 ms | −6.000 ms |
-| SAL including chaining | 23.687 ms | 17.227 ms | −6.460 ms |
+| P1 SMEM | 57.438 ms | 67.659 ms | +8.924 ms |
+| P2 SMEM | 15.335 ms | 16.215 ms | +0.708 ms |
+| P3 SMEM | 11.994 ms | 13.797 ms | +1.823 ms |
+| Total SMEM | 91.706 ms | 104.420 ms | **+12.072 ms** |
+| SA lookup, nested in SAL | 9.436 ms | 2.746 ms | **-6.831 ms** |
+| SAL including chaining | 23.861 ms | 16.741 ms | -7.119 ms |
+| Alignment extension | 2469.685 ms | 2463.360 ms | -1.161 ms |
+| Worker SAM processing | 65.279 ms | 66.173 ms | +0.652 ms |
+| Index loading/verification | 14.127 ms | 17.407 ms | +3.603 ms |
+| External wall time | 2.696106 s | 2.697846 s | +0.357 ms |
 
-The median paired differences were −5.950 ms for MEM_SA, −6.218 ms for SAL,
-and +35.787 ms for SMEM. The paired SMEM-plus-SAL difference was +29.693 ms.
-MEM_SA is nested inside SAL and must not be added to it. It times
-`get_sa_entries_prefetch`, including request enumeration, witness reuse,
-row deduplication, internal request scratch, prefetching, locate, and duplicate
-scatter. The outer coordinate-buffer allocation is outside that timer. SAL
-also includes chain construction and materialization; it is not pure lookup.
+Arm medians, paired differences, and paired ratios are different statistics.
+SA is nested inside SAL; do not add it again. The SMEM substage counters are
+not an exhaustive decomposition of total SMEM, and nested counters should
+not be summed to reconstruct wall time.
 
-SA location therefore improved by about 65%, or 2.9x, in this local experiment.
-Its original nine milliseconds were only about 0.35% of the roughly 2.6-second
-whole run; saving six milliseconds is about 0.23% of that total. A separate
-untimed coordinate trace showed 805,417 coordinate requests in each arm, of
-which 420,726 (52.2%) were already answered directly by witness reuse. Only
-the remaining 384,691 pre-deduplication requests can need ordinary row
-location, and deduplication reduces that work further. The trace does not
-measure the number of unique locate calls or LF steps. Coordinate traces and
-complete SAM outputs were identical across the two arms.
+SA speedup is the median of the six original/full pairs: **3.448x**, range
+**3.393–3.838x**. Chaining with lookup subtracted has a paired median reduction
+of 0.347 ms, with five of six pairs lower. Extension has three positive and
+three negative differences, so no stable improvement or regression is
+established. Worker SAM time is modestly higher in all six pairs; that result
+also remains an unresolved observation rather than a no-regression claim.
 
-### Controlled local ablations
+SMEM is slower in every pair, including each of P1/P2/P3. It remains the main
+blocking regression despite the SA saving. The paired wall-time ratio median
+is **1.000152**, effectively unchanged in this experiment. The requested
+combination of at least 3x SA lookup and no other regressions is **not met**.
 
-1. **Disable new paired extension/cache reuse.** Keep the new full SA, rank
-   storage, K10 table, witness path, scratch allocation, and every state-machine
-   event. Use single-base `extend` and disallow cached second-step matches.
-   Four clean alternating paired rounds plus warmups produced identical SAM.
-   SMEM medians fell from 127.863 to 115.842 ms; the median paired reduction was
-   12.130 ms. P1 medians fell from 86.231 to 76.891 ms. This measures the combined
-   paired-computation/cache/prefetch path, not a separate cost for each part.
-   A preliminary run overlapping a diagnostic trace was discarded. External
-   wall time did not demonstrate an improvement: the paired single/paired
-   ratio was 1.0033, with variation in the much larger extension stage.
-2. **Disable only the original P1 singleton shortcut.** Route that original
-   case through its existing general rank fallback. Three paired rounds plus
-   warmups produced identical SAM. Median paired increases were only 1.316 ms
-   for P1 and 1.268 ms for total SMEM. Losing this shortcut is therefore not the
-   main explanation for the original/full SMEM difference in this fixture.
+## Experiments informing the selection
 
-The measured paired-path cost explains part of the SMEM increase. The
-remaining difference has not been causally divided among the other changes,
-and the independent ablation deltas should not be treated as an additive
-cost model. Source inspection identifies further candidates:
+Earlier results describe intermediate candidates, not additional final-source
+qualification. All original artifacts, including unsuccessful experiments,
+are retained locally.
 
-- The full backend uses scalar bit-plane decoding and local-count reductions,
-  plus a rank directory, instead of the old inlined SIMD/base-specialized rank.
-- Object inspection confirms cross-translation-unit calls for full extension,
-  prefetching, and table access. The original hot helpers are inlined.
-- At K10, the new generic prefix encoder loops over bases, whereas the old
-  specialized encoder validates and packs eight bases together plus a tail.
-- `prefetch_rank` prefetches the beginning of a directory entry, but the always
-  used `first` and `first_greater` arrays begin at offsets 256 and 288. The entry
-  has no guaranteed 64-byte alignment. Better field placement/alignment or
-  targeted prefetching is a concrete improvement candidate; its contribution
-  was not measured here, and the directory is only about 50 KB in this fixture.
+- Porting original SMEM kernel techniques reduced intermediate full-backend
+  SMEM from 129.233 to 117.785 ms in one balanced three-arm window; original
+  NuBWA was 92.136 ms. This established a stage improvement, not overall parity.
+- Removing speculative second-step caches reduced SMEM by a paired median
+  10.622 ms in four isolated pairs, with every pair improving. This was selected.
+- SIMD-only same-tile rank was selected after combination testing. Applying
+  the same idea to scalar P2 increased P2 time in all four isolated pairs
+  (median +1.225 ms); the scalar experiment was removed.
+- The direct-load queue without hash/dedup reduced SA medians from 3.256 to
+  2.382 ms in four isolated pairs, all improving. Duplicate output semantics
+  are unchanged. Final original-baseline results are the table above.
+- Restricted prediction gates, pairing only across tiles, and compile-time
+  backend specialization did not establish useful gains and were not retained.
+- A pre-v2 combined candidate measured 3.730x SA speedup with SMEM +11.705 ms.
+  The final v2 result, **3.448x and +12.072 ms**, supersedes those headline figures.
 
-These observations support improving the new rank implementation before
-claiming a pipeline speedup. They do not show that two-base rank is inherently
-slower for a human-reference, native AVX-512 workload. All ablations and
-precision/trace changes were local only; production code was not changed by
-this investigation, and no test or benchmark files were added to the PR.
+K14 was also timed on the same small synthetic reference using the preceding
+combined candidate. In six pairs, original K10 versus candidate K14 gave SMEM
+medians 91.315 versus 285.776 ms and a paired +194.149 ms; SA speedup was only
+1.721x. Startup added about 3.872 s separately. The 4 GiB table is therefore
+not a good choice for this measured small-reference configuration. Memory,
+cache, and TLB pressure are plausible explanations, not isolated causes.
+This does not establish the best K for a human reference. Final v2 K14 was
+validated for correctness, not retimed for performance.
 
-## Limits
+One earlier experimental timing window had an implausible internal duration
+consistent with host sleep/clock differences. That entire window was rejected
+and rerun with sleep inhibition and clock guards; it was not selectively
+trimmed. A separate K14 harness attempt failed a witness-activation check
+because of auxiliary path binding; no timing was accepted until the complete
+window passed with the correct bindings. Neither issue changed production
+identity checks or alignment decisions.
 
-- No human-reference SAM comparison or representative native AVX-512 timing
-  has been run for this new backend.
-- Default K=14 allocates a 4 GiB prefix table. Its full allocation/loading path
-  and human-scale construction have not been exercised on this 16 GiB host.
-- The 55 GB / 16-thread and 60 GB / 32-thread budgets remain capacity estimates,
-  not measured peak RSS guarantees. Loading and construction peaks need
-  separate measurement on the intended machine and reference.
-- Existing benchmark speedups in this repository refer to the previous
-  qualified Native8 binary, not this backend. No speedup is inferred from
-  emulated execution or from fewer logical rank/locate operations.
-- These tests provide bounded evidence of unchanged output. They do not prove
-  equivalence for every possible reference, read set, and option combination.
+## Limits and remaining work
+
+The ARM functional adaptations exercise the AVX-512 seeding route but do not
+execute native AVX-512 instructions. SIMDe may lower the old and new vector and
+scalar instruction patterns differently. These results cannot predict human
+reference speedups, DRAM traffic, or behavior at 16/32 threads. Human-reference
+construction, complete SAM equivalence, native throughput, and peak RSS remain
+unmeasured. The design's RAM figures are payload/capacity estimates, not
+observed peaks.
+
+Further work must resolve the SMEM regression and investigate the small SAM
+processing increase, then repeat native, end-to-end A/B with fixed inputs,
+argv, ISA, threads, and batch boundaries. Index loading remains separate.
+A rank layout closer to the original single-base kernel is a possible future
+experiment, not an implemented optimization or a promised speedup. Code is
+frozen for this publication; no performance qualification or merge is implied.
+
+See [the design and memory estimates](UNCOMPRESSED_SUFFIX_ARRAY.md) for the
+storage layout, dynamic-width calculation, offline construction, and usage.

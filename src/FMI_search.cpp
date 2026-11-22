@@ -28,6 +28,7 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
 *****************************************************************************************/
 
 #include <stdio.h>
+#include <array>
 #include <memory>
 #include "sais.h"
 #include "FMI_search.h"
@@ -40,6 +41,9 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
 #include "profiling.h"
 #include "index_memory.h"
 #include "sa_row_cache.h"
+#ifdef BWAOPT_FULL_SA_INDEX
+#include "full_sa_queue.h"
+#endif
 #ifdef BWAOPT_FULL_SA_INDEX
 #include "full_fm_index.h"
 #endif
@@ -64,6 +68,19 @@ extern "C" {
 #ifdef __cplusplus
 }
 #endif
+
+namespace {
+constexpr std::array<uint64_t, 64> make_rank_masks()
+{
+    std::array<uint64_t, 64> masks{};
+    for (size_t i = 1; i < masks.size(); ++i)
+        masks[i] = UINT64_MAX << (64 - i);
+    return masks;
+}
+// Fixed by the BWT block layout, not by a genome or a mapping run.
+alignas(64) auto rank_masks = make_rank_masks();
+static_assert(CP_BLOCK_SIZE == 64, "rank mask block width");
+}
 
 FMI_search::FMI_search(const char *fname)
 {
@@ -92,8 +109,6 @@ FMI_search::~FMI_search()
     if(sa_ls_word)
         _mm_free(sa_ls_word);
     release_checkpoints(false);
-    if(one_hot_mask_array)
-        _mm_free(one_hot_mask_array);
 }
 
 void FMI_search::release_checkpoints(bool during_aln)
@@ -570,15 +585,7 @@ void FMI_search::try_load_full_index(FILE *legacy_file)
 
 void FMI_search::load_index(int nthreads)
 {
-    one_hot_mask_array = (uint64_t *)_mm_malloc(64 * sizeof(uint64_t), 64);
-    one_hot_mask_array[0] = 0;
-    uint64_t base = 0x8000000000000000L;
-    one_hot_mask_array[1] = base;
-    int64_t i = 0;
-    for(i = 2; i < 64; i++)
-    {
-        one_hot_mask_array[i] = (one_hot_mask_array[i - 1] >> 1) | base;
-    }
+    one_hot_mask_array = rank_masks.data();
 
     char *ref_file_name = file_name;
     //beCalls = 0;
@@ -1610,6 +1617,19 @@ void FMI_search::get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray,
         }
     };
 
+#ifdef BWAOPT_FULL_SA_INDEX
+    if (full_index && !force_scalar && requested <= INT32_MAX) {
+        // Local experiment: preserve witness emission and the prefetch FIFO,
+        // but perform the same immutable packed-SA lookup for every row.
+        sa_lookup::FullSAQueue<paired_fm::FullIndex> queue(*full_index, coordArray);
+        enumerate([] {}, [&](int64_t row, size_t slot) {
+            queue.push(row, slot);
+        });
+        queue.finish();
+        return;
+    }
+#endif
+
     std::unique_ptr<void, decltype(&_mm_free)> oversized(nullptr, _mm_free);
     int64_t *pos_ar = nullptr;
     if (!force_scalar && requested <= INT32_MAX && requested <= SIZE_MAX / (2 * sizeof(int64_t))) {
@@ -1666,21 +1686,6 @@ void FMI_search::get_sa_entries_prefetch(SMEM *smemArray, int64_t *coordArray,
         map_ar[id++] = output_slot;
     });
     
-#ifdef BWAOPT_FULL_SA_INDEX
-    if (full_index) {
-        constexpr int ahead = SA_PREFETCH_DEPTH;
-        for (int j = 0; j < std::min(id, ahead); ++j)
-            full_index->prefetch(pos_ar[j]);
-        for (int j = 0; j < id; ++j) {
-            if (j + ahead < id) full_index->prefetch(pos_ar[j + ahead]);
-            coordArray[map_ar[j]] = full_index->locate(pos_ar[j]);
-        }
-        for (size_t q = duplicate_begin; q < requested; ++q)
-            coordArray[map_ar[q]] = coordArray[pos_ar[q]];
-        return;
-    }
-#endif
-
 #if defined(BWAOPT_TEXT_SA_REPLAY) || defined(BWAOPT_TEXT_SA_INDEX)
     if (text_samples)
         text_samples->locate_grouped(legacy, pos_ar, map_ar, id, coordArray);

@@ -129,7 +129,7 @@ $(SAFE_STR_LIB):
 sidecars: tools/nubwa-full-index tools/nubwa-text-sa tools/nubwa-repeat-prefix
 
 tools/nubwa-full-index: tools/full_index.cpp src/full_fm_index.cpp src/paired_fm_index.cpp src/paired_fm_index_sidecar.cpp \
-    src/full_fm_index.h src/paired_fm_index.h src/paired_fm_parallel.h src/FMI_search.h src/macro.h
+    src/full_fm_index.h src/full_fm_index_inline.h src/paired_fm_index.h src/paired_fm_parallel.h src/FMI_search.h src/macro.h
 	$(CXX) -std=c++17 -O3 -DSAIS=1 $(CPPFLAGS) $(INCLUDES) $(filter %.cpp,$^) -pthread -lz -o $@
 
 tools/nubwa-text-sa: tools/text_sa.cpp src/paired_fm_index.cpp src/paired_fm_index_sidecar.cpp \

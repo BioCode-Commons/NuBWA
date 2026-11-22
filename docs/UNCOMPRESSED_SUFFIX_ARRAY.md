@@ -1,6 +1,6 @@
 # Uncompressed Suffix Array
 
-Status: implemented as an opt-in Native8 backend. The full index, two-base rank, and configurable prefix table are stored in one versioned sidecar. Small-reference correctness validation is recorded in [the validation report](FULL_INDEX_VALIDATION.md); human-reference throughput and peak RSS have not been measured for this backend.
+Status: implemented as an opt-in Native8 backend. The full index, two-base rank layout, configurable prefix table, and internal K10 table are stored in one versioned sidecar. The current SMEM driver uses single-step rank calls; speculative second-step caches were removed after local A/B testing. Small-reference correctness validation is recorded in [the validation report](FULL_INDEX_VALIDATION.md); human-reference throughput and peak RSS have not been measured for this backend.
 
 The backend replaces sampled suffix-array location with a full, bit-packed suffix array, replaces the current single-base rank backend with two-base rank, and adds a user-configurable K-mer interval table. K defaults to 14 for human-scale references; users can select a smaller value, such as 10, for smaller genomes. It targets CPU mapping of short reads shorter than 250 bases while preserving the original SAM bytes and record order.
 
@@ -35,7 +35,7 @@ b = max(1, bit_width(N - 1))
 payload_bytes = ceil(N * b / 8)
 ```
 
-The bit width is chosen once per reference, not separately for each element. The index header records the width, row count, format version, and reference binding. Offset arithmetic and returned coordinates remain wide integers; packing does not narrow the mapper's reference-coordinate interfaces.
+The bit width is chosen automatically once per reference, not separately for each element. **33 bits is an example for the stated human reference, not a hard-coded storage width.** The index header records the width, row count, format version, and reference binding. Offset arithmetic and returned coordinates remain wide integers; packing does not narrow the mapper's reference-coordinate interfaces.
 
 For `G ~= 3.1e9` and `N ~= 6.2e9`, `b = 33` and the payload is **25.575 GB**. A full `uint64_t` array would instead occupy 49.6 GB. There is no requirement to reserve a sign bit in the packed coordinate: true coordinates are in `[0, N - 1]`, and exceptional metadata is stored separately.
 
@@ -47,7 +47,7 @@ The accessor extracts one coordinate from the packed byte stream. A wide unalign
 - Preserve sentinel metadata and the distinction between a true coordinate and the legacy locate result. In the current text-SA path, the latter applies `p < legacy_cutoff ? 0 : p`.
 - Preserve which SA rows are selected from repetitive intervals, their output slots, and ordering. Full SA must not change `max_occ` sampling.
 - Adapt witness and repeat-prefix lookup interfaces so they can use the full-SA backend. Existing checks tied to a `TextSamples` object or stride 8 must not silently disable those fast paths.
-- Keep requests already answered by witness reuse off the SA path. Re-evaluate batching, prefetch distance, and row-deduplication overhead for direct loads rather than retaining the LF-walk scheduling machinery unchanged.
+- Keep requests already answered by witness reuse off the SA path. The full backend now uses a fixed 32-request prefetch queue and direct packed loads, without the legacy per-read hash/deduplication or full-batch request/scatter arrays. Duplicate occurrences retain their original slots and values; the legacy locate backend keeps its existing deduplication.
 
 ### Expected access reduction
 
@@ -60,7 +60,7 @@ Use the existing prototype's layout as the starting point:
 | Structure | Contents | Granularity |
 | --- | --- | --- |
 | 64-byte aligned tile | Sixteen `uint16_t` local pair counts and four `uint64_t` bit planes | 64 BWT rows |
-| 320-byte rank directory | Global pair counts, pair-greater counts, first-base counts, and first-base-greater counts | 65,536 BWT rows |
+| 64-byte aligned, 320-byte rank directory | Global pair counts, pair-greater counts, first-base counts, and first-base-greater counts | 65,536 BWT rows |
 
 The four bit planes encode the two predecessor bases. Local counters are relative to the directory's superblock; their bounded range is what permits 16-bit storage. The directory provides the wide cumulative counts. Sentinel-related exceptional positions remain explicit.
 
@@ -79,6 +79,10 @@ At `N ~= 6.2e9`, tiles use **6.200 GB** and the directory uses **0.030273 GB**, 
 `extend_two` returns both the first and second interval. The SMEM driver must consume the first result exactly as it would consume a single-base extension: record width changes, apply thresholds, update the frontier, and honor stopping and output rules. Only then may it consume the second result. Query ambiguity, the end of a query, or a phase transition may require a single-base operation.
 
 The new backend must therefore also provide single-base rank/extension. That fallback uses the new tiles; it must not require a resident copy of the old `CP_OCC`. The rank storage must also be separated from the prototype's inherited sampled-SA storage when combined with full SA.
+
+The full backend carries over the original SMEM kernel optimizations: P1/P3 use AVX-512 lane-wise rank population counts with the existing VPOPCNTDQ selection and AVX-512BW fallback; P2 uses base-specialized scalar single steps. P1 retains the matching-singleton shortcut. Rank, extension, prefetch, and table accessors are inlined, and rank prefetch targets the directory's final cache line containing `first` and `first_greater`. The SIMD path shares endpoint work within one tile. The scalar same-tile experiment was rejected because P2 regressed.
+
+The selected driver computes one rank result per existing SMEM event and no longer maintains speculative two-step caches. The two-base storage and `extend_two` API remain available, but are not used to speculate in the selected SMEM driver. This choice improved local simulation time; it is not a native AVX-512 qualification. [The validation report](FULL_INDEX_VALIDATION.md) records the remaining SMEM regression.
 
 ### Expected access reduction
 
@@ -103,6 +107,20 @@ At K=14, the table uses **4.294967 GB**. Sixteen-byte-aligned 16-byte entries ke
 ### User parameter and genome-size guidance
 
 Both `tools/nubwa-full-index` and `tools/nubwa prepare` accept `--seed-table-k K`, with default 14 and supported range 1 through 14. Mapping uses the K recorded in the sidecar. This parameter is independent of `mem -k`, which controls the minimum seed length.
+
+Every K from 8 through 14 uses block query encoding, including the intermediate widths:
+
+| K | Query bytes packed per block | Prefix-table payload |
+| --- | --- | ---: |
+| 8 | 8 | 1 MiB |
+| 9 | 8 + 1 | 4 MiB |
+| 10 | 8 + 2 | 16 MiB |
+| 11 | 8 + 3 | 64 MiB |
+| 12 | 8 + 4 | 256 MiB |
+| 13 | 8 + 5 | 1 GiB |
+| 14 | 8 + 6 | 4 GiB |
+
+The encoder combines canonical-base validation with packing and reads exactly K bytes, including the partial tail. It preserves N-triggered fallback and the existing prefix eligibility/stopping rules. K1 through K7 also use a specialized partial block. This changes query encoding, not the table format or allocation size. The table lists one configurable table; the separate internal K10 table is retained when the configured K differs from 10.
 
 The header records K, format version, byte order, section geometry, reference binding, and CRCs. The builder reports prefix-table capacity before allocation. The current tool rebuilds the combined sidecar when K changes; a future converter could reuse its full SA and rank sections. Allocation and format checks run at construction/loading, without per-coordinate bounds checks in the hot accessor. An invalid explicitly requested full sidecar is rejected, rather than silently falling back to the sampled index.
 
@@ -215,7 +233,7 @@ Do not silently reduce `-K` to meet a memory target: batch boundaries affect pai
 
 ## Implementation and validation
 
-The full backend is independent of `TextSamples`. Bulk locate preserves row-cache reuse, duplicate slots, witness projection, and occurrence order, then performs prefetched packed loads instead of scheduling LF walks. Two-base search caches the second interval and consumes the first through the existing state machine; cached second steps do not issue redundant rank prefetches. Single-base fallback reads the same new rank tiles. The configurable table initializes eligible pass-3 and first-position pass-1 states, with the internal K10 table retained and shared when K=10.
+The full backend is independent of `TextSamples`. Bulk locate preserves duplicate output slots, witness projection, and occurrence order, then performs prefetched packed loads through a bounded queue. It avoids hash/deduplication overhead for this direct-load backend; the legacy backend is unchanged. SMEM uses one exact rank result at each original state-machine event. The configurable table initializes eligible pass-3 and first-position pass-1 states, with the internal K10 table retained and shared when K=10.
 
 ```sh
 make -j4 CC=gcc CXX=g++ BWAOPT_NATIVE8=1
@@ -228,6 +246,12 @@ NUBWA_SIDECARS=reference-sidecars ./tools/nubwa mem -t 16 reference.fa reads.fq 
 ./tools/nubwa-full-index reference.fa reference.full-index --seed-table-k 10
 BWAOPT_FULL_INDEX=reference.full-index ./tools/nubwa mem -t 16 reference.fa reads.fq > reads.sam
 ```
+
+New builds write **sidecar version 2** with a 1024-byte header. Index-only preprocessing runs in the offline builder: reference-dependent SA bit width, all packed coordinates, rank tiles/directories and terminal summary, the selected K-mer table, and the internal K10 table. The K10 table shares the selected payload when K=10; otherwise it adds 16 MiB on disk and replaces the same 16 MiB formerly built at startup. `tools/nubwa prepare` also builds the existing repeat-prefix annotation and witness binding in the same offline preparation step. The 64 fixed rank masks are compile-time constants.
+
+Mapping loads these prepared structures and retains reference identity, geometry, CRC, and semantic verification. Large SA/seed validation can use at most eight workers, with bounded temporary state and a serial fallback. These checks protect loaded artifacts; they do not reconstruct acceleration tables. Reference annotation decoding, including the optional editable `.alt` input, retains the existing behavior. Read-dependent statistics, query profiles, and scoring-option-dependent data stay in the mapper.
+
+The reader still accepts version 1 (808-byte header). A v1 K10 index already shares its saved K10 table. A v1 index with another K lacks that payload and retains its explicitly logged compatibility construction at startup. Re-run the offline builder or `prepare` to obtain a v2 bundle and remove that legacy construction. A malformed v2 internal table is rejected; the reader does not silently disable its fast paths.
 
 The offline converter reads the legacy checkpoints and samples, writes packed coordinates directly during an LF traversal, and never creates a temporary `uint64_t[N]` SA or ISA. Its peak memory includes both the source index and the new sections; the mapping budgets above are not builder-memory limits.
 
@@ -260,12 +284,14 @@ The design does not claim minimum possible RAM accesses, a 2x rank speedup, or a
 
 ## Source map
 
-- [`full_fm_index.h`](../src/full_fm_index.h) and [`full_fm_index.cpp`](../src/full_fm_index.cpp): packed full SA, two-base rank, configurable prefix table, and sidecar validation.
+- [`full_fm_index.h`](../src/full_fm_index.h), [`full_fm_index_inline.h`](../src/full_fm_index_inline.h), and [`full_fm_index.cpp`](../src/full_fm_index.cpp): packed full SA, inline scalar rank/extension, configurable prefix table, and sidecar validation.
+- [`full_fm_simd.h`](../src/full_fm_simd.h): full-index SIMD rank and specialized K1 through K14 query encoding.
 - [`tools/full_index.cpp`](../tools/full_index.cpp): offline legacy-index converter.
+- [`full_sa_queue.h`](../src/full_sa_queue.h): bounded direct-locate prefetch queue.
 - [`FMI_search.h`](../src/FMI_search.h): backend ownership, SMEM, and prefix-entry declarations.
 - [`FMI_search.cpp`](../src/FMI_search.cpp): full/legacy loading, coordinate lookup, legacy projection, and row reuse.
 - [`paired_fm_index.h`](../src/paired_fm_index.h) and [`paired_fm_index.cpp`](../src/paired_fm_index.cpp): `TextSamples`, two-base tiles/directories, and one-/two-step extension prototype.
-- [`FMI_smem_batch.cpp`](../src/FMI_smem_batch.cpp): prefix-table dispatch, two-step SMEM state machine, legacy SIMD rank, and witness gates.
+- [`FMI_smem_batch.cpp`](../src/FMI_smem_batch.cpp): offline-prefix dispatch, single-step SMEM event processing, legacy SIMD rank, and witness gates.
 - [`repeat_prefix.h`](../src/repeat_prefix.h) and [`cross_witness.h`](../src/cross_witness.h): retained repeat annotation and reuse structures.
 - [`fastmap.cpp`](../src/fastmap.cpp) and [`bwamem.cpp`](../src/bwamem.cpp): batch/workspace allocation, reference lifetime, and cached alignment buffers.
 - [`OPTIMIZATIONS.md`](OPTIMIZATIONS.md): current runtime profile, sidecars, and SAM compatibility contract.

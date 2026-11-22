@@ -14,7 +14,7 @@ The standard index is enough for alignment. The `prepare` command builds four ad
 
 | File | Purpose |
 | --- | --- |
-| `reference.full-index` | Packed full SA, two-base rank, and configurable K-mer table |
+| `reference.full-index` | Packed full SA, two-base rank layout, selected K-mer and internal K10 tables |
 | `reference.repeat-prefix` | Capped repeat lengths used during seeding |
 | `reference.repeat-prefix.mmap` | Receipt for the annotation produced by the builder |
 | `reference.cross-witness` | Binding of the verified indexed text to its FM-index |
@@ -30,6 +30,8 @@ NUBWA_SIDECARS=reference-sidecars ./tools/nubwa mem -t 16 \
 The arguments after the index prefix are a new output directory, an existing scratch directory, a byte limit for the repeat-prefix spool, and an optional worker count from 1 to 8. The example allows 60 GB of scratch for a GRCh38-sized index. Smaller indexes need less. The builder checks available space before spooling, needs additional room for final sidecars, and publishes the bundle only after all builders succeed. The full-index builder reads legacy checkpoints and stock SA samples while building its packed arrays. `--seed-table-k K` selects K in 1..14, with default 14; a small genome may use 10 or less. Each increment quadruples the table size: K10 is 16 MiB, K14 is 4 GiB. The parameter changes acceleration, not seeding sensitivity. Prepare the sidecars on a machine with enough memory for the index and construction buffers.
 
 Keep the reference index and sidecars immutable while mapping. Sidecars bind to the files they were generated against, including filesystem identity. Rebuild them after replacing or copying the index or sidecar files. An explicitly requested full index with an invalid binding or payload is rejected. Older optional text-SA/repeat mmap paths retain their validated fallback behavior. Linux systems with `MADV_POPULATE_READ` can use the mapped repeat annotation, and others use the copied annotation.
+
+The full backend uses block query encoding for all K8 through K14 widths, including their partial tails, and retains support for K1 through K7. The SMEM kernel port restores P1/P3 SIMD population counts, P2 base specialization, and the P1 singleton shortcut, with inline rank access and corrected directory prefetch. The selected driver removes speculative second-step caches; the extension DP is unchanged. New sidecar version 2 stores internal K10 and terminal rank metadata offline, with v1 compatibility retained. SA bit width is always computed from the actual index, not fixed at 33. See [validation and local simulation results](FULL_INDEX_VALIDATION.md) before interpreting these changes as a throughput improvement.
 
 ## SAM compatibility
 

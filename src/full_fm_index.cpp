@@ -29,6 +29,7 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
 
 // Pair-rank implementation derived from paired_fm_index.cpp in this repository.
 #include "full_fm_index.h"
+#include "paired_fm_parallel.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -36,6 +37,8 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
 #include <cstdio>
 #include <fstream>
 #include <limits>
+#include <new>
+#include <system_error>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -73,35 +76,6 @@ uint64_t high_prefix(unsigned offset)
 uint64_t equal_bits(uint64_t low, uint64_t high, Base a)
 {
     return (low ^ (uint64_t{a & 1} - 1)) & (high ^ (uint64_t{a >> 1} - 1));
-}
-
-uint64_t greater_bits(uint64_t low, uint64_t high, Base a)
-{
-    const uint64_t high_differs = high ^ (uint64_t{0} - (a >> 1));
-    return (high & high_differs) | (low & ~high_differs & (uint64_t{a & 1} - 1));
-}
-
-uint64_t packed_local(const uint16_t *counts)
-{
-    static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "packed counter lane order");
-    uint64_t packed;
-    std::memcpy(&packed, counts, sizeof(packed));
-    return packed;
-}
-
-unsigned sum_lanes(uint64_t packed)
-{
-    // A tile-start prefix has at most 65,472 rows. No partial lane sum
-    // can carry into a neighboring 16-bit lane.
-    return (packed * 0x0001000100010001ULL) >> 48;
-}
-
-unsigned local_first_greater(const uint16_t *counts, Base a)
-{
-    const uint64_t group_one = packed_local(counts + 4) & (uint64_t{0} - (a < 1));
-    const uint64_t group_two = packed_local(counts + 8) & (uint64_t{0} - (a < 2));
-    const uint64_t group_three = packed_local(counts + 12) & (uint64_t{0} - (a < 3));
-    return sum_lanes(group_one + group_two + group_three);
 }
 
 void validate_legacy_checkpoints(LegacyView legacy)
@@ -234,7 +208,10 @@ FullIndex FullIndex::build(LegacyView legacy, unsigned seed_k)
     for (Base a = 0; a < 4; ++a)
         for (Base b = 0; b < 4; ++b)
             index.pair_start_[a * 4 + b] = legacy.first[b] + legacy.rank(legacy.first[a], b);
-    index.build_seed_table(seed_k);
+    index.seed_k_ = seed_k;
+    index.build_seed_table(seed_k, index.seed_table_);
+    if (seed_k != 10) index.build_seed_table(10, index.internal_seed_table_);
+    index.bind_internal_seed_table();
     return index;
 }
 
@@ -261,140 +238,18 @@ size_t FullIndex::rank_bytes() const
     return tiles_.size() * sizeof(Tile) + directory_.size() * sizeof(RankDirectory);
 }
 
-FullIndex::Endpoint FullIndex::endpoint(Row row, Base a, Base b, bool two) const
-{
-    const unsigned code = a * 4 + b;
-    Endpoint rank{};
-    if (row == rows_) {
-        rank = {end_.first[a], end_.first_greater[a], end_.pair[code], end_.pair_greater[code]};
-    } else {
-        const auto &tile = tiles_[row >> tile_shift];
-        const auto &dir = directory_[row >> directory_shift];
-        const uint64_t prefix = low_prefix(row & tile_mask);
-        const uint64_t first_bits = equal_bits(tile.planes[2], tile.planes[3], a) & prefix;
-        const uint64_t same_first = packed_local(tile.local.data() + a * 4);
-        rank.first = dir.first[a] + sum_lanes(same_first) + popcount(first_bits);
-        rank.first_greater = dir.first_greater[a] + local_first_greater(tile.local.data(), a) +
-                             popcount(greater_bits(tile.planes[2], tile.planes[3], a) & prefix);
-        if (two) {
-            rank.pair = dir.pair[code] + tile.local[code] +
-                        popcount(first_bits & equal_bits(tile.planes[0], tile.planes[1], b));
-            rank.pair_greater = dir.pair_greater[code] + sum_lanes((same_first >> (16 * b)) >> 16) +
-                               popcount(first_bits & greater_bits(tile.planes[0], tile.planes[1], b));
-        }
-    }
-    const unsigned missing_second = before_sentinel_ < row;
-    const unsigned exceptions = (sentinel_ < row) + missing_second;
-    rank.first += (a == first_at_one_) * missing_second;
-    rank.first -= (a == 0) * exceptions;
-    rank.first_greater += (first_at_one_ > a) * missing_second;
-    rank.pair -= (two && code == 0) * exceptions;
-    return rank;
-}
-
-Row FullIndex::rank(Row row, Base a) const
-{
-    return endpoint(row, a, 0, false).first;
-}
-
-Row FullIndex::pair_rank(Row row, Base a, Base b) const
-{
-    const unsigned code = a * 4 + b;
-    Row count;
-    if (row == rows_) {
-        count = end_.pair[code];
-    } else {
-        const auto &tile = tiles_[row >> tile_shift];
-        const auto &dir = directory_[row >> directory_shift];
-        const uint64_t equal = equal_bits(tile.planes[2], tile.planes[3], a) &
-                               equal_bits(tile.planes[0], tile.planes[1], b);
-        count = dir.pair[code] + tile.local[code] + popcount(equal & low_prefix(row & tile_mask));
-    }
-    return count - (code == 0) * ((sentinel_ < row) + (before_sentinel_ < row));
-}
-
-Interval FullIndex::extend(Interval interval, Base a) const
-{
-    const Row end = interval.k + interval.size;
-    const auto lo = endpoint(interval.k, a, 0, false);
-    const auto hi = endpoint(end, a, 0, false);
-    return {first_[a] + lo.first,
-            interval.l + contains(interval.k, end, sentinel_) + hi.first_greater - lo.first_greater,
-            hi.first - lo.first};
-}
-
-Extension FullIndex::extend_two(Interval interval, Base a, Base b) const
-{
-    const Row end = interval.k + interval.size;
-    const auto lo = endpoint(interval.k, a, b, true);
-    const auto hi = endpoint(end, a, b, true);
-    const Interval one{first_[a] + lo.first,
-                       interval.l + contains(interval.k, end, sentinel_) + hi.first_greater - lo.first_greater,
-                       hi.first - lo.first};
-    return {one, {pair_start(a, b) + lo.pair,
-                  one.l + (a == first_at_one_ && contains(interval.k, end, before_sentinel_)) +
-                      hi.pair_greater - lo.pair_greater,
-                  hi.pair - lo.pair}};
-}
-
-Extension FullIndex::extend_two_forward(Interval interval, Base a, Base b) const
-{
-    auto ext = extend_two({interval.l, interval.k, interval.size}, 3 - a, 3 - b);
-    std::swap(ext.first.k, ext.first.l);
-    std::swap(ext.second.k, ext.second.l);
-    return ext;
-}
-
-Base FullIndex::symbol(Row row) const
-{
-    if (row == sentinel_)
-        return 4;
-    if (row == before_sentinel_)
-        return first_at_one_;
-    const auto &tile = tiles_[row >> tile_shift];
-    const unsigned b = row & tile_mask;
-    return ((tile.planes[2] >> b) & 1) | (((tile.planes[3] >> b) & 1) << 1);
-}
-
-void FullIndex::prefetch(Row row) const
-{
-    __builtin_prefetch(positions_.data() + ((row * bit_width_) >> 3));
-}
-
-void FullIndex::prefetch_rank(Row row) const
-{
-    // N is a valid rank endpoint and uses the small terminal directory.
-    if (row < rows_) {
-        __builtin_prefetch(&tiles_[row >> tile_shift]);
-        __builtin_prefetch(&directory_[row >> directory_shift]);
-    }
-}
-
 size_t FullIndex::seed_table_bytes() const
 {
     return seed_table_.size() * sizeof(SeedEntry);
 }
 
-Interval FullIndex::seed_interval(uint32_t code) const
+void FullIndex::build_seed_table(unsigned k, std::vector<SeedEntry> &table)
 {
-    const SeedEntry &entry = seed_table_[code];
-    return {entry.start_low_width & entry_mask, entry.opposite_high_width & entry_mask,
-            (entry.start_low_width >> 40) | ((entry.opposite_high_width >> 40) << 24)};
-}
-
-void FullIndex::prefetch_seed(uint32_t code) const
-{
-    __builtin_prefetch(seed_table_.data() + code);
-}
-
-void FullIndex::build_seed_table(unsigned k)
-{
-    seed_k_ = k;
-    seed_table_.resize(size_t{1} << (2 * k));
+    table.resize(size_t{1} << (2 * k));
     const auto fill = [&](auto &self, unsigned depth, uint32_t code, Interval interval) -> void {
         if (depth == k) {
-            seed_table_[code] = {interval.k | ((interval.size & 0xffffff) << 40),
-                                 interval.l | ((interval.size >> 24) << 40)};
+            table[code] = {interval.k | ((interval.size & 0xffffff) << 40),
+                          interval.l | ((interval.size >> 24) << 40)};
             return;
         }
         // Preserve the stock forward-extension order, including all empty
@@ -417,35 +272,59 @@ void FullIndex::build_seed_table(unsigned k)
     }
 }
 
-void FullIndex::validate() const
+void FullIndex::validate(const std::array<uint32_t, 5> *expected_crc) const
 {
+    // Keep CRC and semantic checks in the same bounded working set. The
+    // builder has no disk checksums; the loader passes all payload CRCs.
+    constexpr size_t window_bytes = 64 * 1024;
+    const auto crc_window = [](uint32_t crc, const void *data, size_t bytes) {
+        return uint32_t(crc32_z(crc, static_cast<const Bytef *>(data), bytes));
+    };
+    const auto verify_crc = [&](unsigned section, uint32_t crc) {
+        if (expected_crc)
+            require(crc == (*expected_crc)[section], "incorrect full-index section checksum");
+    };
+    if (expected_crc)
+        verify_crc(2, crc_window(0, directory_.data(), directory_.size() * sizeof(RankDirectory)));
+
     std::array<Row, 16> counts{};
     RankDirectory block{};
-    for (Row t = 0; t < tiles_.size(); ++t) {
-        const Row begin = t << tile_shift;
-        const unsigned count = static_cast<unsigned>(std::min<Row>(64, rows_ - begin));
-        const uint64_t used = count == 64 ? UINT64_MAX : low_prefix(count);
-        const auto &tile = tiles_[t];
-        for (uint64_t plane : tile.planes)
-            require(!(plane & ~used), "invalid full-index rank padding");
-        if (begin % (Row{1} << directory_shift) == 0) {
-            block = summarize(counts);
-            const auto &disk = directory_[begin >> directory_shift];
-            require(disk.pair == block.pair && disk.pair_greater == block.pair_greater &&
-                    disk.first == block.first && disk.first_greater == block.first_greater,
-                    "invalid full-index rank directory");
-        }
-        for (Base a = 0; a < 4; ++a) {
-            for (Base b = 0; b < 4; ++b) {
-                const unsigned code = a * 4 + b;
-                require(tile.local[code] == counts[code] - block.pair[code],
-                        "invalid full-index relative rank");
-                counts[code] += popcount(used & equal_bits(tile.planes[2], tile.planes[3], a) &
-                                        equal_bits(tile.planes[0], tile.planes[1], b));
+    uint32_t tile_crc = 0;
+    constexpr Row window_tiles = window_bytes / sizeof(Tile);
+    for (Row tile_begin = 0; tile_begin < tiles_.size(); tile_begin += window_tiles) {
+        const Row tile_end = std::min<Row>(tiles_.size(), tile_begin + window_tiles);
+        if (expected_crc)
+            tile_crc = crc_window(tile_crc, tiles_.data() + tile_begin, (tile_end - tile_begin) * sizeof(Tile));
+        for (Row t = tile_begin; t < tile_end; ++t) {
+            const Row begin = t << tile_shift;
+            const unsigned count = static_cast<unsigned>(std::min<Row>(64, rows_ - begin));
+            const uint64_t used = count == 64 ? UINT64_MAX : low_prefix(count);
+            const auto &tile = tiles_[t];
+            for (uint64_t plane : tile.planes)
+                require(!(plane & ~used), "invalid full-index rank padding");
+            if (begin % (Row{1} << directory_shift) == 0) {
+                block = summarize(counts);
+                const auto &disk = directory_[begin >> directory_shift];
+                require(disk.pair == block.pair && disk.pair_greater == block.pair_greater &&
+                        disk.first == block.first && disk.first_greater == block.first_greater,
+                        "invalid full-index rank directory");
+            }
+            for (Base a = 0; a < 4; ++a) {
+                for (Base b = 0; b < 4; ++b) {
+                    const unsigned code = a * 4 + b;
+                    require(tile.local[code] == counts[code] - block.pair[code],
+                            "invalid full-index relative rank");
+                    counts[code] += popcount(used & equal_bits(tile.planes[2], tile.planes[3], a) &
+                                            equal_bits(tile.planes[0], tile.planes[1], b));
+                }
             }
         }
     }
-    require(counts == end_.pair, "incorrect full-index terminal rank");
+    verify_crc(1, tile_crc);
+    const auto terminal = summarize(counts);
+    require(terminal.pair == end_.pair && terminal.pair_greater == end_.pair_greater &&
+            terminal.first == end_.first && terminal.first_greater == end_.first_greater,
+            "incorrect full-index terminal rank");
     for (Row row : {sentinel_, before_sentinel_}) {
         if (row < rows_)
             for (uint64_t plane : tiles_[row >> tile_shift].planes)
@@ -458,17 +337,112 @@ void FullIndex::validate() const
         for (Base b = 0; b < 4; ++b)
             require(pair_start(a, b) == first_[b] + rank(first_[a], b), "incorrect full-index pair start");
     }
-    // The builder checks the complete LF cycle against legacy samples. At
-    // load time CRCs bind the payload; a sequential range/metadata pass avoids
-    // repeating a genome-length dependent LF walk before every mapping run.
-    Row cutoff = rows_;
-    for (Row row = 0; row < rows_; ++row) {
-        const Row value = true_position(row);
-        require(value < rows_, "full-index coordinate exceeds reference");
-        require((value == 0) == (row == sentinel_) &&
-                (value != 1 || row == before_sentinel_), "incorrect full-index sentinel coordinate");
-        if (!(row & legacy_sample_mask)) cutoff = std::min(cutoff, value);
+    // The builder checks the complete LF cycle against legacy samples. Load
+    // verification only scans the stored arrays; it never repeats that walk.
+    // Tiny payloads use the same scan without starting worker threads.
+    constexpr unsigned max_workers = 8;
+    constexpr uint64_t parallel_threshold = 8 * 1024 * 1024;
+    unsigned parts = expected_crc && uint64_t(positions_.size()) + seed_table_bytes() +
+        internal_seed_table_bytes() >= parallel_threshold
+        ? max_workers : 1;
+    struct Piece {
+        uint32_t position_crc = 0;
+        std::array<uint32_t, 2> seed_crc{};
+        size_t position_bytes = 0;
+        std::array<size_t, 2> seed_bytes{};
+        Row cutoff = 0, bad_row = 0;
+        unsigned row_error = 0; // 1: range, 2: sentinel; range wins at the same row.
+        std::array<size_t, 2> bad_seed{};
+    };
+    std::array<Piece, max_workers> pieces{};
+    const Row groups = (rows_ + 7) / 8;
+    const Row window_rows = (window_bytes / bit_width_) * 8;
+    constexpr size_t window_entries = window_bytes / sizeof(SeedEntry);
+    const auto scan = [&](size_t part) {
+        Piece piece;
+        piece.cutoff = piece.bad_row = rows_;
+        piece.bad_seed = {seed_table_.size(), internal_seed_table_.size()};
+        // Partition on groups of eight rows, so all internal boundaries are
+        // byte-aligned at every supported bit width. Only the last part owns
+        // the packed tail and its seven readable padding bytes.
+        const Row first_row = std::min<Row>(rows_, 8 * (groups * part / parts));
+        const Row last_row = std::min<Row>(rows_, 8 * (groups * (part + 1) / parts));
+        for (Row begin = first_row; begin < last_row; begin += window_rows) {
+            const Row end = std::min<Row>(last_row, begin + window_rows);
+            if (expected_crc) {
+                const size_t byte_begin = begin * bit_width_ / 8;
+                const size_t byte_end = end == rows_ ? positions_.size() : end * bit_width_ / 8;
+                const size_t bytes = byte_end - byte_begin;
+                piece.position_crc = crc_window(piece.position_crc, positions_.data() + byte_begin, bytes);
+                piece.position_bytes += bytes;
+            }
+            for (Row row = begin; row < end; ++row) {
+                const Row value = true_position(row);
+                if (value >= rows_) {
+                    if (piece.bad_row == rows_) { piece.bad_row = row; piece.row_error = 1; }
+                } else if ((value == 0) != (row == sentinel_) ||
+                           (value == 1 && row != before_sentinel_)) {
+                    if (piece.bad_row == rows_) { piece.bad_row = row; piece.row_error = 2; }
+                }
+                if (!(row & legacy_sample_mask)) piece.cutoff = std::min(piece.cutoff, value);
+            }
+        }
+        for (unsigned which = 0; which < 2; ++which) {
+            const auto &table = which ? internal_seed_table_ : seed_table_;
+            const size_t first_seed = table.size() * part / parts;
+            const size_t last_seed = table.size() * (part + 1) / parts;
+            for (size_t begin = first_seed; begin < last_seed; begin += window_entries) {
+                const size_t end = std::min(last_seed, begin + window_entries);
+                if (expected_crc) {
+                    const size_t bytes = (end - begin) * sizeof(SeedEntry);
+                    piece.seed_crc[which] = crc_window(piece.seed_crc[which], table.data() + begin, bytes);
+                    piece.seed_bytes[which] += bytes;
+                }
+                for (size_t code = begin; code < end; ++code) {
+                    const auto &entry = table[code];
+                    const Interval interval = full_index_detail::unpack_seed(
+                        entry.start_low_width, entry.opposite_high_width);
+                    const bool valid = interval.k <= rows_ && interval.l <= rows_ &&
+                        interval.size <= rows_ - interval.k && interval.size <= rows_ - interval.l;
+                    if (!valid && piece.bad_seed[which] == table.size()) piece.bad_seed[which] = code;
+                }
+            }
+        }
+        pieces[part] = piece;
+    };
+    try {
+        parallel_chunks(parts, parts, scan);
+    } catch (const std::system_error &) {
+        // parallel_chunks joins every started worker before propagating a
+        // resource failure. Recheck the complete payload on the caller.
+        parts = 1;
+        scan(0);
+    } catch (const std::bad_alloc &) {
+        parts = 1;
+        scan(0);
     }
+    Row cutoff = rows_, bad_row = rows_;
+    unsigned row_error = 0;
+    std::array<size_t, 2> bad_seed{seed_table_.size(), internal_seed_table_.size()};
+    uint32_t position_crc = 0;
+    std::array<uint32_t, 2> seed_crc{};
+    for (unsigned part = 0; part < parts; ++part) {
+        const auto &piece = pieces[part];
+        cutoff = std::min(cutoff, piece.cutoff);
+        if (piece.bad_row < bad_row) { bad_row = piece.bad_row; row_error = piece.row_error; }
+        // Combine disjoint byte ranges in file order, independently of worker
+        // completion order. Empty ranges contribute no bytes to either CRC.
+        if (piece.position_bytes)
+            position_crc = crc32_combine(position_crc, piece.position_crc, piece.position_bytes);
+        for (unsigned which = 0; which < 2; ++which) {
+            bad_seed[which] = std::min(bad_seed[which], piece.bad_seed[which]);
+            if (piece.seed_bytes[which])
+                seed_crc[which] = crc32_combine(seed_crc[which], piece.seed_crc[which], piece.seed_bytes[which]);
+        }
+    }
+    require(row_error != 1, "full-index coordinate exceeds reference");
+    require(row_error != 2, "incorrect full-index sentinel coordinate");
+    verify_crc(0, position_crc);
     require(true_position(0) == rows_ - 1 && cutoff == legacy_cutoff_ &&
             (rows_ == 1 || true_position(before_sentinel_) == 1), "incorrect full-index legacy projection");
     const size_t data_bytes = positions_.size() - 7;
@@ -476,15 +450,14 @@ void FullIndex::validate() const
     require(!used_bits || !(positions_[data_bytes - 1] >> used_bits), "invalid full-index packed padding");
     for (size_t i = data_bytes; i < positions_.size(); ++i)
         require(positions_[i] == 0, "invalid full-index read padding");
-    for (size_t code = 0; code < seed_table_.size(); ++code) {
-        const Interval interval = seed_interval(static_cast<uint32_t>(code));
-        require(interval.k <= rows_ && interval.l <= rows_ && interval.size <= rows_ - interval.k &&
-                interval.size <= rows_ - interval.l, "invalid full-index seed interval");
-    }
+    require(bad_seed[0] == seed_table_.size(), "invalid full-index seed interval");
+    verify_crc(3, seed_crc[0]);
+    require(bad_seed[1] == internal_seed_table_.size(), "invalid full-index internal seed interval");
+    verify_crc(4, seed_crc[1]);
 }
 
 namespace {
-constexpr uint32_t disk_version = 1, disk_endian = 0x01020304;
+constexpr uint32_t disk_version = 2, disk_endian = 0x01020304;
 constexpr uint64_t disk_alignment = 64;
 constexpr std::array<char, 8> disk_magic = {'N', 'U', 'B', 'F', 'U', 'L', 'L', '\0'};
 struct Section { uint64_t offset, length; uint32_t crc, reserved; };
@@ -512,35 +485,42 @@ template<class T>
 void read_section(std::ifstream &stream, const Section &section, std::vector<T> &output)
 {
     output.resize(section.length / sizeof(T));
+    if (!section.length) return;
     stream.seekg(static_cast<std::streamoff>(section.offset));
     require(bool(stream.read(reinterpret_cast<char *>(output.data()), section.length)),
             "truncated full-index section");
-    require(checksum(output.data(), section.length) == section.crc, "incorrect full-index section checksum");
+    // validate() checks this payload's CRC and semantics in bounded windows.
 }
-} // namespace
-
-struct FullIndex::DiskHeader {
+template<size_t Sections, size_t TerminalCounts>
+struct DiskHeaderLayout {
     std::array<char, 8> magic;
     uint32_t version, endian, bytes, width;
     Row rows, sentinel, before_sentinel, legacy_cutoff;
     uint32_t first_at_one, seed_k;
     std::array<Row, 5> first;
-    std::array<Row, 16> pair_start, terminal;
+    std::array<Row, 16> pair_start;
+    std::array<Row, TerminalCounts> terminal;
     ReferenceStamps stamps;
     std::array<uint64_t, 5> source_sizes;
     std::array<uint32_t, 5> source_checksums;
     uint32_t reserved;
-    std::array<Section, 4> sections;
+    std::array<Section, Sections> sections;
     uint32_t header_crc, reserved_tail;
 };
+using DiskHeaderV1 = DiskHeaderLayout<4, 16>;
+using DiskHeader = DiskHeaderLayout<5, 40>;
+static_assert(sizeof(DiskHeaderV1) == 808 && sizeof(DiskHeader) == 1024, "full-index disk headers");
+static_assert(offsetof(DiskHeaderV1, terminal) == offsetof(DiskHeader, terminal), "shared header prefix");
+} // namespace
 
 void FullIndex::write_sidecar(const std::string &path, const ReferenceStamps &stamps,
                             const ReferenceFingerprint &source) const
 {
     static_assert(std::is_trivially_copyable<DiskHeader>::value && sizeof(Section) == 24,
                   "full-index fixed disk structures");
-    static_assert(sizeof(DiskHeader) == 808, "full-index version-one header");
+    static_assert(sizeof(DiskHeader) == 1024, "full-index version-two header");
     require(rows_ && seed_k_, "cannot write an empty full index");
+    require(has_internal_seed_table(), "rebuild legacy full index to persist internal K10");
     DiskHeader header;
     std::memset(&header, 0, sizeof(header));
     header.magic = disk_magic;
@@ -556,13 +536,14 @@ void FullIndex::write_sidecar(const std::string &path, const ReferenceStamps &st
     header.seed_k = seed_k_;
     header.first = first_;
     header.pair_start = pair_start_;
-    header.terminal = end_.pair;
+    std::memcpy(header.terminal.data(), &end_, sizeof(end_));
     header.stamps = stamps;
     header.source_sizes = source.sizes;
     header.source_checksums = source.checksums;
-    const std::array<const void *, 4> data = {positions_.data(), tiles_.data(), directory_.data(), seed_table_.data()};
-    const std::array<size_t, 4> lengths = {positions_.size(), tiles_.size() * sizeof(Tile),
-                                         directory_.size() * sizeof(RankDirectory), seed_table_bytes()};
+    const std::array<const void *, 5> data = {positions_.data(), tiles_.data(), directory_.data(),
+                                             seed_table_.data(), internal_seed_table_.data()};
+    const std::array<size_t, 5> lengths = {positions_.size(), tiles_.size() * sizeof(Tile),
+        directory_.size() * sizeof(RankDirectory), seed_table_bytes(), internal_seed_table_bytes()};
     uint64_t cursor = sizeof(header);
     for (unsigned i = 0; i < data.size(); ++i) {
         const uint64_t offset = align_section(cursor);
@@ -602,15 +583,40 @@ FullIndex FullIndex::read_sidecar(const std::string &path, const ReferenceStamps
     std::ifstream stream(path, std::ios::binary | std::ios::ate);
     require(bool(stream), "cannot open full-index sidecar");
     const auto length = stream.tellg();
-    require(length >= static_cast<std::streamoff>(sizeof(DiskHeader)), "truncated full-index header");
+    struct Prefix { std::array<char, 8> magic; uint32_t version, endian, bytes, width; };
+    require(length >= static_cast<std::streamoff>(sizeof(Prefix)), "truncated full-index header");
+    stream.seekg(0);
+    Prefix prefix{};
+    require(bool(stream.read(reinterpret_cast<char *>(&prefix), sizeof(prefix))), "cannot read full-index header");
+    require(prefix.magic == disk_magic && prefix.endian == disk_endian &&
+            ((prefix.version == 1 && prefix.bytes == sizeof(DiskHeaderV1)) ||
+             (prefix.version == disk_version && prefix.bytes == sizeof(DiskHeader))),
+            "unsupported full-index sidecar format");
+    require(length >= static_cast<std::streamoff>(prefix.bytes), "truncated full-index header");
     stream.seekg(0);
     DiskHeader header{};
-    require(bool(stream.read(reinterpret_cast<char *>(&header), sizeof(header))), "cannot read full-index header");
-    require(header.magic == disk_magic && header.version == disk_version && header.endian == disk_endian &&
-            header.bytes == sizeof(header) && !header.reserved && !header.reserved_tail,
-            "unsupported full-index sidecar format");
-    require(header.header_crc == checksum(&header, offsetof(DiskHeader, header_crc)),
-            "incorrect full-index header checksum");
+    if (prefix.version == 1) {
+        DiskHeaderV1 legacy{};
+        require(bool(stream.read(reinterpret_cast<char *>(&legacy), sizeof(legacy))), "cannot read full-index header");
+        require(!legacy.reserved && !legacy.reserved_tail, "unsupported full-index sidecar format");
+        require(legacy.header_crc == checksum(&legacy, offsetof(DiskHeaderV1, header_crc)),
+                "incorrect full-index header checksum");
+        std::memcpy(&header, &legacy, offsetof(DiskHeader, terminal));
+        const auto terminal = summarize(legacy.terminal); // Legacy v1 compatibility only.
+        std::memcpy(header.terminal.data(), &terminal, sizeof(terminal));
+        header.stamps = legacy.stamps;
+        header.source_sizes = legacy.source_sizes;
+        header.source_checksums = legacy.source_checksums;
+        std::copy(legacy.sections.begin(), legacy.sections.end(), header.sections.begin());
+    } else {
+        require(bool(stream.read(reinterpret_cast<char *>(&header), sizeof(header))), "cannot read full-index header");
+        require(!header.reserved && !header.reserved_tail, "unsupported full-index sidecar format");
+        require(header.header_crc == checksum(&header, offsetof(DiskHeader, header_crc)),
+                "incorrect full-index header checksum");
+    }
+    require(header.magic == prefix.magic && header.version == prefix.version &&
+            header.endian == prefix.endian && header.bytes == prefix.bytes,
+            "full-index header changed while loading");
     require(rows && rows <= entry_mask && header.rows == rows && header.sentinel == sentinel && sentinel < rows &&
             header.width == full_index_detail::packed_width(rows) &&
             header.seed_k >= 1 && header.seed_k <= 14,
@@ -626,11 +632,13 @@ FullIndex FullIndex::read_sidecar(const std::string &path, const ReferenceStamps
                                 ((rows >> SA_COMPX) + 1) * 5;
     require(header.source_sizes[0] == expected_legacy && header.source_sizes[1] == rows - 1,
             "full-index source geometry mismatch");
-    const std::array<uint64_t, 4> expected = {packed_bytes(rows, header.width),
+    const std::array<uint64_t, 5> expected = {packed_bytes(rows, header.width),
         ((rows - 1) / 64 + 1) * sizeof(Tile), ((rows - 1) / (Row{1} << directory_shift) + 1) * sizeof(RankDirectory),
-        (Row{1} << (2 * header.seed_k)) * sizeof(SeedEntry)};
-    uint64_t cursor = sizeof(header);
-    for (unsigned i = 0; i < expected.size(); ++i) {
+        (Row{1} << (2 * header.seed_k)) * sizeof(SeedEntry),
+        header.version == 1 || header.seed_k == 10 ? 0 : (Row{1} << 20) * sizeof(SeedEntry)};
+    uint64_t cursor = header.bytes;
+    const unsigned section_count = header.version == 1 ? 4 : 5;
+    for (unsigned i = 0; i < section_count; ++i) {
         const auto &section = header.sections[i];
         require(!section.reserved && section.offset == align_section(cursor) && section.length == expected[i] &&
                 section.offset <= static_cast<uint64_t>(length) &&
@@ -649,12 +657,17 @@ FullIndex FullIndex::read_sidecar(const std::string &path, const ReferenceStamps
     index.seed_k_ = header.seed_k;
     index.first_ = header.first;
     index.pair_start_ = header.pair_start;
-    index.end_ = summarize(header.terminal);
+    std::memcpy(&index.end_, header.terminal.data(), sizeof(index.end_));
     read_section(stream, header.sections[0], index.positions_);
     read_section(stream, header.sections[1], index.tiles_);
     read_section(stream, header.sections[2], index.directory_);
     read_section(stream, header.sections[3], index.seed_table_);
-    index.validate();
+    if (header.version != 1) read_section(stream, header.sections[4], index.internal_seed_table_);
+    index.bind_internal_seed_table();
+    require(header.version == 1 || index.has_internal_seed_table(), "missing full-index internal K10");
+    const std::array<uint32_t, 5> payload_crc = {header.sections[0].crc, header.sections[1].crc,
+        header.sections[2].crc, header.sections[3].crc, header.sections[4].crc};
+    index.validate(&payload_crc);
     return index;
 }
 

@@ -15,6 +15,8 @@ another built bwa-mem2 executable.
 The full index uses K=14 by default (supported range: 1..14). Smaller genomes
 usually benefit from a smaller prefix table; K=10 uses 16 MiB, K=14 uses 4 GiB.
 K changes the acceleration table, not the minimum seed length or sensitivity.
+New bundles include the internal K10 table and terminal rank summary offline.
+SA coordinate width is computed from the reference and stored in the index.
 HELP
 }
 

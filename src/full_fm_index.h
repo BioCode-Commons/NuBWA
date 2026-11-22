@@ -5,6 +5,8 @@
 
 namespace paired_fm {
 
+struct FullIndexSimd;
+
 namespace full_index_detail {
 // Little-endian continuous bit packing. Widths 1..57 need only one unaligned
 // eight-byte access; the backing allocation includes seven readable tail bytes.
@@ -75,6 +77,10 @@ public:
     Row pair_rank(Row row, Base a, Base b) const;
     Row pair_start(Base a, Base b) const { return pair_start_[a * 4 + b]; }
     Base symbol(Row row) const;
+    template<Base A> Interval extend_base(Interval interval) const;
+    // A failed probe leaves result unchanged; the ordinary extension then
+    // preserves the exact empty-interval and sentinel behavior.
+    bool try_extend_singleton(Interval interval, Base a, Interval &result) const;
     Interval extend(Interval interval, Base a) const;
     Extension extend_two(Interval interval, Base a, Base b) const;
     Extension extend_two_forward(Interval interval, Base a, Base b) const;
@@ -84,30 +90,50 @@ public:
     unsigned seed_table_k() const { return seed_k_; }
     Interval seed_interval(uint32_t code) const;
     void prefetch_seed(uint32_t code) const;
+    // Version two always persists the internal K10 table. When selected K is
+    // ten, both consumers share one allocation. Legacy v1 may lack this table.
+    bool has_internal_seed_table() const { return internal_seed_data_ != nullptr; }
+    size_t internal_seed_table_bytes() const { return internal_seed_table_.size() * sizeof(SeedEntry); }
+    Interval internal_seed_interval(uint32_t code) const
+    {
+        const auto &entry = internal_seed_data_[code];
+        constexpr uint64_t mask = (uint64_t{1} << 40) - 1;
+        return {entry.start_low_width & mask, entry.opposite_high_width & mask,
+                (entry.start_low_width >> 40) | ((entry.opposite_high_width >> 40) << 24)};
+    }
+    void prefetch_internal_seed(uint32_t code) const { __builtin_prefetch(internal_seed_data_ + code); }
 
 private:
+    friend struct FullIndexSimd;
     static constexpr unsigned tile_shift = 6;
     static constexpr unsigned directory_shift = 16;
     struct alignas(64) Tile {
         std::array<uint16_t, 16> local;
         std::array<uint64_t, 4> planes;
     };
-    struct RankDirectory {
+    struct alignas(64) RankDirectory {
         std::array<Row, 16> pair, pair_greater;
         std::array<Row, 4> first, first_greater;
     };
     struct alignas(16) SeedEntry { uint64_t start_low_width, opposite_high_width; };
     static_assert(sizeof(Tile) == 64 && alignof(Tile) == 64, "pair rank cache line");
-    static_assert(sizeof(RankDirectory) == 320, "pair rank directory layout");
+    static_assert(sizeof(RankDirectory) == 320 && alignof(RankDirectory) == 64,
+                  "pair rank directory layout");
     static_assert(sizeof(SeedEntry) == 16 && alignof(SeedEntry) == 16,
                   "prefix entries do not straddle a 64-byte cache line");
     struct Endpoint { Row first, first_greater, pair, pair_greater; };
-    struct DiskHeader;
 
     static RankDirectory summarize(const std::array<Row, 16> &pairs);
-    Endpoint endpoint(Row row, Base a, Base b, bool two) const;
-    void build_seed_table(unsigned k);
-    void validate() const;
+    template<Base A> Row rank_base(Row row) const;
+    template<Base A> Endpoint pair_endpoint(Row row, Base b) const;
+    template<Base A> Extension extend_two_base(Interval interval, Base b) const;
+    void build_seed_table(unsigned k, std::vector<SeedEntry> &table);
+    void bind_internal_seed_table()
+    {
+        internal_seed_data_ = seed_k_ == 10 ? seed_table_.data() :
+            internal_seed_table_.empty() ? nullptr : internal_seed_table_.data();
+    }
+    void validate(const std::array<uint32_t, 5> *expected_crc = nullptr) const;
 
     Row rows_ = 0, sentinel_ = 0, before_sentinel_ = 0, legacy_cutoff_ = 0;
     Base first_at_one_ = 0;
@@ -119,7 +145,13 @@ private:
     std::vector<Tile> tiles_;
     std::vector<RankDirectory> directory_;
     std::vector<SeedEntry> seed_table_;
+    std::vector<SeedEntry> internal_seed_table_;
+    // This points into vector storage, whose address survives our default
+    // move construction/assignment. It never points into the owning object.
+    const SeedEntry *internal_seed_data_ = nullptr;
 };
 
 } // namespace paired_fm
+
+#include "full_fm_index_inline.h"
 #endif

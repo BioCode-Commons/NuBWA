@@ -73,7 +73,8 @@ int main(int argc, char **argv)
     }
     try {
         std::cerr << "[full-index-build] seed_k=" << seed_k
-                  << " seed_bytes=" << (uint64_t{16} << (2 * seed_k)) << '\n';
+                  << " seed_bytes=" << (uint64_t{16} << (2 * seed_k))
+                  << " internal_k10_bytes=" << (seed_k == 10 ? 0 : (uint64_t{16} << 20)) << '\n';
         const std::string prefix(argv[1]);
         const auto stamps = reference_stamps(prefix);
         const auto fingerprint = fingerprint_reference(prefix);
@@ -83,7 +84,9 @@ int main(int argc, char **argv)
         index.write_sidecar(argv[2], stamps, fingerprint);
         std::cout << "rows=" << index.rows() << " sa_bits=" << index.bit_width()
                   << " sa_bytes=" << index.locate_bytes() << " rank_bytes=" << index.rank_bytes()
-                  << " seed_k=" << index.seed_table_k() << " seed_bytes=" << index.seed_table_bytes() << '\n';
+                  << " seed_k=" << index.seed_table_k() << " seed_bytes=" << index.seed_table_bytes()
+                  << " internal_k10_bytes=" << index.internal_seed_table_bytes()
+                  << " internal_k10_shared=" << (index.seed_table_k() == 10) << '\n';
     } catch (const std::exception &error) {
         std::cerr << "nubwa-full-index: " << error.what() << '\n';
         return 1;

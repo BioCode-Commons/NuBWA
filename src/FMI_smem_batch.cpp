@@ -64,7 +64,7 @@
 #endif
 #include "FMI_search.h"
 #ifdef BWAOPT_FULL_SA_INDEX
-#include "full_fm_index.h"
+#include "full_fm_simd.h"
 #endif
 #ifdef BWAOPT_CROSS_WITNESS_PILOT
 #include "cross_witness.h"
@@ -184,33 +184,25 @@ enum { PH_FWD = 0, PH_BWD = 1, PH_SEED_TABLE = 2, PH_REPEAT = 3, PH_WITNESS = 4,
 #ifdef BWAOPT_FULL_SA_INDEX
 enum { PH_PREFIX_P1 = 15, PH_PREFIX_SEED = 16 };
 
-// The second result is consumed only by a later, otherwise ordinary step.
-// Matching the complete numeric interval and base makes reuse independent of
-// parent compaction, query coordinates, and intervening phase transitions.
-struct FullPairCache {
-    paired_fm::Interval input{}, second{};
-    unsigned base = 0;
-    bool valid = false;
-};
-
-static inline bool full_pair_matches(const FullPairCache &cache, const SMEM &input,
-                                     unsigned base, bool reverse = false)
+static inline __attribute__((always_inline)) bool full_prefix_code(
+    const uint8_t *query, unsigned width, uint32_t &code)
 {
-    return cache.valid && cache.base == base && cache.input.size == uint64_t(input.s) &&
-           cache.input.k == uint64_t(reverse ? input.l : input.k) &&
-           cache.input.l == uint64_t(reverse ? input.k : input.l);
-}
-
-static bool full_prefix_code(const uint8_t *query, unsigned width, uint32_t &code)
-{
-    code = 0;
-    for (unsigned i = 0; i < width; ++i) {
-        if (query[i] >= 4) return false;
-        code = (code << 2) | query[i];
+    // Common widths stay inline without an indirect encoder call. Every
+    // specialization reads exactly its width, including K14's six-byte tail.
+    using paired_fm::full_index_detail::prefix_code;
+    if (width == 10) return prefix_code<10>(query, code);
+    if (width == 14) return prefix_code<14>(query, code);
+    switch (width) {
+#define FULL_PREFIX_CASE(K) case K: return prefix_code<K>(query, code)
+        FULL_PREFIX_CASE(1); FULL_PREFIX_CASE(2); FULL_PREFIX_CASE(3);
+        FULL_PREFIX_CASE(4); FULL_PREFIX_CASE(5); FULL_PREFIX_CASE(6);
+        FULL_PREFIX_CASE(7); FULL_PREFIX_CASE(8); FULL_PREFIX_CASE(9);
+        FULL_PREFIX_CASE(11); FULL_PREFIX_CASE(12); FULL_PREFIX_CASE(13);
+#undef FULL_PREFIX_CASE
+        default: return false; // The loader validates the supported range.
     }
-    return true;
 }
-#define HAVE_INTERNAL_TABLE (pass3_table || (pass3_k == 10 && full_index_ && full_index_->seed_table_k() == 10))
+#define HAVE_INTERNAL_TABLE (pass3_table || (pass3_k == 10 && full_index_ && full_index_->has_internal_seed_table()))
 #else
 #define HAVE_INTERNAL_TABLE (pass3_table != nullptr)
 #endif
@@ -302,9 +294,6 @@ struct RoundRec {
 };
 
 struct SmemSlot {
-#ifdef BWAOPT_FULL_SA_INDEX
-    FullPairCache forward_pair, pivot_pair, repeat_pair;
-#endif
     SMEM smem;              // current forward SMEM / pass-3 seed
     SMEM *prev;             // prev array (passes 1/2), sized for the current item
     std::vector<SMEM> *out; // per-slot outputs of the current item
@@ -339,9 +328,6 @@ template<typename T> static inline void vfree(std::vector<T> &v)
 }
 
 struct SmemScratch {
-#ifdef BWAOPT_FULL_SA_INDEX
-    std::vector<std::vector<FullPairCache> > slotPairs;
-#endif
     std::vector<std::vector<SMEM> > slotPrev;     // passes 1/2 only, sized per item
     std::vector<std::vector<SMEM> > slotOut;
     std::vector<std::vector<RoundRec> > slotRounds; // pass 1 only
@@ -363,10 +349,6 @@ struct SmemScratch {
         for (size_t i = 0; i < slotPrev.size(); i++) b += vbytes(slotPrev[i]);
         for (size_t i = 0; i < slotOut.size(); i++) b += vbytes(slotOut[i]);
         for (size_t i = 0; i < slotRounds.size(); i++) b += vbytes(slotRounds[i]);
-#ifdef BWAOPT_FULL_SA_INDEX
-        b += vbytes(slotPairs);
-        for (const auto &pairs : slotPairs) b += vbytes(pairs);
-#endif
         return b;
     }
     void trim() {
@@ -374,9 +356,6 @@ struct SmemScratch {
         vfree(slotPrev); vfree(slotOut); vfree(slotRounds); vfree(arena);
         vfree(itemStart); vfree(itemCount); vfree(roundArena); vfree(itemRoundStart);
         vfree(itemNumRounds); vfree(activeList); vfree(cursor); vfree(roundCursor);
-#ifdef BWAOPT_FULL_SA_INDEX
-        vfree(slotPairs);
-#endif
     }
 };
 
@@ -667,16 +646,24 @@ void FMI_search::build_pass3_table(int nthreads, int min_seed_len)
     if (pass3_table) return;
     int k = setting && !strcmp(setting, "10") ? 10 : setting && !strcmp(setting, "11") ? 11 : 0;
 #ifdef BWAOPT_FULL_SA_INDEX
-    // Keep the short-parent/witness K10 capability independent of the selected
-    // prefix width. A selected K10 shares the persisted payload, not a copy.
+    // The internal K10 table is independent of the selected prefix width.
+    // New full-index bundles persist it; selected K10 shares that payload.
     if (full_index_) k = 10;
 #endif
     if (!k || min_seed_len < k || reference_seq_len <= 0 ||
         uint64_t(reference_seq_len) > pass3_mask) return;
 #ifdef BWAOPT_FULL_SA_INDEX
-    if (full_index_ && full_index_->seed_table_k() == 10) {
+    if (full_index_ && full_index_->has_internal_seed_table()) {
         pass3_k = 10;
+        std::fprintf(stderr, "[PASS3-TABLE] K=10 source=full-index-offline entries=1048576 shared_selected=%u\n",
+                     unsigned(full_index_->seed_table_k() == 10));
         return;
+    }
+    if (full_index_) {
+        // Version-one bundles with K != 10 did not persist the internal
+        // table. Preserve their exact fast paths through the old build route.
+        std::fprintf(stderr, "[PASS3-TABLE] K=10 source=legacy-full-index compatibility=runtime-build; "
+                     "offline re-preparation will remove this startup work\n");
     }
 #endif
     static_assert(sizeof(Pass3Entry) == 16, "pass-3 entry layout");
@@ -834,22 +821,31 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
 #ifdef BWAOPT_FULL_SA_INDEX
     const auto *full = full_index_.get();
     const unsigned prefix_width = full ? full->seed_table_k() : 0;
-    auto fullExtend = [&](SMEM interval, unsigned base, int next_base, FullPairCache &cache) SMEM_INLINE {
+    const auto fullSingle = [&](paired_fm::Interval input, unsigned base) SMEM_INLINE {
+        switch (base) {
+            case 0: return full->extend_base<0>(input);
+            case 1: return full->extend_base<1>(input);
+            case 2: return full->extend_base<2>(input);
+            default: return full->extend_base<3>(input);
+        }
+    };
+    // Local experiment: one exact rank result for each existing SMEM event.
+    auto fullExtend = [&](SMEM interval, unsigned base, bool forward_singleton = false) SMEM_INLINE {
         const paired_fm::Interval input{uint64_t(interval.k), uint64_t(interval.l), uint64_t(interval.s)};
         paired_fm::Interval result;
-        if (full_pair_matches(cache, interval, base)) {
-            result = cache.second;
-            cache.valid = false;
-        } else if (next_base >= 0 && next_base < 4) {
-            const auto pair = full->extend_two(input, base, unsigned(next_base));
-            result = pair.first;
-            cache.input = pair.first;
-            cache.second = pair.second;
-            cache.base = unsigned(next_base);
-            cache.valid = true;
+        if constexpr (KIND == KIND_ONEPOS) {
+            result = fullSingle(input, base);
+        } else if (KIND == KIND_ALLPOS && forward_singleton &&
+                   full->try_extend_singleton(input, base, result)) {
+            // Retain the original matching-singleton shortcut.
         } else {
-            result = full->extend(input, base);
-            cache.valid = false;
+#if SMEM_HAVE_SIMD
+            if constexpr (SIMD != 0) {
+                result = paired_fm::FullIndexSimd::extend(*full, input, base,
+                    [](__m512i bits) { return popcnt_epi64_512<SIMD>(bits); });
+            } else
+#endif
+                result = fullSingle(input, base);
         }
         interval.k = result.k; interval.l = result.l; interval.s = result.size;
         return interval;
@@ -864,7 +860,7 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
 #ifdef BWAOPT_PASS3_TABLE
     auto prefetchShort = [&](uint32_t code) SMEM_INLINE {
 #ifdef BWAOPT_FULL_SA_INDEX
-        if (!pass3_table && full) { full->prefetch_seed(code); return; }
+        if (!pass3_table && full) { full->prefetch_internal_seed(code); return; }
 #endif
         _mm_prefetch(reinterpret_cast<const char *>(pass3_table + code), _MM_HINT_T0);
     };
@@ -891,14 +887,6 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         std::fprintf(stderr, "[P2-PIVOT-ITEMS] count=%d\n", numItems);
 #endif
     auto pivot_transition = [&](const SmemSlot &t, bool right) SMEM_INLINE {
-#ifdef BWAOPT_FULL_SA_INDEX
-        if (full) {
-            const int position = right ? int(t.smem.n) + 1 : t.j;
-            const unsigned base = enc_qdb[t.offset + position];
-            if (full_pair_matches(t.forward_pair, t.smem, right ? 3 - base : base, right))
-                return false;
-        }
-#endif
         const int64_t bound = right ? t.smem.l : t.smem.k;
         prefetchRank(bound);
         prefetchRank(bound + t.smem.s);
@@ -914,11 +902,6 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         return pivot_transition(t, false);
     };
     auto prefetchPivotAnchor = [&](const SmemSlot &t, const SMEM &anchor) SMEM_INLINE {
-#ifdef BWAOPT_FULL_SA_INDEX
-        const int position = int(anchor.m) - 1;
-        if (full && position >= 0 && position < t.len &&
-            full_pair_matches(t.pivot_pair, anchor, enc_qdb[t.offset + position])) return;
-#endif
         prefetchRank(anchor.k);
         prefetchRank(anchor.k + anchor.s);
     };
@@ -930,9 +913,6 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
     (void)max_readlength;  // prev arrays are sized per item
     if ((int)S.slotOut.size() < K) S.slotOut.resize(K);
     if (KIND != KIND_SEED && (int)S.slotPrev.size() < K) S.slotPrev.resize(K);
-#ifdef BWAOPT_FULL_SA_INDEX
-    if (full && KIND != KIND_SEED && (int)S.slotPairs.size() < K) S.slotPairs.resize(K);
-#endif
     if (KIND == KIND_ALLPOS && (int)S.slotRounds.size() < K) S.slotRounds.resize(K);
     S.arena.clear();
     if ((int)S.itemStart.size() < numItems) {
@@ -960,9 +940,6 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         std::vector<SMEM> &v = S.slotPrev[t.sid];
         if ((int64_t)v.size() < (int64_t)need) v.resize(need);
         t.prev = v.data();
-#ifdef BWAOPT_FULL_SA_INDEX
-        if (full && int64_t(S.slotPairs[t.sid].size()) < need) S.slotPairs[t.sid].resize(need);
-#endif
     };
 
     // ------------------------------------------------------------------
@@ -989,7 +966,7 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         interval.n = begin + short_word - 1;
 #ifdef BWAOPT_FULL_SA_INDEX
         if (!pass3_table && full) {
-            const auto entry = full->seed_interval(code);
+            const auto entry = full->internal_seed_interval(code);
             interval.k = entry.k; interval.l = entry.l; interval.s = entry.size;
             return interval;
         }
@@ -1040,9 +1017,6 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         }
         const int pT = t.numPrev;
         for (int p = 0; p < pT; p++) {
-#ifdef BWAOPT_FULL_SA_INDEX
-            if (full && full_pair_matches(S.slotPairs[t.sid][p], t.prev[p], q[t.j])) continue;
-#endif
             prefetchRank(t.prev[p].k);
             prefetchRank(t.prev[p].k + t.prev[p].s);
         }
@@ -1099,10 +1073,6 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         }
         SMEM *prev = t.prev;
         int numPrev = t.numPrev;
-#ifdef BWAOPT_FULL_SA_INDEX
-        if (full)
-            for (int p = 0; p < numPrev; ++p) S.slotPairs[t.sid][p].valid = false;
-#endif
         for (int p = 0; p < (numPrev / 2); p++) {
             SMEM temp = prev[p];
             prev[p] = prev[numPrev - p - 1];
@@ -1180,9 +1150,6 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             const uint8_t *q = enc_qdb + t.offset;
             t.nextX = t.j + 1;
             if (q[t.j] < 4) {
-#ifdef BWAOPT_FULL_SA_INDEX
-                if (full && full_pair_matches(t.forward_pair, t.smem, 3 - q[t.j], true)) return false;
-#endif
                 prefetchRank(t.smem.l);
                 prefetchRank(t.smem.l + t.smem.s);
                 return false;
@@ -1208,7 +1175,6 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             t.phase = PH_FWD;
             t.j = x + 1;
 #ifdef BWAOPT_FULL_SA_INDEX
-            t.forward_pair.valid = false;
             if constexpr (KIND == KIND_ALLPOS) {
                 uint32_t code;
                 // At x=0 there is no backward sweep. A nonempty prefix can
@@ -1281,8 +1247,7 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             SMEM newSmem_;
 #ifdef BWAOPT_FULL_SA_INDEX
             if (full) {
-                const int next = j + 1 < t.len && q[j + 1] < 4 ? 3 - q[j + 1] : -1;
-                newSmem_ = fullExtend(smem_, 3 - a, next, t.forward_pair);
+                newSmem_ = fullExtend(smem_, 3 - a, true);
             } else
 #endif
                 newSmem_ = fwdExtend(smem_, 3 - a);
@@ -1327,8 +1292,13 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
                 auto extend = [&](SMEM smem, int parent) SMEM_INLINE {
 #ifdef BWAOPT_FULL_SA_INDEX
                     if (full) {
-                        const int next = j > 0 && q[j - 1] < 4 ? q[j - 1] : -1;
-                        return fullExtend(smem, a, next, S.slotPairs[t.sid][parent]);
+                        if constexpr (KIND == KIND_ONEPOS) {
+                            const auto result = full->extend_base<decltype(base)::value>(
+                                {uint64_t(smem.k), uint64_t(smem.l), uint64_t(smem.s)});
+                            smem.k = result.k; smem.l = result.l; smem.s = result.size;
+                            return smem;
+                        }
+                        return fullExtend(smem, a);
                     }
 #endif
                     if constexpr (KIND == KIND_ONEPOS) {
@@ -1353,9 +1323,6 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
                     if ((newSmem.s >= t.minIntv) && (newSmem.s != curr_s)) {
                         curr_s = newSmem.s;
                         prev[numCurr] = newSmem;
-#ifdef BWAOPT_FULL_SA_INDEX
-                        if (full) S.slotPairs[t.sid][numCurr] = S.slotPairs[t.sid][p];
-#endif
                         ++numCurr;
                         break;
                     }
@@ -1367,9 +1334,6 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
                     if ((newSmem.s >= t.minIntv) && (newSmem.s != curr_s)) {
                         curr_s = newSmem.s;
                         prev[numCurr] = newSmem;
-#ifdef BWAOPT_FULL_SA_INDEX
-                        if (full) S.slotPairs[t.sid][numCurr] = S.slotPairs[t.sid][p];
-#endif
                         ++numCurr;
                     }
                 }
@@ -1392,9 +1356,6 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
                         const SMEM candidate = shortInterval(t.smem.k, t.rid, j);
                         if (candidate.s >= t.minIntv && (numCurr == 0 || candidate.s != prev[numCurr - 1].s)) {
                             prev[numCurr] = candidate;
-#ifdef BWAOPT_FULL_SA_INDEX
-                            if (full) S.slotPairs[t.sid][numCurr].valid = false;
-#endif
                             ++numCurr;
                         }
                     }
@@ -1427,8 +1388,7 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         const auto prepend = [&](const SMEM &value, int a, int position, bool anchor) SMEM_INLINE {
 #ifdef BWAOPT_FULL_SA_INDEX
             if (full) {
-                const int next = position > 0 && q[position - 1] < 4 ? q[position - 1] : -1;
-                return fullExtend(value, a, next, anchor ? t.pivot_pair : t.forward_pair);
+                return fullExtend(value, a);
             }
 #endif
             switch (a) {
@@ -1482,8 +1442,7 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         SMEM next;
 #ifdef BWAOPT_FULL_SA_INDEX
         if (full) {
-            const int following = j < job.right_limit && j + 1 < t.len && q[j + 1] < 4 ? 3 - q[j + 1] : -1;
-            next = fullExtend(reverse, 3 - q[j], following, t.forward_pair);
+            next = fullExtend(reverse, 3 - q[j]);
         } else
 #endif
             next = fwdExtend(reverse, 3 - q[j]);
@@ -1598,9 +1557,6 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
             if (t.j < t.len) {
                 t.nextX = t.j + 1;
                 if (q[t.j] < 4) {
-#ifdef BWAOPT_FULL_SA_INDEX
-                    if (full && full_pair_matches(t.forward_pair, t.smem, 3 - q[t.j], true)) return false;
-#endif
                     prefetchRank(t.smem.l);
                     prefetchRank(t.smem.l + t.smem.s);
                     return false;
@@ -1639,7 +1595,6 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
                     t.smem.rid = t.rid;
                     t.smem.m = t.x;
 #ifdef BWAOPT_FULL_SA_INDEX
-                    t.forward_pair.valid = false;
                     uint32_t prefix_code;
                     if (full && minSeedLen >= int(prefix_width) && t.len - t.x >= int(prefix_width) &&
                         full_prefix_code(q + t.x, prefix_width, prefix_code)) {
@@ -1689,8 +1644,7 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         SMEM newSmem_;
 #ifdef BWAOPT_FULL_SA_INDEX
         if (full) {
-            const int next = j + 1 < t.len && q[j + 1] < 4 ? 3 - q[j + 1] : -1;
-            newSmem_ = fullExtend(smem_, 3 - a, next, t.forward_pair);
+            newSmem_ = fullExtend(smem_, 3 - a);
         } else
 #endif
             BWD_EXT_INLINE(newSmem_, smem_, 3 - a);
@@ -1731,7 +1685,7 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
                 t.phase = PH_FWD;
 #ifdef BWAOPT_FULL_SA_INDEX
                 if (!pass3_table && full) {
-                    const auto entry = full->seed_interval(t.j);
+                    const auto entry = full->internal_seed_interval(t.j);
                     t.smem.k = entry.k; t.smem.l = entry.l; t.smem.s = entry.size;
                 } else
 #endif
@@ -1830,10 +1784,10 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
         return true;
     };
 
-    auto repeatExtend = [&](SmemSlot &t, SMEM interval, int base, int next_base) {
+    auto repeatExtend = [&](SMEM interval, int base) {
         STAT(ST_REP_REBUILD, 1);
 #ifdef BWAOPT_FULL_SA_INDEX
-        if (full) return fullExtend(interval, base, next_base, t.repeat_pair);
+        if (full) return fullExtend(interval, base);
 #endif
         switch (base) {
             case 0: return bwd_ext_rank<0>(cp, one_hot_mask_array, count, sentinel_index, interval);
@@ -1844,12 +1798,6 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
     };
 
     auto prefetchRepeat = [&](SmemSlot &t, RepeatBuild &job) {
-#ifdef BWAOPT_FULL_SA_INDEX
-        if (full) {
-            const unsigned base = enc_qdb[t.offset + job.next];
-            if (full_pair_matches(t.repeat_pair, job.node.interval, job.forward ? 3 - base : base)) return;
-        }
-#endif
         // A forward edge stores the reverse-complement interval while it runs.
         prefetchRank(job.node.interval.k);
         prefetchRank(job.node.interval.k + job.node.interval.s);
@@ -1921,14 +1869,7 @@ void FMI_search::smemBatchedDriver(const uint8_t *enc_qdb,
     auto stepRepeat = [&](SmemSlot &t) -> bool {
         RepeatBuild &job = repeat_builds[t.sid];
         const int base = enc_qdb[t.offset + job.next];
-        int next_base = -1;
-#ifdef BWAOPT_FULL_SA_INDEX
-        if (full && job.next != job.end) {
-            const int next = enc_qdb[t.offset + job.next + (job.forward ? 1 : -1)];
-            if (next < 4) next_base = job.forward ? 3 - next : next;
-        }
-#endif
-        job.node.interval = repeatExtend(t, job.node.interval, job.forward ? 3 - base : base, next_base);
+        job.node.interval = repeatExtend(job.node.interval, job.forward ? 3 - base : base);
         if (job.next == job.end) {
             if (job.forward) std::swap(job.node.interval.k, job.node.interval.l);
             return scheduleRepeatChild(t, job);
