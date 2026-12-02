@@ -1,0 +1,484 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+tools=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+
+usage() {
+    cat <<'HELP'
+Usage: tools/nubwa index [-p PREFIX] REFERENCE.fa
+       tools/nubwa mem [OPTIONS] INDEX_PREFIX READS.fq[.gz] [MATES.fq[.gz]]
+       tools/nubwa mem-sra RUN.sra SCRATCH_DIR [MEM_OPTIONS] INDEX_PREFIX
+       tools/nubwa run -t N --ref INDEX_PREFIX (--sra RUN.sra | --fq R1 R2)
+                       [-R READ_GROUP] --sort coordinate -o OUT.bam --tmp DIR
+       tools/nubwa prepare INDEX_PREFIX SIDECAR_DIR SCRATCH_DIR SCRATCH_BYTES [WORKERS]
+       tools/nubwa warm INDEX_PREFIX
+       tools/nubwa version
+
+The executable (bwa-mem2) has every optimization on by default; the
+launcher adds the files that live next to the index. Set NUBWA_SIDECARS to a
+prepared directory for mem or run. For mem and run the launcher also uses,
+when present and when memory allows, a packed full suffix-array image
+(INDEX_PREFIX.full-sa or NUBWA_SIDECARS/reference.full-sa) and an exact-read
+table for the read length (INDEX_PREFIX.exact-LENGTH or
+NUBWA_SIDECARS/reference.exact-LENGTH), and it maps the FM checkpoints and the
+packed reference shared from an FM core sidecar (INDEX_PREFIX.fm-core or
+NUBWA_SIDECARS/reference.fm-core). NUBWA_FULL_SA=0, NUBWA_EXACT_TABLE=0 and
+NUBWA_FM_CORE=0 turn these off; NUBWA_FULL_SA=IMAGE, NUBWA_EXACT_TABLE=TABLE
+and NUBWA_FM_CORE=FILE name the files. BWAOPT_THP=0 turns off the executable's
+transparent huge pages for the index.
+warm moves the cached parts of these files (those owned by this user) to
+2 MiB page-cache folios; run it after anything read them with read() or cp.
+Set NUBWA_BIN to select another built executable.
+With a finite address-space limit, the launcher bounds jemalloc's arenas and
+disables retention when the estimated alignment footprint reaches that limit.
+An explicit MALLOC_CONF takes precedence.
+
+mem-sra uses fasterq-dump --stdout --split-spot --skip-technical and sends
+the first two nonempty reads emitted for each paired spot to mem -p.
+It discards singleton spots, matching the use of only _1.fastq and
+_2.fastq from fasterq-dump --split-3. The toolkit writes ordered FASTQ
+chunks to a private --temp directory inside SCRATCH_DIR. Pass a local SRA file.
+HELP
+}
+
+mem_allocator_args() {
+    local value option
+    # Match the first option taking a value after any grouped switches.
+    local argument_option='^-[51qpaMCSPVYj]*([kcvsrtRABOEUwLdTQDmINWxGhyKXHof])(.*)$'
+    while (( $# )); do
+        case $1 in
+            --) index=${index:-${2:-}}; break ;;
+            -?*)
+                if [[ $1 =~ $argument_option ]]; then
+                    option=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
+                    if [[ -z $value ]] && (( $# > 1 )); then
+                        shift
+                        value=$1
+                    fi
+                    case $option in
+                        t) threads=$value ;;
+                        K) batch_bases=$value ;;
+                    esac
+                fi
+                ;;
+            *)
+                if [[ -z $index ]]; then index=$1; else reads+=("$1"); fi
+                [[ ! -v POSIXLY_CORRECT ]] || break
+                ;;
+        esac
+        shift
+    done
+}
+
+run_allocator_args() {
+    while (( $# )); do
+        case $1 in
+            -t|-K|--ref)
+                (( $# >= 2 )) || return 0
+                case $1 in
+                    -t) threads=$2 ;;
+                    -K) batch_bases=$2 ;;
+                    --ref) index=$2 ;;
+                esac
+                shift 2
+                ;;
+            --fq)
+                (( $# >= 3 )) || return 0
+                reads=("$2" "$3")
+                shift 3
+                ;;
+            --sra)
+                (( $# >= 2 )) || return 0
+                sra_file=$2
+                shift 2
+                ;;
+            -R|--sort|-o|--tmp|--level|--sort-memory|--arena-memory|--thread-budget)
+                (( $# >= 2 )) || return 0
+                shift 2
+                ;;
+            --csi|--trace|--samtools-sort) shift ;;
+            *) return 0 ;;
+        esac
+    done
+}
+
+configure_allocator() {
+    [[ ! -v MALLOC_CONF ]] || return 0
+    local limit_kib
+    limit_kib=$(ulimit -Sv)
+    [[ $limit_kib =~ ^[0-9]+$ ]] || return 0
+
+    local index= threads=1 batch_bases=0 estimated_kib
+    local -a reads=()
+    "${1}_allocator_args" "${@:2}"
+    [[ -n $index ]] || return 0
+    estimated_kib=$(footprint_kib "${BWAOPT_FULL_INDEX:-}" "${BWAOPT_EXACT_TABLE:-}") || return 0
+    if (( estimated_kib >= limit_kib )); then
+        export MALLOC_CONF=retain:false,narenas:16
+    fi
+}
+
+# Estimated alignment footprint in KiB: the index files and the given extra
+# files, plus worker scratch and stacks, live batches and jemalloc's retained
+# extents. The estimate is sized from sampled-index GRCh38 runs. Reads index,
+# threads and batch_bases from the caller.
+footprint_kib() {
+    if [[ $threads =~ ^[[:space:]]*\+?0*([1-9][0-9]{0,2})([^0-9]|$) ]]; then
+        threads=${BASH_REMATCH[1]}
+    else
+        threads=1
+    fi
+    if [[ $batch_bases =~ ^[[:space:]]*\+?0*([1-9][0-9]{0,9})([^0-9]|$) ]] &&
+        (( BASH_REMATCH[1] <= 2147483647 )); then
+        batch_bases=${BASH_REMATCH[1]}
+    else
+        batch_bases=$((10000000 * threads))
+    fi
+    local file sizes size index_bytes=0
+    local -a mapped_files=()
+    for file in "$index.bwt.2bit.64" "$index.0123" "$index.pac" \
+        "${BWAOPT_TEXT_SA:-}" "${BWAOPT_REPEAT_PREFIX:-}" "$@"; do
+        if [[ -f $file ]]; then mapped_files+=("$file"); fi
+    done
+    if (( ${#mapped_files[@]} )); then
+        sizes=$(stat -Lc %s -- "${mapped_files[@]}") || return 1
+        for size in $sizes; do
+            index_bytes=$((index_bytes + size))
+        done
+    fi
+    echo $(((index_bytes + threads * 256 * 1024 * 1024 + batch_bases * 48) / 1024))
+}
+
+# KiB of FILE not in the page cache (all of it when unknown).
+uncached_kib() {
+    local resident size
+    size=$(stat -Lc %s -- "$1") || return 1
+    resident=$(fincore --bytes --noheadings --output RES -- "$1" 2> /dev/null) || resident=0
+    resident=${resident//[[:space:]]/}
+    [[ $resident =~ ^[0-9]+$ ]] || resident=0
+    echo $((size > resident ? (size - resident) / 1024 : 0))
+}
+
+# KiB still available to this process: the address-space limit (or
+# "unlimited") and the smaller of the host's MemAvailable and the memory
+# cgroup headroom on the way to the root.
+memory_room() {
+    as_room_kib=$(ulimit -Sv)
+    charge_room_kib=$(awk '$1 == "MemAvailable:" { print $2 }' /proc/meminfo 2> /dev/null)
+    [[ $charge_room_kib =~ ^[0-9]+$ ]] || charge_room_kib=0
+    local group max current room
+    group=$(sed -n 's/^0:://p' /proc/self/cgroup 2> /dev/null) || group=
+    [[ -n $group ]] || return 0
+    group=/sys/fs/cgroup${group%/}
+    while [[ $group == /sys/fs/cgroup/?* ]]; do
+        if [[ -r $group/memory.max && -r $group/memory.current ]]; then
+            max=$(< "$group/memory.max") current=$(< "$group/memory.current")
+            if [[ $max =~ ^[0-9]+$ && $current =~ ^[0-9]+$ ]]; then
+                room=$(((max > current ? max - current : 0) / 1024))
+                (( room >= charge_room_kib )) || charge_room_kib=$room
+            fi
+        fi
+        group=${group%/*}
+    done
+}
+
+# Length of the first FASTQ record's sequence in a plain or gzip file.
+first_read_length() {
+    [[ -f $1 && -r $1 ]] || return 0
+    local magic head seq
+    magic=$(head -c 2 -- "$1" | od -An -tx1 | tr -d ' \n') || return 0
+    if [[ $magic == 1f8b ]]; then
+        head=$( { gzip -dc -- "$1" 2> /dev/null | head -n 2; } 2> /dev/null || true)
+    else
+        head=$(head -n 2 -- "$1" 2> /dev/null || true)
+    fi
+    { IFS= read -r magic; IFS= read -r seq; } <<< "$head" || true
+    [[ $magic == @* ]] || return 0
+    seq=${seq%$'\r'}
+    (( ${#seq} )) && echo "${#seq}"
+    return 0
+}
+
+# Read length of the first spot of a local SRA archive, when both of its reads
+# have the same length. Uses vdb-dump from SRA Toolkit when it is installed.
+sra_read_length() {
+    [[ -f $1 && -r $1 ]] && command -v vdb-dump > /dev/null || return 0
+    local lengths first len
+    lengths=$(vdb-dump -R 1 -C READ_LEN "$(readlink -f -- "$1")" 2> /dev/null | sed -n 's/^READ_LEN: *//p' | head -n 1) || return 0
+    lengths=${lengths//,/ }
+    for len in $lengths; do
+        [[ $len =~ ^[0-9]+$ ]] || return 0
+        (( len )) || continue
+        if [[ -z ${first:-} ]]; then first=$len; elif (( len != first )); then return 0; fi
+    done
+    [[ -n ${first:-} ]] && echo "$first"
+    return 0
+}
+
+# Exact-read tables next to the index or in the sidecar directory, for the
+# first read's length (from the first FASTQ record, or from the first spot of
+# an SRA archive with vdb-dump); otherwise the only table present.
+find_exact_table() {
+    local length= file
+    local -a found=()
+    if (( ${#reads[@]} )); then
+        length=$(first_read_length "${reads[0]}")
+    elif [[ -n ${sra_file:-} ]]; then
+        length=$(sra_read_length "$sra_file")
+    fi
+    for file in "$index".exact-* ${NUBWA_SIDECARS:+"$NUBWA_SIDECARS"/reference.exact-*}; do
+        [[ $file != *.meta && -f $file && -r $file && -r $file.meta ]] || continue
+        if [[ -n $length ]]; then
+            [[ ${file##*.exact-} == "$length" ]] && grep -qx "read_length=$length" -- "$file.meta" || continue
+        elif (( ${#reads[@]} )) && [[ -f ${reads[0]} ]]; then
+            continue    # a FASTQ file whose first record could not be read
+        fi
+        found+=("$file")
+    done
+    (( ${#found[@]} == 1 )) && echo "${found[0]}"
+    return 0
+}
+
+# Launcher defaults for mem and run: the full suffix-array image and the
+# exact-read table when present and when the estimated footprint fits the
+# memory limits, and the FM core sidecar when present. Every choice gives the
+# same output as the standard index. The executable itself picks huge pages
+# for the index structures of the chosen route (BWAOPT_THP=0 turns them off).
+choose_index_defaults() {
+    local index= threads=1 batch_bases=0 image= table= base_kib sra_file=
+    local -a reads=()
+    "${1}_allocator_args" "${@:2}"
+    [[ -n $index ]] || return 0
+    if [[ ! -v NUBWA_FULL_SA && ! -v BWAOPT_FULL_INDEX ]]; then
+        for image in "$index.full-sa" ${NUBWA_SIDECARS:+"$NUBWA_SIDECARS/reference.full-sa"} ''; do
+            # The image must be immutable; the executable checks its binding.
+            [[ -n $image && -f $image && -r $image && ! -w $image ]] && break
+        done
+        # The executable opens the image itself, not a symbolic link to it.
+        [[ -z $image ]] || image=$(readlink -e -- "$image") || image=
+    fi
+    if [[ ! -v NUBWA_EXACT_TABLE && ! -v BWAOPT_EXACT_TABLE ]]; then
+        table=$(find_exact_table)
+    fi
+    if [[ -n $image || -n $table ]]; then
+        local as_room_kib charge_room_kib image_kib=0 image_new_kib=0 table_kib=0 table_new_kib=0
+        base_kib=$(footprint_kib) || return 0
+        memory_room
+        if [[ -n $image ]]; then
+            image_kib=$(($(stat -Lc %s -- "$image") / 1024)) && image_new_kib=$(uncached_kib "$image") || image=
+        fi
+        if [[ -n $table ]]; then
+            table_kib=$(($(stat -Lc %s -- "$table") / 1024)) && table_new_kib=$(uncached_kib "$table") || table=
+        fi
+        fits() {   # fits AS_KIB CHARGE_KIB: the base footprint plus these extra KiB
+            [[ ! $as_room_kib =~ ^[0-9]+$ ]] || (( base_kib + $1 <= as_room_kib )) || return 1
+            (( base_kib + $2 <= charge_room_kib ))
+        }
+        # Both if they fit together, else the table, else the image.
+        if ! fits $((image_kib + table_kib)) $((image_new_kib + table_new_kib)); then
+            if [[ -n $table ]] && fits "$table_kib" "$table_new_kib"; then
+                image=
+            elif [[ -n $image ]] && fits "$image_kib" "$image_new_kib"; then
+                table=
+            else
+                image= table=
+            fi
+        fi
+    fi
+    if [[ -n $image ]]; then
+        defaults+=("BWAOPT_FULL_INDEX=$image" BWAOPT_FULL_INDEX_OPTIONAL=1)
+    fi
+    if [[ -n $table ]]; then
+        defaults+=("BWAOPT_EXACT_TABLE=$table")
+    fi
+    # The FM core sidecar replaces private copies of the checkpoints and the packed reference with shared
+    # mappings. It must be immutable; the executable checks its binding and otherwise reads the index.
+    local core=
+    if [[ ! -v BWAOPT_FM_CORE && ${NUBWA_FM_CORE:-} != 0 ]]; then
+        if [[ -n ${NUBWA_FM_CORE:-} ]]; then
+            core=$NUBWA_FM_CORE
+        else
+            for core in "$index.fm-core" ${NUBWA_SIDECARS:+"$NUBWA_SIDECARS/reference.fm-core"} ''; do
+                [[ -n $core && -f $core && -r $core && ! -w $core ]] && break
+            done
+        fi
+        [[ -z $core ]] || core=$(readlink -e -- "$core") || core=
+        [[ -z $core ]] || defaults+=("BWAOPT_FM_CORE=$core")
+    fi
+    printf '[nubwa] full-sa=%s exact-table=%s fm-core=%s thp=%s\n' "${image:-${NUBWA_FULL_SA:-off}}" \
+        "${table:-${NUBWA_EXACT_TABLE:-off}}" "${BWAOPT_FM_CORE:-${core:-off}}" "${BWAOPT_THP-auto}" >&2
+}
+
+cleanup_sra() {
+    if [[ -n ${sra_dump_pid:-} ]]; then
+        kill -TERM -- "-$sra_dump_pid" 2>/dev/null || true
+        wait "$sra_dump_pid" 2>/dev/null || true
+    fi
+    if [[ -n ${sra_dump_dir:-} ]]; then rm -rf -- "$sra_dump_dir"; fi
+}
+
+mem_sra() {
+    if [[ $# -lt 3 || ! -f $1 || ! -d $2 ]]; then
+        usage >&2
+        return 2
+    fi
+    local run=$1 scratch=$2
+    shift 2
+    if [[ $run == -* ]]; then run=./$run; fi
+    local status=0
+    trap cleanup_sra EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    sra_dump_dir=$(mktemp -d -- "$scratch/nubwa-sra.XXXXXX") || return
+    # Give the whole conversion a private process group for signal cleanup.
+    set -m
+    (
+        set +m
+        # Split-spot appends /<read-id> to the first defline token. Group by spot
+        # before mem -p, which would otherwise align the singleton reads too.
+        fasterq-dump "$run" --stdout --split-spot --skip-technical --temp "$sra_dump_dir" |
+            LC_ALL=C awk '
+                NR % 4 == 1 {
+                    match($0, /^[^ \t]+/)
+                    name = substr($0, 1, RLENGTH)
+                    if (name !~ /^@[^ \t]+\/[0-9]+$/) exit 1
+                    spot = name
+                    sub(/\/[0-9]+$/, "", spot)
+                    if (spot != previous) {
+                        previous = spot
+                        reads = 0
+                    }
+                    header = spot substr($0, RLENGTH + 1)
+                }
+                NR % 4 == 2 { seq = $0 }
+                NR % 4 == 3 && substr($0, 1, 1) != "+" { exit 1 }
+                NR % 4 == 0 {
+                    if (length(seq) != length($0)) exit 1
+                    if (!length(seq)) next
+                    ++reads
+                    if (reads == 1) first = header "\n" seq "\n+\n" $0
+                    if (reads == 2) print first "\n" header "\n" seq "\n+\n" $0
+                }
+                END { if (NR % 4 != 0) exit 1 }
+            ' |
+            "$tools/nubwa" mem -p "$@" -
+    ) &
+    sra_dump_pid=$!
+    wait "$sra_dump_pid" || status=$?
+    sra_dump_pid=
+    return "$status"
+}
+
+prepare() {
+    if [[ $# -lt 4 || $# -gt 5 || ! $4 =~ ^[1-9][0-9]*$ || ! ${5:-4} =~ ^[1-8]$ ]]; then
+        usage >&2
+        return 2
+    fi
+    local index=$1 output=$2 scratch=$3 limit=$4 workers=${5:-4}
+    if [[ ! -d $(dirname -- "$output") || -e $output || -L $output || ! -d $scratch ]]; then
+        echo "nubwa: use a new sidecar directory and an existing scratch directory" >&2
+        return 2
+    fi
+    if [[ ! -x $tools/nubwa-text-sa || ! -x $tools/nubwa-repeat-prefix || ! -x $tools/nubwa-fm-core ]]; then
+        echo "nubwa: run 'make sidecars' before preparing sidecars" >&2
+        return 2
+    fi
+    sidecar_stage=$(mktemp -d -- "$(dirname -- "$output")/.nubwa-sidecars.XXXXXX")
+    trap 'rm -rf -- "$sidecar_stage"' EXIT
+    "$tools/nubwa-text-sa" "$index" "$sidecar_stage/reference.text-sa" "$workers"
+    "$tools/nubwa-repeat-prefix" "$index" "$sidecar_stage/reference.repeat-prefix" "$scratch" 24 "$workers" "$limit" \
+        --mmap-receipt "$sidecar_stage/reference.repeat-prefix.mmap"
+    "$tools/nubwa-repeat-prefix" --witness-binding "$index" "$sidecar_stage/reference.cross-witness"
+    "$tools/nubwa-fm-core" "$index" "$sidecar_stage/reference.fm-core" "$workers"
+    mv -T -n -- "$sidecar_stage" "$output"
+    if [[ -d $sidecar_stage ]]; then
+        echo "nubwa: sidecar destination already exists: $output" >&2
+        return 2
+    fi
+    trap - EXIT
+    printf 'Sidecars ready in %s\n' "$output"
+}
+
+# Index files that the aligner maps shared: the image, the exact-read tables and the sidecars, each
+# resolved and only if this user owns it and it is read-only.
+warm() {
+    if [[ $# -ne 1 ]]; then
+        usage >&2
+        return 2
+    fi
+    if [[ ! -x $tools/nubwa-warm ]]; then
+        echo "nubwa: run 'make sidecars' before warm" >&2
+        return 2
+    fi
+    local index=$1 file resolved
+    local -a files=() candidates=("$index".full-sa "$index".fm-core "$index".exact-*)
+    if [[ -n ${NUBWA_SIDECARS:-} ]]; then
+        candidates+=("$NUBWA_SIDECARS"/reference.{full-sa,fm-core,repeat-prefix,text-sa} "$NUBWA_SIDECARS"/reference.exact-*)
+    fi
+    for file in "${candidates[@]}"; do
+        [[ $file != *.meta ]] || continue
+        resolved=$(readlink -e -- "$file" 2> /dev/null) || continue
+        [[ -f $resolved && -O $resolved && ! -w $resolved ]] || continue
+        [[ " ${files[*]} " == *" $resolved "* ]] || files+=("$resolved")
+    done
+    if (( ! ${#files[@]} )); then
+        echo "nubwa: no read-only index files of this user to warm" >&2
+        return 2
+    fi
+    "$tools/nubwa-warm" --threads 8 "${files[@]}"
+}
+
+case ${1:-} in
+    ''|-h|--help) usage; exit 0 ;;
+    version|--version)
+        binary=${NUBWA_BIN:-$tools/../bwa-mem2}
+        version=$("$binary" version) || { echo "nubwa: cannot run $binary; build NuBWA with make first" >&2; exit 2; }
+        echo "NuBWA $version (based on BWA-MEM2 2.3)"
+        exit 0 ;;
+    mem-sra) shift; mem_sra "$@"; exit ;;
+    prepare) shift; prepare "$@"; exit ;;
+    warm) shift; warm "$@"; exit ;;
+esac
+
+binary=${NUBWA_BIN:-$tools/../bwa-mem2}
+if [[ ! -x $binary ]]; then
+    echo "nubwa: binary not found at $binary. Build NuBWA with make first." >&2
+    exit 2
+fi
+
+if [[ $1 == mem || $1 == run ]]; then
+    # The executable's own defaults cover everything else; the launcher adds
+    # only the choices that depend on files next to the index or on memory.
+    defaults=()
+    if [[ -n ${NUBWA_SIDECARS:-} ]]; then
+        for sidecar in text-sa repeat-prefix repeat-prefix.mmap cross-witness; do
+            if [[ ! -r $NUBWA_SIDECARS/reference.$sidecar ]]; then
+                echo "nubwa: missing $NUBWA_SIDECARS/reference.$sidecar" >&2
+                exit 2
+            fi
+        done
+        # The executable opens the sidecars themselves, not symbolic links to them.
+        resolve() { readlink -e -- "$NUBWA_SIDECARS/reference.$1" || echo "$NUBWA_SIDECARS/reference.$1"; }
+        defaults+=(
+            "BWAOPT_TEXT_SA=$(resolve text-sa)"
+            "BWAOPT_REPEAT_PREFIX=$(resolve repeat-prefix)"
+            "BWAOPT_REPEAT_PREFIX_MMAP=$(resolve repeat-prefix.mmap)"
+            "BWAOPT_CROSS_WITNESS=$(resolve cross-witness)"
+        )
+    fi
+    if [[ -n ${NUBWA_EXACT_TABLE:-} && $NUBWA_EXACT_TABLE != 0 ]]; then
+        defaults+=("BWAOPT_EXACT_TABLE=$NUBWA_EXACT_TABLE")
+    fi
+    if [[ -n ${NUBWA_FULL_SA:-} && $NUBWA_FULL_SA != 0 ]]; then
+        defaults+=("BWAOPT_FULL_INDEX=$NUBWA_FULL_SA")
+    fi
+    choose_index_defaults "$@"
+    for setting in ${defaults[@]+"${defaults[@]}"}; do
+        name=${setting%%=*}
+        if [[ ! -v $name ]]; then export "$setting"; fi
+    done
+    configure_allocator "$@"
+fi
+
+exec "$binary" "$@"
