@@ -1,0 +1,2 @@
+# Preserve the upstream file's CRLF line endings in the repository.
+src/bandedSWA.cpp -text whitespace=cr-at-eol
